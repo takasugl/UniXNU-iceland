@@ -34,7 +34,7 @@ if Path('/opt/iceland/tablet.py').exists():
     view = tablet.App(preview=True)
     assert not view.operator
     width, height = 1696, 1200
-    for page in (tablet.HOME,tablet.WIFI,tablet.VERSIONS,tablet.REVIEW,tablet.DONE,tablet.MORE):
+    for page in (tablet.HOME,tablet.WIFI,tablet.VERSIONS,tablet.REVIEW,tablet.DONE):
         view.page = page
         canvas = view.draw()
         assert canvas.size == (width, height) and canvas.mode == 'RGB'

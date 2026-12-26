@@ -1,0 +1,40 @@
+```sh
+# Iceland 安装与维护向导 · AI 编程指引
+# 作用范围为 scripts/installer 及其子目录。以下命令从仓库根目录执行。
+# 修改前先根据问题选择入口，沿调用链定位原因。先补回归测试，再改实现。
+
+set -eu
+cd scripts/installer
+
+# 开机选择菜单
+# uboot/Artwork.swift 负责绘制，uboot/opd_menu.c 负责焦点、按键、倒计时和选项映射。
+# 调整项目顺序时，同时核对 choice_name、opd_default_index 和 opd_set_choice。
+# 正常启动默认选 macOS。保持 Android、Bootloader 和维护入口各自的路由。
+# uboot/maint.inc 中 ice_next 选择启动版本，ice_rescue 处理维护入口。
+python3 -B uboot/test_env.py
+python3 -B uboot/test_maint.py
+
+# 触控向导
+# tablet.py 中 App.draw 定义可点击区域，App.tap 和 App.action 负责处理输入。
+# App.start 启动任务，App.work 执行任务，App.receive 在界面线程更新状态。
+# App.chrome 通过 REBOOT_RECT 固定右上角的退出入口。返回键只负责导航。
+# 复用 App.overview 与 App.versions 原地展示状态，不添加详情页或二级设置。
+# 翻页后旧触点不得触发新动作。重启需要在确认区重新按住两秒并松开。
+# iceland_screen.py 中 Screen.poll 使用单调时钟。长按必须在确认框显示后开始。
+# 补测短按、连点、拖出、多指、取消和忙碌状态。检查失败时原地展示原因。
+python3 -B -m unittest test_tablet test_iceland_screen
+
+# 设备检查与状态转换
+# 从 App.automatic 追踪到 iceland_probe.py 和 iceland_layout.py。
+# iceland_center.py 的 Store.inspect 读取状态，Store._gate 独立检查操作前提。
+# 检查失败就停止。不得根据按钮是否可用来推断操作权限。
+# Store.stage 只准备一次试用。Store.finish 必须区分确认、取消与回退。
+python3 -B -m unittest test_iceland_layout test_iceland_probe test_iceland_center test_iceland_update
+
+# USB 诊断与无线
+# linux/usb_client.py 的 request 与 iceland_diag.py 的 exchange 共用命令编号。
+# iceland_ncm.py 限定接口，iceland_health.py 只返回汇总，iceland_wifi.py 负责无线状态。
+# 诊断权限独立于维护操作。禁止任意命令执行，禁止把诊断结果当成操作授权。
+# 保持请求方认证和响应字段白名单。测试只使用模拟接口和本地 socketpair。
+python3 -B -m unittest test_usb_client test_iceland_diag test_iceland_ncm test_iceland_health test_iceland_wifi
+```

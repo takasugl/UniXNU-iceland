@@ -169,6 +169,7 @@ class DiagnosticTests(unittest.TestCase):
                 "ram_copy": True,
                 "slot_b": True,
                 "rows": ["ok", "run", "wait", "unknown"],
+                "events": [],
                 "wifi": WIFI,
             },
         )
@@ -176,6 +177,10 @@ class DiagnosticTests(unittest.TestCase):
         self.scan.assert_not_called()
         self.verify.assert_not_called()
         self.assertFalse(self.app.recheck.is_set())
+
+    def test_status_events_are_bounded_and_allowlisted(self):
+        self.app.history = ("probe-ok",) * 17 + (PRIVATE, "join-failed", "space-occupied", self.app.ip, {})
+        self.assertEqual(self.ask("status")["events"], ["probe-ok"] * 7 + ["join-failed", "space-occupied"])
 
     def test_e2e_space_summary_only_over_a_fake_tail(self):
         chunk = 4 << 20

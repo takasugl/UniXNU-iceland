@@ -3,6 +3,7 @@
 
 import contextlib
 import unittest
+from itertools import combinations
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -115,15 +116,23 @@ class InterfaceTests(unittest.TestCase):
             a.confirm_since = self.clock.return_value
         visible = {key: box for box, key in a.hits}
         self.assertEqual(len(visible), len(a.hits))
+        self.assertNotIn("more", visible)
         for left, top, right, bottom in visible.values():
             self.assertTrue(0 <= left < right < ui.W and 0 <= top < bottom < ui.H)
+        if a.busy or a.confirm or a.ssid or a.clock_input is not None:
+            self.assertNotIn("reboot", visible)
+        else:
+            self.assertEqual(visible.get("reboot"), ui.REBOOT_RECT)
         return visible
 
-    def press(self, key, *, held=0, origin=None, elapsed=None):
+    def point(self, key):
         hits = self.visible()
         self.assertIn(key, hits)
         left, top, right, bottom = hits[key]
-        point = ((left + right) // 2, (top + bottom) // 2)
+        return ((left + right) // 2, (top + bottom) // 2)
+
+    def press(self, key, *, held=0, origin=None, elapsed=None):
+        point = self.point(key)
         self.clock.return_value += held if elapsed is None else elapsed
         self.app.tap(*point, held=held, origin=point if origin is None else origin)
 
@@ -155,13 +164,102 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(self.app.page, ui.DONE)
         self.press("reboot")
         self.assertEqual(set(self.visible()), {"dismiss", "accept"})
-        self.press("accept")
+        self.press("accept", held=2)
+        self.assertIsNone(self.app.confirm)
         self.assertIsNone(self.app.busy)
         for key in ui.WRITES | {"external", "reboot", "probe", "join", "offline", "check"}:
             with self.assertRaises(ValueError):
                 self.app.work(key)
         self.assertFalse(self.store.mock_calls)
         self.scan.assert_not_called()
+
+    def test_home_only_offers_recheck_or_continue_alongside_reboot(self):
+        a = self.mock_mode()
+        for model, checked, actions in (
+            (self.base, False, {"probe", "reboot"}),
+            (self.base, True, {"advance", "reboot"}),
+            (self.installed, False, {"probe", "reboot"}),
+            (self.installed, True, {"advance", "reboot"}),
+            (self.trial, True, {"advance", "reboot"}),
+        ):
+            with self.subTest(ready=model["ready"], trial=model["trial"], checked=checked):
+                a.model, a.checked = model, checked
+                self.assertEqual(set(self.visible()), actions)
+                a.action("more")
+                self.assertEqual(a.page, ui.HOME)
+                self.assertIsNone(a.busy)
+        self.assert_no_writes()
+
+    def test_maintenance_actions_are_inline_only_for_installed_versions(self):
+        a = self.mock_mode()
+        self.route("advance", "skip")
+        self.assertEqual(a.page, ui.VERSIONS)
+        self.assertFalse((ui.WRITES | {"external"}) & self.visible().keys())
+        self.route("back", "back")
+        a.model = dict(self.installed, active=36, alternate=35)
+        self.route("advance", "skip")
+        self.assertEqual(a.page, ui.VERSIONS)
+        # Exercise the densest version screen, with a local package and an online update.
+        a.network = {"version": 38, "sha256": "b" * 64}
+        self.direct.is_dir.return_value = False
+        hits = self.visible()
+        self.assertTrue({"external", "rollback", "factory", "review"} <= hits.keys())
+        for (first, box), (second, other) in combinations(hits.items(), 2):
+            self.assertTrue(
+                box[2] < other[0] or other[2] < box[0] or box[3] < other[1] or other[3] < box[1],
+                f"overlapping targets: {first}, {second}",
+            )
+        self.assert_no_writes()
+
+    def test_repeat_taps_after_page_changes_cannot_open_reboot(self):
+        a = self.mock_mode(operator=False)
+        self.assertEqual(ui.REBOOT_RECT, (1380, 45, 1614, 131))
+        self.route("advance")
+        # These two footer positions previously became reboot buttons on the next page.
+        for action, target in (("back", ui.HOME), ("finish", ui.DONE)):
+            with self.subTest(action=action):
+                if action == "finish":
+                    self.route("advance", "skip", "review")
+                point = self.point(action)
+                a.tap(*point)
+                a.tap(*point)  # Still showing the old frame.
+                self.assertEqual(a.page, target)
+                hits = self.visible()
+                if target == ui.DONE:
+                    self.assertLess(hits["home"][2], ui.W // 2)
+                a.tap(*point)
+                self.assertIsNone(a.confirm)
+                self.assertIsNone(a.busy)
+                self.assertEqual(a.page, target)
+        self.assert_no_writes()
+
+    def test_reboot_requires_new_two_second_hold_and_release(self):
+        a = self.mock_mode(operator=False)
+        worker = self.mock(a, "work", ("mock reboot", {}))
+        point = self.point("reboot")
+        a.tap(*point)
+        a.tap(*point)
+        self.assertEqual(set(self.visible()), {"dismiss", "accept"})
+        self.assertTrue(a.needs_hold())
+        a.tap(*point)
+        self.press("accept", held=2.1, elapsed=0.5)  # Started before the dialog was visible.
+        self.press("accept", held=2.1, origin=point)
+        self.press("accept", held=1.99)
+        self.press("accept")
+        self.assertTrue(a.short_press)
+        self.assertTrue(a.needs_hold())
+        accept = self.point("accept")
+        self.clock.return_value += 2
+        a.press_animation((*accept, 2))
+        self.assertEqual(a.hold, 1)
+        self.visible()
+        worker.assert_not_called()
+        a.tap(*accept, held=2, origin=accept)
+        a.tap(*accept, held=2, origin=accept)
+        self.drain()
+        worker.assert_called_once_with("reboot", "", "")
+        self.assertIsNone(a.confirm)
+        self.assert_no_writes()
 
     def test_credential_dialog_and_pagination(self):
         a = self.app
@@ -208,7 +306,7 @@ class InterfaceTests(unittest.TestCase):
         self.route("clock", *("digit" + c for c in "202612311159"))
         with (
             patch.object(ui.os, "geteuid", return_value=0),
-            patch.object(ui.center.probe, "_identity", return_value=dict(boot_environment="uboot-ram")),
+            patch.object(ui.center.probe, "_identity", return_value={"boot_environment": "uboot-ram"}),
         ):
             self.press("apply-clock")
         clock.assert_called_once_with(
@@ -225,8 +323,9 @@ class InterfaceTests(unittest.TestCase):
         self.route("advance", "skip", "pick-candidate", "review")
         self.assertIn("finish", self.visible())
         self.assertFalse((ui.WRITES | {"external"}) & self.visible().keys())
-        self.route("back", "back", "back", "more")
-        for model in (self.base, self.installed, dict(self.trial, consumed=True)):
+        self.press("back")
+        self.assertEqual(a.page, ui.VERSIONS)
+        for model in (self.installed, dict(self.trial, consumed=True)):
             a.model = model
             self.assertFalse((ui.WRITES | {"external"}) & self.visible().keys())
             for key in ui.WRITES | {"external"}:
@@ -268,7 +367,6 @@ class InterfaceTests(unittest.TestCase):
                 self.assertIsNone(a.package)
                 self.assertNotIn("advance", self.visible())
                 self.assertIn("probe", self.visible())
-                self.press("more")
                 self.assertFalse((ui.WRITES | {"external"}) & self.visible().keys())
                 for key in ui.WRITES | {"external"}:
                     with self.assertRaises(ValueError):
@@ -287,6 +385,30 @@ class InterfaceTests(unittest.TestCase):
         self.verify.assert_not_called()
         self.assert_no_writes()
 
+    def test_dismissing_reboot_preserves_inline_maintenance_failure(self):
+        a = self.mock_mode()
+        counters = self.mock(ui.health, "storage", {"nonzero_pages": 32896, "page_bytes": 4096})
+        self.store._empty.side_effect = ValueError("维护区域存在未知内容")
+        a.start("probe")
+        self.drain()
+        self.assertTrue(a.failure)
+        reason = a.message
+        self.assertIn("未确认的数据", reason)
+        self.assertEqual(a.history, ("space-occupied",))
+        self.assertIn("128.5 MiB", a.rows[1][2])
+        counters.assert_called_once_with(self.store)
+        self.route("reboot", "dismiss")
+        self.assertEqual(a.page, ui.HOME)
+        self.assertTrue(a.failure)
+        self.assertEqual(a.message, reason)
+        a.text.reset_mock()
+        self.assertEqual(set(self.visible()), {"probe", "reboot"})
+        lines = [c.args[2] for c in a.text.call_args_list]
+        self.assertEqual(lines.count(reason), 1)
+        self.store._empty.assert_called_once()
+        self.store.backup.assert_not_called()
+        self.assert_no_writes()
+
     def test_low_or_unknown_battery_locks_writes_but_readonly_can_inspect(self):
         a = self.mock_mode()
         for charge in (None, 0, 29):
@@ -298,8 +420,10 @@ class InterfaceTests(unittest.TestCase):
             self.assertNotIn("advance", self.visible())
             self.assertIn("30%", a.message)
             reason = a.message
-            self.route("more", "home")
+            self.route("reboot", "accept", "dismiss")
+            self.assertTrue(a.failure)
             self.assertEqual(a.message, reason)
+            self.assertEqual(set(self.visible()), {"probe", "reboot"})
             for key in ui.WRITES | {"external"}:
                 with self.assertRaises(ValueError):
                     a.work(key)
@@ -336,14 +460,14 @@ class InterfaceTests(unittest.TestCase):
             self.drain()
             self.assertFalse(a.checked)
             self.assertEqual(a.rows[1][1], "bad")
-            self.press("more")
+            self.assertEqual(set(self.visible()), {"probe", "reboot"})
             self.assertNotIn("confirm", self.visible())
         with patch.object(ui.center, "SOURCE", ui.center.digest(b"factory").hex()):
             self.route("probe")
             self.assertTrue(a.checked)
             self.assertIsNone(a.package)
             self.press("advance")
-            self.assertEqual(a.page, ui.MORE)
+            self.assertEqual(a.page, ui.VERSIONS)
             self.assertIn("confirm", self.visible())
         self.assert_no_writes()
 
@@ -423,7 +547,8 @@ class InterfaceTests(unittest.TestCase):
     def test_trial_confirmation_and_cancellation(self):
         a = self.mock_mode(model=self.trial)
         self.press("advance")
-        self.assertEqual(a.page, ui.MORE)
+        self.assertEqual(a.page, ui.VERSIONS)
+        self.scan.assert_not_called()
         self.assertNotIn("confirm", self.visible())
         self.route("cancel", "dismiss")
         self.assert_no_writes()
@@ -488,7 +613,7 @@ class InterfaceTests(unittest.TestCase):
 
     def test_install_keep_does_not_stage_or_consume_package(self):
         a = self.mock_mode()
-        self.route("more", "home", "advance", "skip", "pick-keep", "review", "external", "accept")
+        self.route("advance", "skip", "pick-keep", "review", "external", "accept")
         self.assertIn("install", self.visible())
         self.press("install")
         self.press("accept", held=2)
@@ -500,7 +625,8 @@ class InterfaceTests(unittest.TestCase):
 
     def test_recovery_backup_and_confirmed_uninstall(self):
         a = self.mock_mode(model=self.installed)
-        self.press("more")
+        self.route("advance", "skip")
+        self.assertEqual(a.page, ui.VERSIONS)
         self.assertNotIn("uninstall", self.visible())
         self.route("external", "accept", "uninstall", "dismiss")
         self.store.restore_loader.assert_not_called()
@@ -517,7 +643,7 @@ class InterfaceTests(unittest.TestCase):
             a.page = ui.HOME
             a.checked = True
             self.store.finish.return_value = dict(self.installed, active=expected, alternate=38)
-            self.route("more", command)
+            self.route("advance", "skip", command)
             self.assertTrue(a.needs_hold())
             self.press("accept", held=2)
             self.drain()

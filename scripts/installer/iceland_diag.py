@@ -24,6 +24,19 @@ OPERATOR = Path("/etc/iceland/operator-enabled")
 DOMAIN = b"Iceland-USB-Diag-v1\x00"
 PORT = 29253
 STATES = ("wait", "run", "ok", "bad")
+EVENTS = {
+    "probe-ok",
+    "probe-failed",
+    "device-failed",
+    "space-failed",
+    "space-occupied",
+    "backup-failed",
+    "update-failed",
+} | {
+    name + "-" + outcome
+    for name in ("scan", "join", "check", "online", "offline")
+    for outcome in ("ok", "failed")
+}
 
 
 def enabled(app):
@@ -52,6 +65,9 @@ def report(app, number):
             ram_copy=bool(app.ram_backup),
             slot_b=app.model.get("slot") == "b",
             rows=[state if state in STATES else "unknown" for _, state, _ in app.rows[:4]],
+            events=[
+                code for code in getattr(app, "history", ())[-12:] if type(code) is str and code in EVENTS
+            ],
             wifi=health.wireless(),
         )
     if app.busy:
