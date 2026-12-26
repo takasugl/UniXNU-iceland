@@ -39,11 +39,13 @@ load() {
 # Preserve the tested order for the SPI controller and Novatek driver.
 load spi_geni_qcom && sleep 1 && load nt36536_ts || echo 'Touchscreen module unavailable'
 load qcom_rng || :
+# Both the DSP (SMD) and WLAN (MHI) transports require QRTR first.
+load qrtr || echo 'Driver unavailable: qrtr'
 ip link set lo up
 (
     # The type-C controller depends on PMIC GLINK. Use the stock remoteprocs
     # and dual-role negotiation. Never force peripheral or host role.
-    for mod in exfat hid_generic usbhid qrtr qrtr_smd qcom_pd_mapper qcom_glink_smem qcom_common \
+    for mod in exfat hid_generic usbhid qrtr_smd qcom_pd_mapper qcom_glink_smem qcom_common \
                qcom_sysmon qcom_q6v5 qcom_pil_info qcom_q6v5_pas qcom_battmgr; do
         load "$mod" || echo "Driver unavailable: $mod"
     done
@@ -54,12 +56,23 @@ ip link set lo up
     done
 ) &
 (
-    for mod in rfkill qcom_stats pwrseq_qcom_wcn pci_pwrctrl_pwrseq mhi cfg80211 mac80211 ath12k ath12k_wifi7; do
+    # No udev in this root. Register the IPCR channel driver before the PCI
+    # probe starts WCN7860 firmware, even though ath12k has no ELF dependency.
+    for mod in rfkill qcom_stats pwrseq_qcom_wcn pci_pwrctrl_pwrseq mhi qrtr_mhi \
+               cfg80211 mac80211 ath12k ath12k_wifi7; do
         load "$mod" || echo "Driver unavailable: $mod"
     done
-    # Clear only soft blocks on WLAN. No scan, association, service or DHCP on boot.
-    for r in /sys/class/rfkill/rfkill*; do
-        [ -r "$r/type" ] && [ "$(cat "$r/type")" = wlan ] && echo 0 >"$r/soft"
+    # Firmware and rfkill registration complete asynchronously. Only clear
+    # WLAN's soft block. Do not hold up the GUI, scan, join or request DHCP.
+    n=0
+    while [ "$n" -lt 20 ]; do
+        for r in /sys/class/rfkill/rfkill*; do
+            [ -r "$r/type" ] && [ "$(cat "$r/type")" = wlan ] || continue
+            [ "$(cat "$r/soft")" = 0 ] || echo 0 >"$r/soft"
+            break 2
+        done
+        n=$((n+1))
+        sleep 1
     done
 ) &
 

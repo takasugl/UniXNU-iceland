@@ -468,11 +468,13 @@ class Store:
             "damaged slot image",
         )
 
-    def stage(self, folder):
+    def stage(self, folder, *, expected_sha256=None):
         seq, trial, a, b, page, _ = self._installed()
         require(not trial, "先处理已有的试启动")
         self._verified_slot(a)
-        update = updates.verify(folder, current=max(a[1], b[1]), public_key=self.public_key)
+        update = updates.verify(
+            folder, current=max(a[1], b[1]), public_key=self.public_key, expected_sha256=expected_sha256
+        )
         folder = Path(folder)
         payload = probe.regular(folder / "boot.img", update["size"])
         idx = 2 if a[0] == 1 else 1

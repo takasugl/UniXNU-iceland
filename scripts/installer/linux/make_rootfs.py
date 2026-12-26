@@ -18,10 +18,18 @@ HERE = Path(__file__).resolve().parent
 MULTIARCH = 'aarch64-linux-gnu'
 FONT = 'usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc'
 MODULES = ('rfkill', 'qcom-rng', 'qcom_stats', 'pwrseq-qcom-wcn', 'pci-pwrctrl-pwrseq',
-           'mhi', 'cfg80211', 'mac80211', 'ath12k', 'ath12k_wifi7', 'hid-generic', 'usbhid',
-           'exfat', 'qrtr', 'qrtr-smd', 'qcom_pd_mapper', 'qcom_glink_smem', 'qcom_common',
+           'qrtr', 'mhi', 'qrtr-mhi', 'cfg80211', 'mac80211', 'ath12k', 'ath12k_wifi7',
+           'hid-generic', 'usbhid', 'exfat', 'qrtr-smd', 'qcom_pd_mapper', 'qcom_glink_smem', 'qcom_common',
            'qcom_sysmon', 'qcom_q6v5', 'qcom_pil_info', 'qcom_q6v5_pas', 'qcom_battmgr')
 TOUCH = ('spi-geni-qcom', 'nt36536_ts')
+# These are independent device probes, so ath12k's ELF dependencies do not
+# pull them in. In particular the WLAN firmware uses QRTR over MHI, not SMD.
+WLAN_ALIASES = {
+    'pwrseq_qcom_wcn': 'of:N*T*Cqcom,wcn7860-pmu',
+    'pci_pwrctrl_pwrseq': 'of:N*T*Cpci17cb,110e',
+    'ath12k_wifi7': 'pci:v000017CBd0000110Esv*sd*bc*sc*i*',
+    'qrtr_mhi': 'mhi:IPCR',
+}
 
 
 def check(condition, message):
@@ -148,10 +156,14 @@ def hardware(root, args):
             return sp.check_output(['modinfo', '-F', field, target], text=True).strip()
         check(modinfo('vermagic').startswith(args.kernel_release + ' '), f'wrong module version: {name}')
         check(modinfo('name') == target.stem, f'module name mismatch: {name}')
+        alias = WLAN_ALIASES.get(target.stem)
+        if alias:
+            check(alias in modinfo('alias').splitlines(), f'{name} lacks required device alias {alias}')
         deps = set(filter(None, modinfo('depends').split(',')))
         check(deps <= loaded, f'module dependencies not met: {deps - loaded}')
         loaded.add(modinfo('name'))
         target.chmod(0o644)
+    check(WLAN_ALIASES.keys() <= loaded, 'missing WCN7860 device driver')
     for name in ('regulatory.db', 'regulatory.db.p7s'):
         install(args.regulatory / name, root / 'lib/firmware' / name)
     for name in ('amss.bin', 'aux_ucode.bin', 'board.bin', 'm3.bin', 'qdss.cfg', 'regdb.bin'):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline Wi-Fi backend tests. All process starts, commands and radio I/O are mocked."""
 from pathlib import Path
+import runpy
 import stat
 import subprocess
 import tempfile
@@ -17,6 +18,96 @@ def bss(name, signal=-59, auth='PSK', pair='CCMP', private=True):
         data += (f'\tRSN:\t * Version: 1\n\t\t * Group cipher: CCMP\n'
                  f'\t\t * Pairwise ciphers: {pair}\n\t\t * Authentication suites: {auth}\n')
     return data.encode()
+
+
+class WifiProbeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.net = root / 'class/net'
+        self.net.mkdir(parents=True)
+        compat = root / 'firmware/devicetree/base/compatible'
+        compat.parent.mkdir(parents=True)
+        compat.write_bytes(b'oneplus,iceland-cn\0qcom,kaanapali\0')
+        info = root / 'mountinfo'
+        info.write_text('7 1 0:8 / /run rw - tmpfs tmpfs rw\n')
+        for target in (patch.object(wifi, '_SYS', root), patch.object(wifi, '_MOUNTINFO', info),
+                       patch.object(wifi.platform, 'system', return_value='Linux'),
+                       patch.object(wifi.platform, 'machine', return_value='aarch64'),
+                       patch.object(wifi, '_run'), patch.object(wifi, '_spawn'), patch.object(wifi.time, 'sleep')):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def test_initramfs_includes_ipcr_before_firmware(self):
+        # A modinfo dependency-only build can pass with no QRTR/MHI endpoint.
+        linux = Path(__file__).resolve().parent / 'linux'
+        builder = runpy.run_path(str(linux / 'make_rootfs.py'))
+        names = [m.replace('-', '_') for m in builder['MODULES']]
+        self.assertEqual(builder['WLAN_ALIASES']['qrtr_mhi'], 'mhi:IPCR')
+        self.assertTrue(builder['WLAN_ALIASES'].keys() <= set(names))
+        init = (linux / 'init').read_text().replace('\\\n', ' ')
+        self.assertLess(init.index('load qrtr '), init.index(') &'))
+        sequence = init.split('for mod in rfkill ', 1)[1].split(';', 1)[0].split()
+        for order in (names, sequence):
+            self.assertLess(order.index('mhi'), order.index('qrtr_mhi'))
+            self.assertLess(order.index('qrtr_mhi'), order.index('ath12k'))
+            self.assertLess(order.index('ath12k'), order.index('ath12k_wifi7'))
+        self.assertLess(names.index('qrtr'), names.index('qrtr_mhi'))
+
+    def test_driver_stage_codes_are_short_and_safe(self):
+        def expect(code):
+            with self.assertRaises(wifi.WifiError) as caught:
+                wifi._interface()
+            message = str(caught.exception)
+            self.assertTrue(message.startswith(code), message)
+            self.assertLessEqual(len(message), 36)
+            self.assertNotIn('private', message)
+
+        for name in ('qrtr', 'rfkill', 'pwrseq_qcom_wcn', 'pci_pwrctrl_pwrseq', 'mhi',
+                     'cfg80211', 'mac80211', 'ath12k', 'ath12k_wifi7'):
+            (wifi._SYS / 'module' / name).mkdir(parents=True)
+        expect('W01 未加载 qrtr_mhi')
+        (wifi._SYS / 'module/qrtr_mhi').mkdir()
+        chip = wifi._SYS / 'bus/pci/devices/private'
+        chip.mkdir(parents=True)
+        expect('W07')
+        (chip / 'vendor').write_bytes(b'0x17cb\n')
+        (chip / 'device').write_bytes(b'0x1107\n')
+        expect('W02')
+        (chip / 'device').write_bytes(b'0x110e\n')
+        expect('W03')
+        (chip / 'driver').mkdir()
+        expect('W04')
+        channel = wifi._SYS / 'bus/mhi/devices/private_IPCR'
+        channel.mkdir(parents=True)
+        expect('W05')
+        driver = wifi._SYS / 'bus/mhi/drivers/qcom_mhi_qrtr'
+        driver.mkdir(parents=True)
+        (channel / 'driver').symlink_to(driver)
+        expect('W06')
+        self.assertEqual(wifi.status(), '')
+        wifi.time.sleep.assert_not_called()
+        wifi._run.assert_not_called()
+        wifi._spawn.assert_not_called()
+
+    def test_scan_waits_only_for_interface(self):
+        (self.net / 'lo').mkdir()
+        with self.assertRaisesRegex(wifi.WifiError, 'W01'):
+            wifi.scan()
+        self.assertEqual(wifi.time.sleep.call_count, 15)
+        wifi._run.assert_not_called()
+        wifi.time.sleep.reset_mock()
+        wifi.time.sleep.side_effect = lambda _: (self.net / 'wlan0/phy80211').mkdir(parents=True)
+        wifi._run.side_effect = [b'', bss('Example')]
+        self.assertEqual(wifi.scan()[0]['ssid'], 'Example')
+        self.assertEqual(wifi._run.call_count, 2)
+        wifi._run.assert_called_with([wifi.IW, 'dev', 'wlan0', 'scan'], 20)
+        wifi.time.sleep.assert_called_once()
+        (self.net / 'wlp1s0/phy80211').mkdir(parents=True)
+        with self.assertRaisesRegex(wifi.WifiError, '多个无线接口'):
+            wifi.scan()
+        wifi._spawn.assert_not_called()
 
 
 class WifiTest(unittest.TestCase):

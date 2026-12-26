@@ -13,6 +13,37 @@
 
 `ubuntu-noble.sha256` 固定 Pillow、Noto Sans CJK、iw、wpa_supplicant 和部分动态库的 Ubuntu 包。缺少缓存时脚本会按精确版本执行 `apt-get download` 并校验后解包，不改构建机的已安装包。已下架的包可用原始校验匹配的缓存。其余系统库仍需在当前环境可用，缺失时会提示具体库名。构建会检查镜像内的 ELF 依赖、内核模块版本和装载顺序。
 
+## 触屏驱动与长按验收
+
+先核对 [NT36536 原始轴补丁](nt36536-raw-axes.patch)。本板的设备树声明触控原始宽高为 24000 × 33920，反转 X 后交换两轴。Linux 的 `touchscreen_parse_properties()` 在交换前保存 `prop.max_x` 与 `prop.max_y`。如果驱动也交换范围再校验原始报文，横屏逻辑列 1200 至 1695 会丢失触点。补丁改用原始上限，并忽略无效的 0 号触点。保持设备树和界面坐标换算不变。
+
+以下命令从板级仓库根目录运行。使用与目标 Image 相同的内核源码 `KERNEL_SRC` 和已完成编译的目录 `KERNEL_BUILD`（含生成头文件、匹配的 `Module.symvers` 和 `CONFIG_TOUCHSCREEN_NT36536_SPI=m`）。示例使用 LLVM 工具链。将现有匹配的 `spi-geni-qcom.ko` 路径放入 `SPI_MODULE`。操作只处理临时副本，已有等效修复时可直接使用对应模块。
+
+```sh
+set -eu
+L="$PWD/scripts/installer/linux"
+src="$KERNEL_SRC/drivers/input/touchscreen/nt36536"
+tmp=$(mktemp -d)
+cp "$src"/Makefile "$src"/nt36xxx*.c "$src"/nt36xxx*.h "$tmp/"
+patch -d "$tmp" --forward --fuzz=0 -p1 -i "$L/nt36536-raw-axes.patch"
+make -C "$KERNEL_BUILD" M="$tmp" ARCH=arm64 LLVM=1 modules
+test "$(modinfo -F vermagic "$tmp/nt36536_ts.ko")" = "$(modinfo -F vermagic "$SPI_MODULE")"
+TOUCH_MODULES=$(mktemp -d)
+cp "$SPI_MODULE" "$TOUCH_MODULES/spi-geni-qcom.ko"
+cp "$tmp/nt36536_ts.ko" "$TOUCH_MODULES/"
+(cd scripts/installer && python3 -B -m unittest -v test_iceland_screen)
+```
+
+在只读 RAM 环境等待欢迎页检查完成，点击右侧「设备详情」，再点左侧「返回」。点「继续」自动扫描，在无线页面测试「重新扫描」的右半边。可另在配套 Linux 环境通过 `evtest` 检查横屏两端是否能读到接近 0 和 33919 的 `ABS_MT_POSITION_X`。单元测试只模拟 evdev 报文，不验证内核是否上报。
+
+长按测试覆盖触屏、USB 鼠标和键盘触控板实体按键。界面使用 `contact()` 更新进度，抬起后通过 `held_seconds` 判定持续时间。危险操作须按住至少 2 秒，短按、超出 22 个逻辑像素后再返回、增加第二个触点、丢包或时间倒退均不得确认。请在模拟环境验证危险动作，实机只读测试无需写入。
+
+## 无线和时钟
+
+精简根文件系统没有 udev。初始化先装载 QRTR，再在 MHI 与 ath12k 之间显式装入 `qrtr_mhi`，使 IPCR 通道可用。仅解除 WLAN 的软阻塞。无线页面扫描失败时可以离线继续。W01 表示必需模块没有加载，W02 与 W03 分别表示未枚举到芯片、芯片未绑定驱动，W04 与 W05 对应 IPCR 通道未出现、未绑定，W06 表示仍在等待无线接口，W07 表示无法读取驱动状态。
+
+当设备 RTC 停留在 1970 年时，向导会在联网检查前提示输入北京时间。手动确认只设置当前 Linux 环境的系统时钟，不调用 hwclock 或关闭证书验证。内核输入设备统一使用单调时钟，校时不会延长确认触点的持续时间。
+
 ## 生成根文件系统
 
 从板级仓库根目录执行。下列环境变量分别指向本地的内核版本、模块目录、两个触摸模块所在的目录、触摸固件文件、无线固件目录、DSP 固件目录、无线监管数据库目录、UniXNU 源码树、公钥文件和输出目录。
@@ -30,11 +61,13 @@ python3 -B "$L/make_rootfs.py" \
 | 输入 | 所需内容 |
 | --- | --- |
 | MODULES | 对应内核的 modules.dep 和 kernel/ 下的 .ko.zst 文件 |
-| TOUCH_MODULES | spi-geni-qcom.ko 和 nt36536_ts.ko |
+| TOUCH_MODULES | spi-geni-qcom.ko 和已修正原始坐标检查的 nt36536_ts.ko |
 | TOUCH_FIRMWARE | novatek_nt36536_fw.bin |
 | WIFI_FIRMWARE | ath12k/WCN7860/hw2.0/ 下的 amss.bin、aux_ucode.bin、board.bin、m3.bin、qdss.cfg、regdb.bin |
 | DSP_FIRMWARE | adsp.mbn、adsp_dtb.mbn、cdsp.mbn、cdsp_dtb.mbn |
 | REGULATORY | regulatory.db 和 regulatory.db.p7s |
+
+仅构建根文件系统而未传入签名部署包时，尚未安装入口的设备会在检查中提示缺少配套安装包。首用版须添加 `--provision DIR`，推荐一并指定 `--offline DIR`。驻留版先独立生成，随后与引导头配对并在主机签名。
 
 默认镜像把已枚举的 UFS 设备和分区设为只读，不挂载系统卷。初始化仅挂载虚拟文件系统，加载触控、无线、USB 和电源相关模块，随后启动 `/opt/iceland/tablet.py`。连接 Wi-Fi 和向可移动介质导出备份均由用户触发。没有自动关联、SSH、登录终端、无人值守安装或自动重试写入。界面缺失或程序退出时保留只读状态。
 
@@ -60,4 +93,4 @@ python3 -B "$L/make_ram.py" \
 
 `abl_slot.py` 与 `abl_slot.h` 只在前级解析 ABL 已装载的 v4 bootconfig。长度和校验和均正确、槽位字段有效且 DT 参数无冲突时，才通过 `ice.abl_slot` 传递槽位。无法确认时不猜测，不修改槽位或 GPT。脚本同时保留 `abl_boot_mode` 原有逻辑。
 
-`check_abl_slot.py` 覆盖截断、坏校验、重复、引号、冲突等输入。构建中的 ARM64 检查覆盖 Python、TLS、签名工具、Noto 中文字形、五个界面、软键盘和 3392×2400 内存帧缓冲。真实触控方向、USB 主机协商、无线连接、硬件开机和重启仍需单独在本机验证。
+`check_abl_slot.py` 覆盖截断、坏校验、重复、引号、冲突等输入。构建中的 ARM64 检查覆盖 Python、TLS、签名工具、Noto 中文字形、六个界面、软键盘和 3392×2400 内存帧缓冲。真实触控方向、USB 主机协商、无线连接、硬件开机和重启仍需单独在本机验证。

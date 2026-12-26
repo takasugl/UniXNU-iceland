@@ -3,6 +3,7 @@
 """Iceland 0.2. Standalone landscape touch UI. --preview never accesses hardware."""
 
 import argparse
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import math
 import os
@@ -11,6 +12,7 @@ import queue
 import secrets
 import subprocess
 import threading
+import time
 
 from PIL import Image, ImageDraw, ImageFont
 import iceland_center as center
@@ -19,7 +21,16 @@ import iceland_wifi as wifi
 from iceland_usb import mounted
 
 W, H = 1696, 1200
-PAGES = ["设备总览", "接管与备份", "系统更新", "恢复与回退", "无线网络"]
+HOME, WIFI, VERSIONS, REVIEW, DONE, MORE = range(6)
+HOLD_RECT = (847, 697, 1301, 779)
+
+
+def in_hold(point):
+    return bool(
+        point and HOLD_RECT[0] <= point[0] <= HOLD_RECT[2] and HOLD_RECT[1] <= point[1] <= HOLD_RECT[3]
+    )
+
+
 ACCENT = "#275ee7"
 INK = "#162239"
 MUTED = "#63738a"
@@ -31,6 +42,21 @@ ORANGE = "#ae551a"
 FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
 OFFLINE = Path("/opt/offline")
 DEPLOY = Path("/opt/provision")
+CHINA = timezone(timedelta(hours=8))
+
+
+def local_now():
+    return datetime.now(CHINA)
+
+
+def local_timestamp(digits):
+    if len(digits) != 12 or not digits.isascii() or not digits.isdigit():
+        return None
+    try:
+        value = datetime(int(digits[:4]), *(int(digits[i : i + 2]) for i in range(4, 12, 2)), tzinfo=CHINA)
+        return value.timestamp() if 2026 <= value.year <= 2099 else None
+    except ValueError:
+        return None
 
 
 @lru_cache(maxsize=54)
@@ -43,31 +69,42 @@ def font(size):
     raise RuntimeError("missing Chinese UI font")
 
 
-@lru_cache(maxsize=1)
-def landscape():
-    """Original vector landscape. Render once, never allocate at scanout size."""
-    w, h = 1136, 308
-    img = Image.new("RGB", (w, h))
-    d = ImageDraw.Draw(img)
-    for x in range(w):
-        t = x / w
-        d.line((x, 0, x, h), fill=(int(28 + 56 * t), int(52 + 115 * t), int(118 + 125 * t)))
-    d.ellipse((889, 42, 999, 152), "#e2f2ff")
-    for color, points in [
-        ("#99caef", [(450, 308), (724, 118), (819, 195), (1021, 83), (1136, 132)]),
-        ("#659fee", [(465, 308), (658, 194), (719, 218), (860, 87), (937, 163), (1003, 145), (1136, 236)]),
-        ("#4076d8", [(412, 308), (639, 169), (720, 242), (801, 212), (894, 255), (1091, 116), (1136, 159)]),
-        ("#2856b2", [(400, 308), (683, 231), (779, 265), (910, 208), (990, 260), (1136, 195)]),
-        ("#163786", [(585, 308), (876, 263), (955, 291), (1136, 240)]),
-    ]:
-        d.polygon(points + [(w, h)], fill=color)
-    d.polygon(
-        [(793, 149), (860, 87), (918, 144), (876, 122), (857, 140), (847, 126), (825, 143), (827, 128)],
-        "#e9f8ff",
-    )
-    mask = Image.new("L", img.size)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), 34, fill=255)
-    return img, mask
+def fresh_rows():
+    return [(title, "wait", "等待中") for title in ("双系统", "维护空间", "引导备份", "系统更新")]
+
+
+def system_line(model):
+    return "macOS plus" + str(model["active"]) + "   ·   Android   ·   B 槽   ·   Data 283 GiB"
+
+
+@lru_cache(maxsize=2)
+def backdrop(welcome):
+    """Keep the repeated animation frames cheap on the framebuffer."""
+    sky = Image.new("RGB", (1, H))
+    for y in range(H):
+        t = min(1, y / 970)
+        sky.putpixel((0, y), (int(228 + 19 * t), int(240 + 9 * t), 255))
+    scene = sky.resize((W, H))
+    if welcome:
+        # Layered ice silhouettes outside the reading area.
+        art = ImageDraw.Draw(scene, "RGBA")
+        for tone, points in (
+            (
+                (179, 208, 255, 65),
+                [(0, 420), (100, 466), (308, 300), (589, 603), (1305, 496), (1480, 333), (1696, 508)],
+            ),
+            (
+                (171, 207, 255, 72),
+                [(0, 612), (174, 455), (482, 662), (1290, 565), (1563, 473), (1696, 360)],
+            ),
+            (
+                (244, 250, 255, 170),
+                [(0, 498), (240, 690), (425, 572), (1312, 701), (1459, 621), (1696, 596)],
+            ),
+            ((248, 250, 255, 235), [(0, 803), (361, 690), (1144, 659), (1520, 788), (1696, 719)]),
+        ):
+            art.polygon([*points, (W, H), (0, H)], tone)
+    return scene
 
 
 class App:
@@ -75,9 +112,16 @@ class App:
         self.preview = preview
         marker = Path("/etc/iceland/operator-enabled")
         self.operator = not preview and marker.is_file() and marker.read_text().strip() == "v0.2"
-        self.store = None if preview else center.Store(armed=self.operator)
-        self.page = 0
-        self.message = "确认无误后，再选择下一步。"
+        self.store = None if preview else center.Store(armed=self.operator, checkpoint=self.write_progress)
+        self.page = HOME
+        self.choice = "keep"
+        self.operation = None
+        self.hold = 0
+        self.short_press = False
+        self.confirm_since = None
+        self.message = ""
+        self.rows = fresh_rows()
+        self.checked = False
         self.busy = self.confirm = self.network = self.snapshot = self.package = None
         self.model = {}
         self.ssid = ""
@@ -92,10 +136,15 @@ class App:
         self.failure = False
         self.progress = 0
         self.ram_backup = False
+        self.check_error = ""
+        self.clock_input = None
         self.charge = None
         if preview:
             self.model = dict(
                 active=32,
+                alternate=32,
+                owned=False,
+                consumed=False,
                 slot="b",
                 boot_environment="uboot-ram",
                 layout={"android_bytes": 169398517760},
@@ -105,6 +154,20 @@ class App:
             )
             self.message = "离线界面演示。未连接设备。"
             self.charge = 82
+            self.package = dict(version=37, directory=None)
+            self.checked = True
+            self.rows = [
+                (t, "ok", d)
+                for (t, _, _), d in zip(
+                    self.rows,
+                    [
+                        system_line(self.model),
+                        "已确认 512 MiB 空闲",
+                        "内存副本已验证，重启后清除",
+                        "plus37 已验证",
+                    ],
+                )
+            ]
 
     def rect(self, box, fill=WHITE, r=24, border=None):
         self.d.rounded_rectangle(box, r, fill=fill, outline=border, width=2)
@@ -134,313 +197,394 @@ class App:
         if enabled:
             self.hits.append((box, key))
 
-    def icon(self, i, x, y, color):
-        def line(points):
-            self.d.line([(x + a, y + b) for a, b in points], color, 4, joint="curve")
-
-        def box(a, b, c, d):
-            return x + a, y + b, x + c, y + d
-
-        if i == 0:
-            self.d.rounded_rectangle(box(-18, -13, 18, 13), 5, outline=color, width=3)
-            line([(-7, 8), (7, 8)])
-        if i == 1:
-            self.d.rounded_rectangle(box(-16, -8, 16, 16), 4, outline=color, width=3)
-            line([(-12, -14), (12, -14)])
-            line([(-7, 1), (7, 1)])
-        if i == 2:
-            line([(0, -16), (0, 8)])
-            line([(-10, -2), (0, 8), (10, -2)])
-            line([(-16, 8), (-16, 16), (16, 16), (16, 8)])
-        if i == 3:
-            self.d.arc(box(-15, -15, 15, 15), 172, 475, fill=color, width=4)
-            line([(-17, -10), (-16, 1), (-5, 0)])
-            line([(0, -9), (0, 0), (7, 4)])
-        if i == 4:
-            for r in (14, 23, 32):
-                self.d.arc(box(-r, 17 - r, r, 17 + r), 226, 314, fill=color, width=4)
-            self.d.ellipse(box(-3, 10, 3, 16), color)
-
     def chrome(self):
-        self.d.rectangle((0, 0, 419, H), fill="#e8eef8")
-        self.rect((48, 57, 130, 139), ACCENT, 22)
-        self.d.polygon([(58, 118), (87, 77), (104, 98), (111, 92), (122, 118)], WHITE)
-        self.d.polygon([(77, 118), (91, 100), (107, 118)], "#9dc6ff")
-        self.text(153, 82, "Iceland", 41, bold=True)
-        self.text(155, 124, "维护中心   v0.2", 24, MUTED)
-        for i, p in enumerate(PAGES):
-            y = 202 + 94 * i
-            if i == self.page:
-                self.rect((30, y, 389, y + 80), WHITE, 21)
-            c = ACCENT if i == self.page else "#485d77"
-            self.icon(i, 80, y + 40, c)
-            self.text(132, y + 40, p, 30, c, bold=i == self.page)
-            self.hits.append(((30, y, 389, y + 80), "page" + str(i)))
-        if self.model:
-            power = "电量待识别" if self.charge is None else "电池   " + str(self.charge) + "%"
-            self.text(
-                59, 872, power, 25, MUTED if self.charge is not None and self.charge >= 30 else ORANGE
-            )
-        self.d.line((52, 932, 363, 932), "#d3deed", 2)
-        self.icon(4, 73, 994, OK if self.ip else MUTED)
-        self.text(113, 993, self.ip or "未连接 Wi-Fi", 25, OK if self.ip else MUTED, limit=270)
-        self.button((43, 1060, 375, 1138), "重新启动", "reboot")
-        self.text(488, 95, PAGES[self.page], 49, bold=True)
-        self.rect((1332, 62, 1622, 132), "#e3f3ec" if self.operator else "#e4edff", 35)
-        self.d.ellipse((1366, 90, 1380, 104), OK if self.operator else ACCENT)
-        self.text(
-            1400,
-            97,
-            "离线演示" if self.preview else ("需手动确认" if self.operator else "只读测试模式"),
-            25,
-            OK if self.operator else ACCENT,
-        )
+        self.rect((100, 62, 155, 117), ACCENT, 16)
+        self.d.polygon([(107, 105), (126, 74), (139, 90), (144, 85), (150, 105)], WHITE)
+        self.d.polygon([(119, 105), (130, 92), (140, 105)], "#a4caff")
+        self.text(177, 87, "Iceland", 32, bold=True)
+        self.text(315, 89, "v0.2", 23, MUTED)
+        if self.page != MORE:
+            for i, caption in enumerate(("检查", "联网", "选择", "确认", "完成")):
+                x = 556 + i * 130
+                c = ACCENT if self.page == i else OK if self.page > i else "#8192ad"
+                self.rect((x, 66, x + 64, 74), c if i <= self.page else "#dbe3ee", 4)
+                self.text(x + 32, 104, caption, 23, c, "mm", bold=i == self.page)
+        if self.charge is None:
+            self.text(1599, 89, "电量未知", 23, ORANGE, "rm")
+        else:
+            self.text(1552, 88, str(self.charge) + "%", 24, MUTED, "rm")
+            self.d.rounded_rectangle((1562, 78, 1601, 100), 6, outline=MUTED, width=2)
+            self.d.rectangle((1603, 84, 1605, 93), MUTED)
+            if self.charge > 5:
+                self.d.rounded_rectangle(
+                    (1566, 82, 1566 + int(self.charge * 0.31), 96),
+                    3,
+                    fill=OK if self.charge >= 30 else ORANGE,
+                )
+        badge = "离线演示" if self.preview else "操作模式" if self.operator else "只读测试"
+        self.rect((1298, 62, 1448, 116), SOFT, 27)
+        self.text(1373, 89, badge, 24, ACCENT, "mm")
+        if self.ssid or self.clock_input is not None:
+            return
         if self.busy:
-            self.d.line((490, 1048, 1622, 1048), SEP, 7)
-            x = 490 + int(880 * (0.5 + 0.5 * math.sin(self.progress)))
-            self.d.line((x, 1048, x + 250, 1048), ACCENT, 7)
-        self.text(
-            490,
-            1100,
-            self.busy or self.message,
-            25,
-            ACCENT if self.busy else ORANGE if self.failure else MUTED,
-            limit=1120,
-        )
+            self.d.line((337, 928, 1359, 928), SEP, 7)
+            x = 337 + int(790 * (0.5 + 0.5 * math.sin(self.progress)))
+            self.d.line((x, 928, x + 230, 928), ACCENT, 7)
+            self.text(848, 1020, self.busy, 31, ACCENT, "mm", limit=1430, bold=True)
+        elif self.message and self.page != DONE:
+            self.text(
+                848,
+                1128,
+                self.message,
+                25,
+                ORANGE if self.failure else MUTED,
+                "mm",
+                limit=1480,
+                bold=self.failure,
+            )
 
-    def row(self, y, title, detail, action=None, key=None, enabled=True, accent=False):
-        self.rect((486, y, 1622, y + 144))
-        self.text(526, y + 48, title, 31, bold=True, limit=787 if key else 1040)
-        self.text(526, y + 100, detail, 24, MUTED, limit=790 if key else 1050)
-        if key:
-            self.button((1340, y + 34, 1580, y + 110), action, key, accent, enabled)
+    def title(self, heading, sub):
+        self.text(848, 227, heading, 58, INK, "mm", bold=True)
+        self.text(848, 311, sub, 28, MUTED, "mm", limit=1270)
+
+    def footer(self, label, cmd, left="上一步", back="back", extra="", extra_key=""):
+        if self.busy:
+            return
+        if left:
+            self.button((296, 968, 569, 1066), left, back)
+        self.button((640, 968, 1056, 1066), label, cmd, True)
+        if extra:
+            self.button((1127, 968, 1400, 1066), extra, extra_key)
+
+    def summary(self, rows, top=400):
+        h = 106
+        self.rect((312, top, 1384, top + h * len(rows)), WHITE, 32)
+        for i, (name, state, value) in enumerate(rows):
+            y = top + i * h + 53
+            if i:
+                self.d.line((382, y - 53, 1344, y - 53), SEP, 2)
+            x = 368
+            c = {"ok": OK, "bad": ORANGE, "wait": "#99a7bd", "run": ACCENT, "info": ACCENT}[state]
+            self.d.ellipse((x - 15, y - 15, x + 15, y + 15), c if state != "wait" else SEP)
+            if state == "ok":
+                self.d.line([(x - 8, y - 1), (x - 2, y + 6), (x + 9, y - 7)], WHITE, 4, joint="curve")
+            elif state == "bad":
+                self.text(x, y, "!", 23, WHITE, "mm", bold=True)
+            elif state != "wait":
+                self.d.ellipse((x - 5, y - 5, x + 5, y + 5), WHITE)
+            self.text(408, y, name, 28, INK, bold=True)
+            self.text(1337, y, value, 26, MUTED if state == "ok" else c, "rm", limit=720)
+
+    def writable(self):
+        m = self.model
+        return bool(
+            self.operator
+            and m
+            and m.get("slot") == "b"
+            and m.get("boot_environment") == "uboot-ram"
+            and not m.get("occupied")
+        )
 
     def overview(self):
         m = self.model
-        art, mask = landscape()
-        self.canvas.paste(art, (486, 177), mask)
-        self.text(538, 244, "ONEPLUS     /     OPD2513", 24, "#bbd8ff")
-        self.text(534, 322, "OnePlus Pad 3 Pro", 51, WHITE, bold=True)
-        line = (
-            ("macOS 27.3    ·    plus" + str(m["active"]) + "    /    Android") if m else "等待核验当前安装"
-        )
-        self.text(538, 416, line, 26, "#dcecff")
-        for i, (label, value) in enumerate(
-            [
-                ("macOS 分区", "300 GiB"),
-                ("Data 数据卷", "283 GiB"),
-                (
-                    "Android 用户空间",
-                    ("%.2f GiB" % (m["layout"]["android_bytes"] / (1 << 30))) if m else "",
-                ),
-            ]
-        ):
-            x = 486 + i * 384
-            self.rect((x, 513, x + 368, 691))
-            self.text(x + 35, 564, label, 25, MUTED)
-            self.text(x + 33, 634, value if m else "—", 39, bold=True)
-        slot = (m.get("slot") or "").upper()
-        env = (
-            "U-Boot   ·   "
-            + (slot + " 槽" if slot else "槽位未确认")
-            + "   ·   "
-            + ("机身维护已安装" if m.get("ready") else "临时维护环境")
-        )
-        self.row(718, "启动环境", env if m else "正在等待检查结果", "重新检测", "probe")
-        self.row(
-            880,
-            "系统更新" if m.get("ready") else "保留双系统",
-            "内核和驱动作为完整启动包更新。" if m.get("ready") else "先备份现有引导，再检查是否可以接管。",
-            "查看更新" if m.get("ready") else "查看接管",
-            "page2" if m.get("ready") else "page1",
-            True,
-            True,
-        )
-
-    def pages(self):
-        m = self.model
-        active = m.get("active", 32)
-        other = m.get("alternate", 32)
-        can = bool(
-            m
-            and self.operator
-            and not m.get("occupied")
-            and m.get("slot") == "b"
-            and m.get("boot_environment") == "uboot-ram"
-        )
-        ready = can and m["ready"]
-        trial = m.get("trial", False)
-        y = [195, 363, 531, 699, 867]
-        if self.page == 0:
-            self.overview()
-        elif self.page == 1:
-            self.row(
-                y[0],
-                "固定布局检查",
-                "已核对 B 槽、300 GiB 分区和 283 GiB Data 元数据。"
-                if m.get("slot") == "b"
-                else "只支持已安装的 300 GiB 分区和有效的 283 GiB Data。",
-                "重新检测",
-                "probe",
-            )
-            self.row(
-                y[1],
-                "引导备份",
-                "保存 boot_b 和分区校验资料，不包含个人文件。",
-                "已备份到内存" if self.ram_backup else "备份到内存",
-                "backup",
-                bool(m) and not self.ram_backup,
-            )
-            self.row(
-                y[2],
-                "外接 U 盘备份",
-                "需要一个独立分区和至少 120 MiB 可用空间。",
-                "备份到 U 盘",
-                "external",
-                can,
-                True,
-            )
-            self.row(
-                y[3],
-                "维护区域检查",
-                "检查 Data 以外末尾 512 MiB 是否全部为空，发现内容就停止。",
-                "检查空间",
-                "space",
-                bool(m),
-            )
-            valid = bool(self.snapshot and self.snapshot[2])
-            self.row(
-                y[4],
-                "安装机身入口" if not m.get("ready") else "机身入口已安装",
-                "保留原 macOS 和 Android，新增维护中心。需首用包与本次外接备份。",
-                "安装入口",
-                "install",
-                bool(can and valid and not m["ready"] and DEPLOY.is_dir()),
-                True,
-            )
-        elif self.page == 2:
-            self.row(
-                y[0],
-                "来自个人仓库的更新",
-                "takasugl / UniXNU-iceland   ·   Ed25519 签名",
-                "检查更新",
-                "check",
-                bool(m),
-                True,
-            )
-            self.row(
-                y[1],
-                "下载并验证",
-                "只接收签名、机型、版本和完整性都匹配的启动包。",
-                "下载到内存",
-                "online",
-                bool(self.network),
-            )
-            self.row(
-                y[2],
-                "离线启动包",
-                "使用本次引导附带的本地签名版本，无需联网。"
-                if OFFLINE.is_dir()
-                else "从 U 盘根目录的 Iceland-Update 文件夹加载签名包。",
-                "验证本地包" if OFFLINE.is_dir() else "从 U 盘读取",
-                "offline",
-                bool(m),
-            )
-            self.row(
-                y[3],
-                "试启动 plus" + str(self.package["version"]) if self.package else "试启动新版",
-                "写入备用区。新版本只启动一次，确认前下次仍回原版。",
-                "准备试启动",
-                "stage",
-                bool(ready and not trial and self.package),
-                True,
-            )
-            self.row(
-                y[4],
-                "试启动 plus" + str(other) if trial else "试启动结果",
-                "请核对新版能进入桌面，失败时在“恢复与回退”中取消。"
-                if trial
-                else "请先验证新版能进桌面，再回维护中心确认保留。",
-                "确认已进桌面",
-                "confirm",
-                bool(ready and m.get("consumed")),
-            )
-        elif self.page == 3:
-            self.row(
-                y[0],
-                "当前默认系统",
-                ("macOS  ·  plus" + str(active)) if m else "未检测到可用系统",
-                "检测状态",
-                "probe",
-            )
-            self.row(
-                y[1],
-                "待确认版本" + ("   plus" + str(other) if trial else ""),
-                "取消试启动，继续使用已确认版本。",
-                "取消试启动",
-                "cancel",
-                ready and trial,
-            )
-            self.row(
-                y[2],
-                "上一个启动包",
-                "只切换启动镜像，保留 Data。",
-                "切回上一版",
-                "rollback",
-                ready and not trial and other != active,
-            )
-            self.row(
-                y[3],
-                "内置 plus32",
-                "从原来的 boot_b 启动 macOS，保留维护入口。",
-                "恢复默认",
-                "factory",
-                ready,
-            )
-            self.row(
-                y[4],
-                "移除维护入口",
-                "恢复原版菜单。保留维护区备份，不擦除磁盘。",
-                "恢复引导",
-                "uninstall",
-                bool(ready and self.snapshot and self.snapshot[2]),
+        self.text(848, 235, "你好", 94, ACCENT, "mm", bold=True)
+        self.text(848, 351, "欢迎使用 Iceland 安装与维护向导", 39, INK, "mm", bold=True)
+        subtitle = "OnePlus Pad 3 Pro     ·     OPD2513     ·     macOS 27.3"
+        if self.failure:
+            subtitle = "暂时无法继续，请查看下方提示。"
+        elif self.checked and not self.operator:
+            subtitle = "检查通过，可以预览安装方案。本次不会写入机身。"
+        elif self.checked:
+            subtitle = "检查通过，可以继续。" if not m.get("trial") else "有一个试用版本等待处理。"
+        self.text(848, 420, subtitle, 26, ORANGE if self.failure else MUTED, "mm")
+        self.summary(self.rows, 473)
+        if self.checked:
+            trial = m.get("trial")
+            self.footer(
+                "查看试用结果" if trial else "继续",
+                "advance",
+                "退出并重启",
+                "reboot",
+                "维护选项" if m.get("ready") else "设备详情",
+                "more",
             )
         else:
-            self.row(
-                y[0],
-                "无线网络",
-                self.ip or "支持 WPA2 个人版，凭据只用于本次启动。",
-                "重新扫描",
-                "scan",
-                True,
-                True,
-            )
-            for i, n in enumerate(self.networks[self.offset : self.offset + 3]):
-                self.row(
-                    y[i + 1],
-                    n["ssid"],
-                    n["security"] + "   ·   " + str(n["signal"]) + " dBm",
-                    "连接" if n["security"] == wifi.WPA2 else "不支持",
-                    "net" + str(i + self.offset),
-                    n["security"] == wifi.WPA2,
-                )
-            if not self.networks:
-                self.text(525, 472, "点击“重新扫描”查找附近的网络。", 27, MUTED)
-            self.button((486, 885, 722, 961), "上一页", "prev", False, self.offset > 0)
+            self.footer("重新检查", "probe", "退出并重启", "reboot", "查看详情", "more")
+
+    def option(self, y, label, detail, cmd, enabled=True, selected=False):
+        self.rect((312, y, 1384, y + 115), SOFT if selected else WHITE, 24, ACCENT if selected else None)
+        self.text(356, y + 57, label, 29, ACCENT if selected else INK, bold=True, limit=470)
+        self.text(1282, y + 57, detail, 24, MUTED, "rm", limit=445)
+        if enabled:
+            if selected:
+                self.d.ellipse((1310, y + 40, 1344, y + 74), ACCENT)
+                self.d.line([(1318, y + 57), (1325, y + 64), (1337, y + 50)], WHITE, 4, joint="curve")
+            else:
+                self.d.line([(1320, y + 47), (1331, y + 57), (1320, y + 67)], ACCENT, 4)
+            self.hits.append(((312, y, 1384, y + 115), cmd))
+
+    def wireless(self):
+        now = local_now()
+        wrong_time = not 2026 <= now.year <= 2099
+        self.title(
+            "连接 Wi-Fi",
+            "连接后可以检查更新。也可以跳过，使用本地已验证的版本。"
+            if self.package
+            else "连接后可以检查更新。也可以跳过，从 U 盘读取更新。",
+        )
+        self.text(
+            324,
+            400,
+            "已连接   " + self.ip if self.ip else "附近的网络",
+            26,
+            OK if self.ip else INK,
+            bold=True,
+        )
+        self.button((1137, 355, 1384, 439), "重新扫描", "scan", enabled=not self.busy)
+        if self.ip:
             self.button(
-                (1385, 885, 1621, 961), "下一页", "next", False, self.offset + 3 < len(self.networks)
+                (720, 355, 1105, 439),
+                "时间异常，请校时" if wrong_time else now.strftime("%Y-%m-%d  %H:%M  校时"),
+                "clock",
+                enabled=not self.busy,
+            )
+        for n, net in enumerate(self.networks[self.offset : self.offset + 3]):
+            enabled = net["security"] == wifi.WPA2
+            self.option(
+                467 + n * 135,
+                net["ssid"],
+                str(net["signal"]) + " dBm" if enabled else "仅支持 WPA2 个人版",
+                "net" + str(self.offset + n),
+                enabled,
+            )
+        if not self.networks:
+            self.rect((312, 470, 1384, 824), WHITE, 28)
+            label = (
+                "正在查找附近的网络"
+                if self.operation == "scan"
+                else "已连接 Wi-Fi"
+                if self.ip
+                else "未找到可用网络"
+            )
+            self.text(848, 590, label, 36, INK, "mm", bold=True)
+            self.text(
+                848,
+                672,
+                "可以继续使用本地包，稍后再联网。" if not self.ip else "可以检查在线更新。",
+                26,
+                MUTED,
+                "mm",
+            )
+        if self.offset:
+            self.button((362, 866, 622, 936), "上一页", "prev")
+        if self.offset + 3 < len(self.networks):
+            self.button((1066, 866, 1326, 936), "下一页", "next")
+        self.footer(
+            ("先校时再检查更新" if wrong_time else "检查更新并继续") if self.ip else "跳过联网",
+            ("correct" if wrong_time else "check") if self.ip else "skip",
+            extra="离线继续" if self.ip else "",
+            extra_key="skip",
+        )
+
+    def clock_panel(self):
+        self.title("核对当前时间", "请输入北京时间，用于验证更新网站的证书。只调整本次维护环境的时间。")
+        digits = self.clock_input.ljust(12, "—")
+        self.rect((392, 380, 1304, 524), WHITE, 32)
+        self.text(
+            848,
+            450,
+            f"{digits[:4]} 年  {digits[4:6]} 月  {digits[6:8]} 日     {digits[8:10]} : {digits[10:]}",
+            40,
+            INK,
+            "mm",
+        )
+        for index, digit in enumerate("1234567890"):
+            x, y = 392 + (index % 5) * 186, 558 + (index // 5) * 137
+            self.button(
+                (x, y, x + 168, y + 114), digit, "digit" + digit, enabled=len(self.clock_input) < 12
+            )
+        valid = local_timestamp(self.clock_input) is not None
+        if len(self.clock_input) == 12 and not valid:
+            self.text(848, 883, "请检查日期和时间，使用 24 小时制。", 26, ORANGE, "mm")
+        self.button((296, 968, 569, 1066), "取消", "dismiss")
+        self.button((640, 968, 1056, 1066), "应用时间", "apply-clock", True, valid)
+        self.button((1127, 968, 1400, 1066), "删除", "erase", enabled=bool(self.clock_input))
+
+    def choices(self):
+        ready = self.model.get("ready")
+        active = self.model.get("active", 32)
+        choices = []
+        if self.network:
+            choices.append(
+                ("download", "在线版 plus" + str(self.network["version"]), "下载并验证后才可继续")
+            )
+        if self.package:
+            choices.append(
+                (
+                    "candidate",
+                    "试用 plus" + str(self.package["version"]),
+                    "仅试用一次，确认后才保留" if ready else "安装维护入口，并试用一次新版",
+                )
+            )
+        choices.append(
+            (
+                "keep",
+                "保留 plus" + str(active) if ready else "只安装维护入口",
+                "无需更改" if ready else "继续使用当前的 plus" + str(active),
+            )
+        )
+        if not OFFLINE.is_dir() and not self.preview:
+            choices.append(("usb", "从 U 盘读取", "选择已签名的离线更新"))
+        return choices
+
+    def versions(self):
+        self.title(
+            "选择维护方案",
+            "维护入口会出现在开机菜单。两个系统的数据和分区大小都会保留。"
+            if not self.model.get("ready")
+            else "试用只影响下一次开机。确认保留后，新版才会成为默认版本。",
+        )
+        for i, (key, label, detail) in enumerate(self.choices()):
+            self.option(375 + 134 * i, label, detail, "pick-" + key, selected=self.choice == key)
+        next_label = {"download": "下载并验证", "usb": "读取并验证"}.get(self.choice, "继续")
+        self.footer(next_label, "review")
+
+    def plan(self):
+        ready = self.model.get("ready")
+        if self.choice == "candidate" and self.package:
+            return "stage" if ready else "deploy"
+        return "keep" if ready else "install"
+
+    def review(self):
+        cmd = self.plan()
+        version = self.package["version"] if cmd in ("stage", "deploy") else self.model["active"]
+        label = {
+            "install": "添加开机维护入口",
+            "deploy": "添加入口并试用新版",
+            "stage": "试用新版本",
+            "keep": "保留当前版本",
+        }[cmd]
+        installed = self.model.get("ready")
+        readonly = not self.writable()
+        self.title(
+            "确认方案",
+            "只读测试到这里为止，不能写入机身。" if readonly else "请核对要更改的内容和保留的数据。",
+        )
+        durable = bool(self.snapshot and self.snapshot[2])
+        snapshot = (
+            ("已验证 U 盘副本" if durable else "正式安装前需备份到 U 盘")
+            if not installed
+            else "保留上次确认的引导"
+        )
+        self.summary(
+            [
+                ("操作", "info", label),
+                (
+                    "macOS",
+                    "info",
+                    "plus" + str(version) + ("  ·  计划试用一次" if cmd in ("stage", "deploy") else ""),
+                ),
+                ("保留", "ok", "Android、macOS 数据和当前分区"),
+                ("引导备份", "ok" if durable or installed else "info", snapshot),
+            ]
+        )
+        if readonly or cmd == "keep":
+            self.footer("完成只读检查" if readonly else "完成", "finish")
+        elif not installed and not durable:
+            self.footer("备份到 U 盘", "external")
+        else:
+            self.footer(
+                {"stage": "准备试用", "install": "安装维护入口", "deploy": "安装并准备试用"}[cmd], cmd
             )
 
+    def done(self):
+        readonly = not self.operator
+        self.d.ellipse((771, 235, 925, 389), OK)
+        self.d.line([(813, 309), (840, 339), (886, 283)], WHITE, 13, joint="curve")
+        title = "只读检查完成" if readonly else "操作完成"
+        self.text(848, 499, title, 56, INK, "mm", bold=True)
+        self.text(
+            848,
+            606,
+            self.message or ("未更改机身系统。" if readonly else "请确认引导结果。"),
+            29,
+            ORANGE if self.failure else MUTED,
+            "mm",
+            limit=1330,
+        )
+        self.text(
+            848,
+            704,
+            "重启后默认进入 macOS。"
+            if not self.model.get("trial")
+            else "试用后再回到维护中心确认是否保留。",
+            27,
+            MUTED,
+            "mm",
+        )
+        self.footer("重新启动", "reboot", "回到欢迎页", "home")
+
+    def more(self):
+        m = self.model
+        title = "试用结果" if m.get("trial") else "维护选项" if m.get("ready") else "设备详情"
+        summary = (
+            "默认 plus" + str(m.get("active", 32)) + "    ·    macOS 300 GiB    ·    Data 283 GiB"
+            if m and m.get("slot") == "b"
+            else "请先完成平板检查。"
+        )
+        self.title(title, summary)
+        options = []
+        if m.get("trial"):
+            if m.get("consumed"):
+                options.append(("保留 plus" + str(m["alternate"]), "仅在验证新版桌面后确认", "confirm"))
+            options.append(("取消试用", "继续使用之前的版本", "cancel"))
+        elif m.get("ready") and m.get("alternate", 32) != m["active"]:
+            options.append(("切换到 plus" + str(m["alternate"]), "保留个人数据", "rollback"))
+        if m.get("ready"):
+            if m["active"] != 32:
+                options.append(("恢复内置 plus32", "保留维护入口", "factory"))
+            if self.snapshot and self.snapshot[2]:
+                options.append(("恢复原版菜单", "移除机身维护入口", "uninstall"))
+            else:
+                options.append(("备份引导到 U 盘", "移除入口前先备份", "external"))
+        if not options:
+            if self.checked and "android_bytes" in m.get("layout", {}):
+                android = m["layout"]["android_bytes"] / (1 << 30)
+                self.summary(
+                    [
+                        ("设备", "ok", "OnePlus Pad 3 Pro   ·   OPD2513"),
+                        ("启动环境", "ok", "B 槽   ·   U-Boot 内存启动"),
+                        ("Android 数据分区", "ok", f"{android:.1f} GiB   ·   保留"),
+                        (
+                            "机身写入",
+                            "info",
+                            "需备份到 U 盘并确认" if self.writable() else "只读测试，未启用",
+                        ),
+                    ]
+                )
+            else:
+                self.summary(self.rows)
+        for i, (name, desc, key) in enumerate(options):
+            enabled = self.writable() and self.checked
+            self.option(360 + 134 * i, name, desc if enabled else "仅供查看", key, enabled)
+        if self.checked and m.get("trial") and not m.get("consumed"):
+            self.footer("重启试用 plus" + str(m["alternate"]), "reboot", "返回", "home")
+        else:
+            self.footer("重新检查", "probe", "返回", "home", extra="退出并重启", extra_key="reboot")
+
+    def pages(self):
+        (self.overview, self.wireless, self.versions, self.review, self.done, self.more)[self.page]()
+
     def keyboard(self):
-        self.rect((458, 157, 1654, 1035))
-        self.text(518, 229, self.ssid, 34, bold=True, limit=1030)
-        self.rect((514, 283, 1590, 378), "#f3f6fb", 16)
-        self.text(538, 331, "•" * len(self.secret) if self.secret else "Wi-Fi 密码", 27, MUTED, limit=1000)
+        self.rect((250, 157, 1446, 1035))
+        self.text(310, 229, self.ssid, 34, bold=True, limit=1030)
+        self.rect((306, 283, 1382, 378), "#f3f6fb", 16)
+        self.text(330, 331, "•" * len(self.secret) if self.secret else "Wi-Fi 密码", 27, MUTED, limit=1000)
         lines = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm,./", "-=[]\\;'\x60"]
         if self.shift:
             lines = ["!@#$%^&*()", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM<>?", '_+{}|:"~']
         for r, chars in enumerate(lines):
-            start = 1054 - len(chars) * 53
+            start = 846 - len(chars) * 53
             for n, ch in enumerate(chars):
                 x, y = start + n * 106, 412 + r * 92
                 self.button((x, y, x + 96, y + 78), ch, "type" + ch)
@@ -453,15 +597,18 @@ class App:
                 ("加入", "join"),
             ]
         ):
-            x = 503 + n * 219
+            x = 295 + n * 219
             self.button((x, 906, x + 205, 990), name, cmd, n == 4, n != 4 or len(self.secret) >= 8)
 
     def draw(self):
-        self.canvas = Image.new("RGB", (W, H), "#f4f7fc")
+        self.canvas = backdrop(self.page == HOME).copy()
         self.d = ImageDraw.Draw(self.canvas)
         self.hits = []
         self.chrome()
-        if self.ssid:
+        if self.clock_input is not None:
+            self.hits = []
+            self.clock_panel()
+        elif self.ssid:
             self.hits = []
             self.keyboard()
         else:
@@ -475,30 +622,120 @@ class App:
             for i, line in enumerate(self.confirm[2]):
                 self.text(395, 534 + i * 52, line, 26, MUTED, limit=896)
             self.button((392, 697, 806, 779), "取消", "dismiss")
-            self.button((847, 697, 1301, 779), self.confirm[3], "accept", True, True, True)
+            if self.needs_hold():
+                l, t, r, b = HOLD_RECT
+                self.rect(HOLD_RECT, ACCENT, 18)
+                if self.hold:
+                    self.d.rounded_rectangle((l, t, l + int((r - l) * self.hold), b), 16, fill=OK)
+                hint = (
+                    "松开以确认"
+                    if self.hold >= 1
+                    else "请按满 2 秒后松开"
+                    if self.short_press
+                    else "按住 2 秒后松开"
+                )
+                self.text((l + r) // 2, (t + b) // 2, hint, 26, WHITE, "mm")
+                self.hits.append((HOLD_RECT, "accept"))
+            else:
+                self.button(HOLD_RECT, self.confirm[3], "accept", True)
         if self.busy:
             self.hits = []
         self.dirty = False
         return self.canvas
 
-    def tap(self, x, y):
+    def needs_hold(self):
+        return bool(self.confirm and self.confirm[0] in WRITES)
+
+    def press_animation(self, contact):
+        amount = 0
+        if contact and self.needs_hold() and in_hold(contact[:2]):
+            amount = min(1, contact[2] / 2)
+        if abs(self.hold - amount) > 0.045 or (self.hold != amount and amount in (0, 1)):
+            self.hold = amount
+            self.dirty = True
+
+    def tap(self, x, y, held=0, origin=None):
         if self.busy or self.dirty:
             return
         for (left, top, right, bottom), cmd in reversed(self.hits):
             if left <= x <= right and top <= y <= bottom:
-                self.action(cmd)
+                self.action(cmd, held, origin)
                 return
 
-    def action(self, cmd):
-        if self.busy or cmd not in {key for box, key in self.hits}:
+    def action(self, cmd, held=0, origin=None):
+        if self.busy or self.dirty or cmd not in {key for box, key in self.hits}:
             return
         self.dirty = True
         self.failure = False
+        self.message = ""
+        self.hold = 0
         if cmd == "dismiss":
             self.ssid = self.secret = ""
+            self.clock_input = None
             self.confirm = None
-        elif cmd.startswith("page"):
-            self.page = int(cmd[-1])
+        elif cmd in ("clock", "correct"):
+            self.clock_input = ""
+        elif cmd.startswith("digit"):
+            self.clock_input += cmd[-1]
+        elif cmd == "erase":
+            self.clock_input = self.clock_input[:-1]
+        elif cmd == "apply-clock":
+            timestamp = local_timestamp(self.clock_input)
+            self.clock_input = None
+            if self.preview:
+                self.message = "离线演示，未调整时间。"
+                return
+            try:
+                center.require(
+                    self.checked
+                    and timestamp is not None
+                    and os.geteuid() == 0
+                    and center.probe._identity()["boot_environment"] == "uboot-ram",
+                    "无法确认启动环境",
+                )
+                # The RTC may boot in 1970. No hwclock, persistent clock write
+                # or network time source. Leave TLS verification unchanged.
+                time.clock_settime(time.CLOCK_REALTIME, timestamp)
+                self.message = "时间已更新，现在可以检查更新。"
+            except (ValueError, OSError, OverflowError):
+                self.failure = True
+                self.message = "无法校时，仍可离线继续。"
+        elif cmd == "advance":
+            if self.model.get("trial"):
+                self.page = MORE
+            else:
+                self.page = WIFI
+                if not self.ip:
+                    self.start("scan")
+        elif cmd == "more":
+            self.page = MORE
+            if self.check_error:
+                self.failure = True
+                self.message = self.check_error
+        elif cmd == "skip":
+            self.network = None
+            self.page = VERSIONS
+            self.choice = "keep"
+        elif cmd == "home":
+            if self.page == DONE:
+                self.start("probe")
+            else:
+                self.page = HOME
+                if self.check_error:
+                    self.failure = True
+                    self.message = self.check_error
+        elif cmd == "back":
+            self.page = {WIFI: HOME, VERSIONS: WIFI, REVIEW: VERSIONS}[self.page]
+        elif cmd.startswith("pick-"):
+            self.choice = cmd[5:]
+        elif cmd == "review":
+            if self.choice in ("usb", "download"):
+                self.start("offline" if self.choice == "usb" else "online")
+            else:
+                self.page = REVIEW
+        elif cmd == "finish":
+            self.page = DONE
+            self.message = "检查已完成。未写入机身。" if not self.operator else "已保留原来的启动设置。"
         elif cmd in ("next", "prev"):
             self.offset += 3 if cmd == "next" else -3
         elif cmd.startswith("net"):
@@ -513,8 +750,18 @@ class App:
             self.secret = self.secret[:-1]
         elif cmd in WARNINGS:
             self.confirm = (cmd, *WARNINGS[cmd])
+            self.confirm_since = None
+            self.short_press = False
         else:
             if cmd == "accept":
+                if self.needs_hold() and not (
+                    held >= 2
+                    and in_hold(origin)
+                    and self.confirm_since is not None
+                    and time.monotonic() - self.confirm_since >= held
+                ):
+                    self.short_press = True
+                    return
                 cmd = self.confirm[0]
                 self.confirm = None
             self.start(cmd)
@@ -526,19 +773,28 @@ class App:
         self.ssid = self.secret = ""
         self.dirty = True
         if self.preview:
-            self.message = "仅演示操作流程，未连接网络或设备。"
+            self.message = "离线演示，未执行操作。"
             return
-        self.busy = BUSY.get(cmd, "正在处理，请勿断电或移除设备…")
+        self.operation = cmd
+        if cmd == "probe":
+            self.page = HOME
+            self.checked = False
+            self.check_error = ""
+            self.snapshot = None
+            self.rows = fresh_rows()
+            self.model = {}
+            self.network = self.package = None
+            self.choice = "keep"
+        if cmd == "scan":
+            self.networks = []
+            self.offset = 0
         if cmd == "check":
             self.network = None
         if cmd == "join":
             self.ip = ""
-        if cmd in ("online", "offline"):
-            self.package = None
         if cmd == "external":
             self.snapshot = None
-        if cmd == "probe" or cmd in WRITES:
-            self.model = {}
+        self.busy = BUSY.get(cmd, "正在处理，请勿断电或移除设备…")
         threading.Thread(target=self.execute, args=(cmd, ssid, password), daemon=True).start()
 
     def execute(self, cmd, ssid, password):
@@ -557,45 +813,150 @@ class App:
         finally:
             password = ""
 
+    def write_progress(self, event):
+        status = {
+            "proof": "已验证安装记录，正在备份原引导…",
+            "backup-evidence": "原引导已备份，正在安装维护环境…",
+            "kit": "维护环境已回读，正在核对启动设置…",
+            "owner": "维护区已就绪，正在更新开机菜单…",
+            "install-loader": "开机菜单已写入，正在复查引导…",
+            "inactive-image": "启动包已回读，正在核对试用版本…",
+            "trial-ticket": "试用信息已写入，正在确认启动顺序…",
+        }
+        if event in status:
+            self.results.put((None, status[event], {}))
+
     def receive(self):
         try:
-            self.failure, self.message, changes = self.results.get_nowait()
+            failure, message, changes = self.results.get_nowait()
         except queue.Empty:
             return
+        self.dirty = True
+        if failure is None:
+            self.busy = message
+            self.__dict__.update(changes)
+            return
+        self.failure, self.message = failure, message
         self.__dict__.update(changes)
         self.busy = None
-        self.dirty = True
+        cmd = self.operation
+        self.operation = None
+        if cmd == "probe":
+            self.check_error = self.message if self.failure else ""
+        if self.failure:
+            if cmd in ("online", "offline"):
+                self.choice = "keep"
+            if cmd in WRITES:
+                self.checked = False
+                self.model = {}
+                self.rows = fresh_rows()
+                self.snapshot = self.package = self.network = None
+                self.ram_backup = False
+                self.page = HOME
+            return
+        if cmd in WRITES:
+            self.page = DONE
+            self.checked = False
+            self.snapshot = self.network = self.package = None
+            self.ram_backup = False
+        elif cmd == "check":
+            self.page = VERSIONS
+            self.choice = "keep"
+        elif cmd in ("online", "offline"):
+            # Never substitute a previously verified local build when the
+            # selected release disappeared or is already installed.
+            self.choice = "candidate" if changes.get("package") else "keep"
+            self.page = REVIEW if changes.get("package") else VERSIONS
+        elif cmd == "external":
+            self.rows[2] = ("引导备份", "ok", "U 盘副本已验证")
+
+    def automatic(self):
+        """Only local checks. A RAM snapshot is never an installation credential."""
+        rows = fresh_rows()
+        m = {}
+        changes = {}
+
+        def step(n, name):
+            rows[n] = (rows[n][0], "run", "检查中…")
+            self.results.put((None, name, dict(rows=rows.copy(), model=m.copy())))
+
+        def done(n, value):
+            rows[n] = (rows[n][0], "ok", value)
+
+        n = 0
+        try:
+            step(n, "正在识别平板和双系统…")
+            m = self.store.inspect()
+            center.require(
+                m["slot"] == "b" and m["boot_environment"] == "uboot-ram", "未确认 B 槽和内存启动环境"
+            )
+            changes.update(ip=wifi.status(), charge=center.battery_percent())
+            if self.operator:
+                center.require(
+                    changes["charge"] is not None and changes["charge"] >= 30,
+                    "无法确认电量达到 30%，请接上电源后重新检查",
+                )
+            done(n, system_line(m))
+            n = 1
+            step(n, "正在核对维护区…")
+            center.require(m["ready"] or DEPLOY.is_dir(), "缺少配套的安装包，请使用首用镜像")
+            if m["owned"]:
+                doc = self.store._owner()
+                if not m["ready"]:
+                    center.require(
+                        doc == center.provision_files(DEPLOY, self.store.public_key)[0],
+                        "现有维护区与本次安装包不匹配，请使用原安装包",
+                    )
+                center.require(
+                    center.digest(self.store.read(center.KIT, doc["size"])).hex() == doc["kit"]
+                    and center.digest(self.store.read(center.FACTORY, center.BOOT)).hex() == center.SOURCE,
+                    "机身恢复资料需要检查",
+                )
+                done(n, "机身维护和原引导备份已验证")
+            elif DEPLOY.is_dir() and self.store.read(center.PROOF, center.BLOCK) != center.ZERO:
+                doc = center.provision_files(DEPLOY, self.store.public_key)[0]
+                center.require(
+                    not m.get("occupied") and self.store._owner() == doc, "维护区域存在未知内容，已停止"
+                )
+                done(n, "有安装中断记录，继续前会逐页复核")
+            else:
+                self.store._empty()
+                if DEPLOY.is_dir():
+                    center.provision_files(DEPLOY, self.store.public_key)
+                done(n, "已确认 512 MiB 空闲")
+            n = 2
+            step(n, "正在创建并回读内存备份…")
+            if not self.ram_backup:
+                self.store.backup(Path("/run") / ("Iceland-" + secrets.token_hex(6)))
+                changes["ram_backup"] = True
+            done(n, "内存副本已验证，重启后清除")
+            n = 3
+            step(n, "正在验证启动包…")
+            if OFFLINE.is_dir():
+                floor = max(m["active"], m["alternate"])
+                local = up.verify(OFFLINE, current=0, public_key=self.store.public_key)
+                if local["version"] > floor:
+                    changes.update(package=local, network=None)
+                    done(n, "plus" + str(local["version"]) + " 已验证")
+                else:
+                    done(n, "机身已有相同或更新的版本")
+            else:
+                done(n, "可从 Wi-Fi 或 U 盘获取")
+        except Exception as exc:
+            rows[n] = (rows[n][0], "bad", "未通过")
+            reason = str(exc) if isinstance(exc, (ValueError, up.UpdateError)) else type(exc).__name__
+            changes.update(rows=rows, model=m, checked=False, package=None, network=None, failure=True)
+            return rows[n][0] + "检查未通过，" + reason[:100], changes
+        changes.update(rows=rows, model=m, checked=True)
+        return "", changes
 
     def work(self, cmd, ssid="", password=""):
-        if self.preview or (cmd in WRITES | {"external"} and not self.operator):
+        if self.preview or (cmd in WRITES | {"external"} and not (self.writable() and self.checked)):
             raise ValueError("当前模式不允许该操作")
         if cmd == "probe":
-            m = self.store.inspect()
-            msg = "已核对启动包、分区和数据卷元数据。"
-            if m.get("occupied"):
-                msg = "维护区域存在未知内容，仅允许查看和备份。"
-            elif m.get("slot") != "b" or m["boot_environment"] != "uboot-ram":
-                msg = "启动来源或 B 槽未确认，已锁定机身写入。"
-            elif m.get("trial"):
-                msg = "有待确认的试启动。请查看“系统更新”或“恢复与回退”。"
-            return msg, dict(model=m, ip=wifi.status(), charge=center.battery_percent())
-        if cmd == "space":
-            m = self.store.inspect()
-            if m["owned"]:
-                return "已识别机身维护区，不会重新分配空间。", dict(model=m)
-            self.store._empty()
-            msg = "维护区域 512 MiB 已逐字节确认全零。"
-            if DEPLOY.is_dir():
-                center.provision_files(DEPLOY, self.store.public_key)
-                msg += " 安装包签名和配对文件校验通过。"
-            return msg, dict(model=m)
-        if cmd in ("backup", "external"):
-            if cmd == "backup" and self.ram_backup:
-                raise ValueError("已有内存备份，本次无需重复备份。")
+            return self.automatic()
+        if cmd == "external":
             name = "Iceland-" + secrets.token_hex(6)
-            if cmd == "backup":
-                self.store.backup(Path("/run") / name)
-                return "内存副本已回读通过，重启即丢弃。安装前仍须备份到 U 盘。", dict(ram_backup=True)
             with mounted(write=True) as (root, number):
                 info = self.store.backup(root / name)
                 center.require(info["current_backup"], "需要当前会话的独立备份")
@@ -604,7 +965,22 @@ class App:
             return "已在 U 盘回读验证 " + name + "。请保留备份。", dict(
                 snapshot=(name, info["manifest_sha256"], number)
             )
+        if cmd == "deploy":
+            center.require(self.package is not None and self.checked, "先核验所选版本")
+            up.verify(
+                self.package["directory"],
+                current=max(self.model["active"], self.model["alternate"]),
+                public_key=self.store.public_key,
+                expected_sha256=self.package["sha256"],
+            )
+            self.work("install")
+            try:
+                self.results.put((None, "入口已安装，正在准备一次试用…", {}))
+                return self.work("stage")
+            except Exception:
+                raise ValueError("维护入口已装好，试用准备未完成，请重新检查。") from None
         if cmd in ("install", "uninstall"):
+            center.require(self.snapshot and self.snapshot[2], "请先备份引导到 U 盘")
             name, sha, number = self.snapshot
             with mounted(expected=number) as (root, _):
                 if cmd == "install":
@@ -644,9 +1020,11 @@ class App:
             version = "plus" + str(result["version"])
             if status == "available":
                 return "发现 " + version + "，更新清单签名有效。", dict(network=result, model=m)
-            return version + " 的签名、镜像与启动结构已验证，尚未写入机身。", dict(package=result, model=m)
+            return version + " 的签名、镜像与启动结构已验证，尚未写入机身。", dict(
+                package=result, model=m, network=None
+            )
         if cmd == "stage":
-            m = self.store.stage(self.package["directory"])
+            m = self.store.stage(self.package["directory"], expected_sha256=self.package["sha256"])
             return "已准备单次试启动。重启选 macOS，验证桌面后回到这里确认。", dict(
                 model=m, package=None, network=None
             )
@@ -658,7 +1036,9 @@ class App:
         if cmd == "scan":
             return "已更新附近网络列表。", dict(networks=wifi.scan(), ip=wifi.status(), offset=0)
         if cmd == "join":
-            return "无线网络已连接，仅本次启动有效。", dict(ip=wifi.connect(ssid, password, wifi.WPA2))
+            return "无线网络已连接，仅本次启动有效。", dict(
+                ip=wifi.connect(ssid, password, wifi.WPA2), page=WIFI
+            )
         if cmd == "reboot":
             identity = center.probe._identity()
             center.require(
@@ -670,8 +1050,17 @@ class App:
         raise ValueError("无法识别操作")
 
 
-WRITES = {"install", "uninstall", "stage", "confirm", "cancel", "rollback", "factory"}
+WRITES = {"deploy", "install", "uninstall", "stage", "confirm", "cancel", "rollback", "factory"}
 WARNINGS = {
+    "deploy": (
+        "安装入口并准备试用？",
+        [
+            "将更新 B 槽前 1 MiB，并将选定版本写入备用区。",
+            "保留 Android 和个人数据。安装中断可能需要电脑恢复。",
+            "请保持供电，勿拔出 U 盘。",
+        ],
+        "安装并试用",
+    ),
     "external": (
         "备份到独立 U 盘？",
         ["将在外接分区新建一个备份目录，约 106 MiB。", "备份含设备标识和启动资料，请妥善保存。"],
@@ -724,8 +1113,11 @@ BUSY = {
     "check": "正在检查个人仓库的签名更新…",
     "online": "正在下载并验证启动包…",
     "offline": "正在验证本地启动包…",
-    "space": "正在核对维护区和安装包…",
-    "backup": "正在回读内存备份…",
+    "external": "正在备份到 U 盘，请勿拔出…",
+    "deploy": "正在复核更新和 U 盘备份，请勿断电…",
+    "install": "正在复核 U 盘备份与维护区，请勿断电…",
+    "stage": "正在验证并写入备用启动区，请勿断电…",
+    "reboot": "正在重新启动…",
 }
 
 
@@ -736,17 +1128,41 @@ def previews(directory):
     def save(name):
         a.draw().save(directory / (name + ".png"))
 
-    for i in range(5):
-        a.page = i
-        if i == 4:
-            a.networks = [dict(ssid="Iceland", security=wifi.WPA2, signal=-42)]
-        save("page" + str(i))
+    a.message = ""
+    save("welcome")
+    a.page = WIFI
+    a.networks = [
+        dict(ssid=name, security=wifi.WPA2, signal=-42 - n * 9)
+        for n, name in enumerate(("Iceland", "Home Wi-Fi", "Studio"))
+    ]
+    save("wifi")
     a.ssid = "Iceland"
     save("keyboard")
     a.ssid = ""
-    a.page = 1
-    a.confirm = ("install", *WARNINGS["install"])
-    save("confirmation")
+    a.clock_input = "202612"
+    save("clock")
+    a.clock_input = None
+    a.page = VERSIONS
+    a.choice = "candidate"
+    save("versions")
+    a.page = REVIEW
+    save("review")
+    a.operator = True
+    a.snapshot = ("preview", "", "preview")
+    a.confirm = ("deploy", *WARNINGS["deploy"])
+    save("hold")
+    a.confirm = None
+    a.operator = False
+    a.snapshot = None
+    a.page = DONE
+    save("done")
+    a.page = MORE
+    save("details")
+    a.page = HOME
+    a.checked = False
+    a.busy = "正在创建并回读内存备份…"
+    a.rows[2:] = [("引导备份", "run", "检查中…"), ("系统更新", "wait", "等待中")]
+    save("checking")
 
 
 def main():
@@ -757,7 +1173,6 @@ def main():
         previews(args.preview)
         return
     from iceland_screen import Screen
-    import time
 
     center.require(
         os.geteuid() == 0 and Path("/opt/iceland/tablet.py").resolve() == Path(__file__).resolve(),
@@ -767,16 +1182,29 @@ def main():
     try:
         app = App()
         app.start("probe")
-        next_frame = 0
+        next_frame = next_battery = 0
         while True:
             app.receive()
+            if not app.busy and time.monotonic() >= next_battery:
+                next_battery = time.monotonic() + 10
+                charge = center.battery_percent()
+                if charge != app.charge:
+                    app.charge, app.dirty = charge, True
             if app.dirty or (app.busy and time.monotonic() >= next_frame):
                 app.progress += 0.65
                 screen.show(app.draw())
+                if app.needs_hold() and app.confirm_since is None:
+                    app.confirm_since = time.monotonic()
                 next_frame = time.monotonic() + 0.28
-            tap = screen.poll(0.10)
+            tap = screen.poll(0.05 if app.needs_hold() else 0.10)
             if tap:
-                app.tap(*tap)
+                if app.needs_hold() and (
+                    app.confirm_since is None or screen.press_started < app.confirm_since
+                ):
+                    continue
+                app.tap(*tap, screen.held_seconds, screen.press_origin)
+            elif app.needs_hold():
+                app.press_animation(screen.contact())
     finally:
         screen.close()
 

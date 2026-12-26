@@ -1,0 +1,18 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Input: nt36536 - validate raw controller axes before reporting to Linux
+
+Linux saves raw limits in touchscreen_properties before swapping the input
+device axes. Check packet positions against their original maxima and let
+touchscreen_report_pos perform the transformation. Reject invalid slot zero.
+
+--- a/nt36xxx.c
++++ b/nt36xxx.c
+@@ -964 +964 @@
+-		if (input_id > ts->max_touch_num)
++		if (!input_id || input_id > ts->max_touch_num)
+@@ -971,2 +971,3 @@
+-			if (input_x > (ts->prop.swap_x_y ? ts->prop.max_y : ts->prop.max_x) ||
+-			    input_y > (ts->prop.swap_x_y ? ts->prop.max_x : ts->prop.max_y))
++			/* The limits describe raw axes. touchscreen_report_pos()
++			 * applies inversion and swapping only after this check. */
++			if (input_x > ts->prop.max_x || input_y > ts->prop.max_y)

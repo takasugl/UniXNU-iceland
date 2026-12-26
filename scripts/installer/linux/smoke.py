@@ -31,7 +31,7 @@ if Path('/opt/iceland/tablet.py').exists():
     view = tablet.App(preview=True)
     assert not view.operator
     width, height = 1696, 1200
-    for page in range(5):
+    for page in (tablet.HOME,tablet.WIFI,tablet.VERSIONS,tablet.REVIEW,tablet.DONE,tablet.MORE):
         view.page = page
         canvas = view.draw()
         assert canvas.size == (width, height) and canvas.mode == 'RGB'
@@ -43,7 +43,7 @@ if Path('/opt/iceland/tablet.py').exists():
     screen._order, screen._fb, screen._cursor = 'BGRA', bytearray(3392*2400*4), None
     screen.show(canvas)
     assert any(screen._fb) and len(screen._fb) == 3392*2400*4
-    print('PASS five UI pages, keyboard, 3392x2400 memory framebuffer')
+    print('PASS guided workflow and maintenance, keyboard, 3392x2400 memory framebuffer')
 if Path('/opt/offline').exists():
     iceland_update.verify('/opt/offline', current=0)
     print('PASS signed offline macOS package')

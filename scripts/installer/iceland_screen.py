@@ -5,6 +5,7 @@ The OPD2513 DT already swaps and inverts the Novatek axes. Use the reported
 ABS ranges, never raw controller coordinates or fixed event device numbers.
 """
 import fcntl
+from heapq import merge
 import mmap
 import os
 from pathlib import Path
@@ -57,28 +58,72 @@ def _scale(value, limits, extent):
     return max(0, min(extent - 1, (value - low) * extent // (high - low + 1)))
 
 
-class _Touch:
+class _Press:
+    """One uninterrupted press. Authorize on release using evdev time only."""
+    def __init__(self):
+        self.start = self.point = None
+        self.down_us = self.last_us = None
+        self.dropped = False
+
+    def discard(self):
+        self.start = self.point = None
+        self.down_us = None
+
+    def begin(self, point):
+        self.start = self.point = point
+        self.down_us = self.last_us
+
+    def move(self, point):
+        if self.start is not None:
+            dx, dy = point[0] - self.start[0], point[1] - self.start[1]
+            if dx*dx + dy*dy > 22*22:
+                self.discard()
+            else:
+                self.point = point
+
+    def release(self):
+        point = self.point
+        self.discard()
+        return point
+
+    def event(self, sec, usec, kind, code, value):
+        now = sec * 1_000_000 + usec
+        if sec < 0 or not 0 <= usec < 1_000_000 or (self.last_us is not None and now < self.last_us):
+            self.feed(_SYN, _DROPPED, 0)
+            self.last_us = None
+            return
+        self.last_us = now
+        start, down = self.start, self.down_us
+        tap = self.feed(kind, code, value)
+        if tap is not None and start is not None and down is not None:
+            return tap, start, (now - down) / 1_000_000
+
+
+class _Touch(_Press):
     """Linux type-B events. Issue one tap on release, never on contact."""
     def __init__(self, width, height, limits):
+        super().__init__()
         self.size = width, height
         self.limits = limits
         self.slot = 0
         self.axes = {}
         self.active = set()
-        self.point = self.start = None
         self.cancelled = False
-        self.dropped = False
+
+    def discard(self):
+        super().discard()
+        self.cancelled = True
 
     def feed(self, kind, code, value):
         if kind == _SYN and code == _DROPPED:
             self.active.clear()
             self.axes.clear()
-            self.point = self.start = None
+            self.discard()
             self.dropped = True
         if self.dropped:
             if kind == _KEY and code == _TOUCH and value == 0:
                 self.dropped = False
-                self.cancelled = True
+                self.discard()
             return
         if kind == _ABS and code == _SLOT:
             self.slot = value
@@ -87,54 +132,53 @@ class _Touch:
                 self.active.discard(self.slot)
             else:
                 if self.active or self.start is not None:
-                    self.cancelled = True
+                    self.discard()
                 self.active.add(self.slot)
         elif kind == _ABS and code in (_X, _Y):
             axis = int(code == _Y)
             self.axes.setdefault(self.slot, [None, None])[axis] = _scale(
                 value, self.limits[axis], self.size[axis])
+            if self.start is not None and self.slot in self.active:
+                self.move(tuple(self.axes[self.slot]))
         elif kind == _SYN and code == _REPORT:
             if not self.active:
-                tap = None if self.cancelled else self.point
-                self.point = self.start = None
+                tap = self.release()
                 self.cancelled = False
                 return tap
             if len(self.active) != 1 or self.cancelled:
                 return
             xy = self.axes.get(next(iter(self.active)))
-            if xy and None not in xy:
-                self.point = tuple(xy)
-                if self.start is None:
-                    self.start = self.point
-                if max(abs(a-b) for a, b in zip(self.start, xy)) > 22:
-                    self.cancelled = True
+            if xy and None not in xy and self.start is None:
+                self.begin(tuple(xy))
 
 
-class _Mouse:
+class _Mouse(_Press):
     """Relative pointer devices. Commit physical left clicks on release."""
     def __init__(self, width, height):
+        super().__init__()
         self.width, self.height = width, height
         self.x, self.y = width // 2, height // 2
-        self.press = None
-        self.dropped = False
 
     def feed(self, kind, code, value):
         if kind == _SYN and code == _DROPPED:
-            self.dropped, self.press = True, None
+            self.discard()
+            self.dropped = True
         elif self.dropped:
             if kind == _SYN and code == _REPORT:
                 self.dropped = False
-        elif kind == _REL and code == 0:
-            self.x = min(self.width-1, max(0, self.x + value))
-        elif kind == _REL and code == 1:
-            self.y = min(self.height-1, max(0, self.y + value))
+        elif kind == _REL and code in (0, 1):
+            if code == 0:
+                self.x = min(self.width-1, max(0, self.x + value))
+            else:
+                self.y = min(self.height-1, max(0, self.y + value))
+            self.move((self.x, self.y))
         elif kind == _KEY and code == _LEFT:
-            if value == 1:
-                self.press = self.x, self.y
+            if value == 1 and self.start is None:
+                self.begin((self.x, self.y))
             elif value == 0:
-                old, self.press = self.press, None
-                if old and abs(old[0]-self.x) + abs(old[1]-self.y) < 15:
-                    return self.x, self.y
+                return self.release()
+            elif value == 1:
+                self.discard()
 
 
 class _Pogo(_Mouse):
@@ -166,15 +210,20 @@ class _Pogo(_Mouse):
             if value < 0:
                 self.active.discard(self.slot)
             else:
+                if self.active or self.start is not None:
+                    self.discard()
                 self.active.add(self.slot)
         elif kind == _ABS and code in (_X, _Y, 55):
             self.axes.setdefault(self.slot, [None, None, 0])[code-_X] = value
+            if code == 55 and value and self.slot in self.active:
+                self.discard()
         elif kind == _KEY and code == _LEFT:
             self.click = value
         elif kind == _SYN and code == _REPORT:
             xy = self.axes.get(next(iter(self.active))) if len(self.active) == 1 else None
-            if len(self.active) > 1 or (xy and xy[2]):
-                self.press = self.origin = self.click = None
+            if len(self.active) > 1 or (xy and xy[2]) or (not self.active and self.click != 0):
+                self.discard()
+                self.origin = self.click = None
                 return
             if xy and None not in xy:
                 if self.origin:
@@ -183,8 +232,13 @@ class _Pogo(_Mouse):
                 self.origin = tuple(xy)
             if self.click is not None:
                 button, self.click = self.click, None
-                if button == 0 or self.active:
+                if button == 0 or (xy and None not in xy):
                     return super().feed(_KEY, _LEFT, button)
+
+
+def _events(reader, data):
+    for event in _EVENT.iter_unpack(data):
+        yield reader, event
 
 
 class Screen:
@@ -192,6 +246,7 @@ class Screen:
     def __init__(self, width=1696, height=1200):
         self.width, self.height = width, height
         self._devices = {}
+        self._held, self._press_origin = 0.0, None
         self._next_scan = 0
         self._frame = self._cursor = None
         fd = os.open('/dev/fb0', os.O_RDWR | os.O_CLOEXEC)
@@ -232,6 +287,9 @@ class Screen:
                     if not keys[_LEFT // 8] & (1 << (_LEFT % 8)):
                         continue
                     reader = _Mouse(self.width, self.height)
+                # EVIOCSCLOCKID on Linux arm64. A clock adjustment during
+                # network setup must never turn a short click into a hold.
+                fcntl.ioctl(fd, 0x400445a0, struct.pack('<i', time.CLOCK_MONOTONIC))
                 self._devices[fd] = path, reader
                 fd = None
             except (OSError, ValueError):
@@ -283,7 +341,33 @@ class Screen:
         old, self._cursor = self._cursor, None
         self._pointer(old)
 
+    @property
+    def held_seconds(self):
+        """Duration of the tap returned by the latest poll, zero on timeout."""
+        return self._held
+
+    @property
+    def press_origin(self):
+        """Logical press location of the returned tap, or of a live contact."""
+        if self._press_origin is not None:
+            return self._press_origin
+        reader = self._contact_reader()
+        return reader.start if reader is not None else None
+
+    def _contact_reader(self):
+        active = [r for _, r in self._devices.values() if r.down_us is not None]
+        return active[0] if len(active) == 1 else None
+
+    def contact(self):
+        """Live (x, y, seconds) for animation only. Never authorize on this."""
+        reader = self._contact_reader()
+        if reader is not None:
+            elapsed = max(0, time.monotonic_ns() // 1000 - reader.down_us)
+            return (*reader.point, elapsed / 1_000_000)
+
     def poll(self, timeout):
+        self._held, self._press_origin = 0.0, None
+        self.press_started = 0.0
         until = time.monotonic() + max(0, timeout)
         while True:
             if time.monotonic() >= self._next_scan:
@@ -291,6 +375,7 @@ class Screen:
             ready = select.select(list(self._devices), [], [],
                                   max(0, min(until, self._next_scan) - time.monotonic()))[0]
             tap = None
+            streams = []
             for fd in ready:
                 _, reader = self._devices[fd]
                 try:
@@ -303,10 +388,23 @@ class Screen:
                     os.close(fd)
                     del self._devices[fd]
                     continue
-                for _, _, kind, code, value in _EVENT.iter_unpack(data):
-                    result = reader.feed(kind, code, value)
-                    if result is not None and tap is None:
-                        tap = result
-                self._pointer((reader.x, reader.y) if isinstance(reader, _Mouse) else None)
+                streams.append(_events(reader, data))
+            # A slow frame may queue both releases before we read either
+            # device. Merge by event time without sorting within a device
+            # (a malformed backwards timestamp must still cancel a hold).
+            pointer = None
+            for reader, event in merge(*streams, key=lambda pair: pair[1][:2]):
+                result = reader.event(*event)
+                if reader.start is not None:
+                    for _, other in self._devices.values():
+                        if other is not reader and other.start is not None:
+                            other.discard()
+                            reader.discard()
+                if result is not None and tap is None:
+                    tap, self._press_origin, self._held = result
+                    self.press_started = (event[0] * 1_000_000 + event[1]) / 1_000_000 - self._held
+                pointer = (reader.x, reader.y) if isinstance(reader, _Mouse) else None
+            if streams:
+                self._pointer(pointer)
             if tap is not None or time.monotonic() >= until:
                 return tap

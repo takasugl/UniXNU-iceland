@@ -24,6 +24,8 @@ DHCP = '/bin/udhcpc'
 HOOK = '/usr/share/udhcpc/default.script'
 WPA2 = 'WPA2-Personal'
 _RUN = Path('/run')
+_SYS = Path('/sys')
+_MOUNTINFO = Path('/proc/self/mountinfo')
 _LOCK = threading.Lock()
 _active = None
 
@@ -32,19 +34,50 @@ class WifiError(ValueError):
     """Safe to display. Never forward driver output, SSID or credential data."""
 
 
-def _interface():
+def _not_ready():
+    """Give one short stage code without copying any live identifiers or kernel logs."""
+    for module in ('qrtr', 'rfkill', 'pwrseq_qcom_wcn', 'pci_pwrctrl_pwrseq', 'mhi',
+                   'qrtr_mhi', 'cfg80211', 'mac80211', 'ath12k', 'ath12k_wifi7'):
+        if not (_SYS / 'module' / module).is_dir():
+            return f'W01 未加载 {module}'
+    try:
+        chip = next((p for p in (_SYS / 'bus/pci/devices').iterdir()
+                     if (p / 'vendor').read_bytes().strip() == b'0x17cb' and
+                     (p / 'device').read_bytes().strip() == b'0x110e'), None)
+        if not chip:
+            return 'W02 PCIe 未发现 WCN7860'
+        if not (chip / 'driver').is_dir():
+            return 'W03 WCN7860 尚未绑定驱动'
+        channels = list((_SYS / 'bus/mhi/devices').glob('*_IPCR'))
+        if not channels:
+            return 'W04 WCN7860 等待 MHI 通道'
+        if not any((p / 'driver').resolve().name == 'qcom_mhi_qrtr' for p in channels):
+            return 'W05 QRTR 尚未绑定 IPCR'
+        return 'W06 QRTR 已绑定，等待无线接口'
+    except OSError:
+        return 'W07 无法读取无线驱动状态'
+
+
+def _interface(*, wait=False):
     if platform.system() != 'Linux' or platform.machine() not in ('aarch64', 'arm64'):
         raise WifiError('仅支持平板的 Linux 维护环境')
-    matches = Path('/sys/firmware/devicetree/base/compatible').read_bytes().split(b'\0')
+    matches = (_SYS / 'firmware/devicetree/base/compatible').read_bytes().split(b'\0')
     if b'oneplus,iceland-cn' not in matches or b'qcom,kaanapali' not in matches:
         raise WifiError('设备型号不匹配')
     if not any(line.split()[4] == '/run' and ' - tmpfs ' in line
-               for line in Path('/proc/self/mountinfo').read_text().splitlines()):
+               for line in _MOUNTINFO.read_text().splitlines()):
         raise WifiError('缺少维护环境的临时内存目录')
-    devices = [p.name for p in Path('/sys/class/net').iterdir()
-               if re.fullmatch(r'wl[a-zA-Z0-9_.-]{1,13}', p.name) and (p / 'phy80211').exists()]
-    if not devices:
-        raise WifiError('Wi-Fi 驱动尚未就绪，请稍后重试')
+    # A user can tap Scan before the asynchronous firmware probe finishes.
+    # Status checks stay nonblocking. No association or scan is retried.
+    for attempt in range(16 if wait else 1):
+        if attempt:
+            time.sleep(0.2)
+        devices = [p.name for p in (_SYS / 'class/net').iterdir()
+                   if re.fullmatch(r'wl[a-zA-Z0-9_.-]{1,13}', p.name) and (p / 'phy80211').exists()]
+        if devices:
+            break
+    else:
+        raise WifiError(_not_ready())
     if len(devices) != 1:
         raise WifiError('检测到多个无线接口，已停止操作')
     return devices[0]
@@ -124,7 +157,7 @@ def scan():
     """List broadcast networks from strongest to weakest, in dBm."""
     with _LOCK:
         try:
-            nic = _interface()
+            nic = _interface(wait=True)
             _run([IP, 'link', 'set', 'dev', nic, 'up'])
             return _parse_scan(_run([IW, 'dev', nic, 'scan'], 20))
         except (OSError, subprocess.SubprocessError):

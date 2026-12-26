@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Exercise UI hitboxes and actions without any physical input or disks."""
+"""In-memory wizard tests. All I/O boundaries and the worker thread are simulated."""
 
 import contextlib
-from pathlib import Path
 import unittest
-from unittest.mock import Mock, patch
-import time
+from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 try:
     import tablet as ui
@@ -15,141 +14,554 @@ except ModuleNotFoundError as err:
     ui = None
 
 
+class Worker:
+    """Queue results synchronously. The UI still has to drain the real result queue."""
+
+    def __init__(self, *, target, args, daemon):
+        self.target, self.args = target, args
+
+    def start(self):
+        self.target(*self.args)
+
+
 @unittest.skipIf(ui is None, "Pillow is required for UI tests")
 class InterfaceTests(unittest.TestCase):
     def setUp(self):
-        try:
-            ui.font(28)
-        except RuntimeError as exc:
-            self.skipTest(str(exc))
-        self.app = ui.App(preview=True)
         self.guard = contextlib.ExitStack()
         self.addCleanup(self.guard.close)
-        for obj, n in [(ui.subprocess, "run"), (ui.center.probe, "_live"), (ui.wifi, "_interface")]:
-            self.guard.enter_context(patch.object(obj, n, side_effect=AssertionError("real I/O")))
+        self.guards = []
+        for obj, name in (
+            (ui.subprocess, "run"),
+            (ui.os, "sync"),
+            (ui.center.probe, "_live"),
+            (ui.center.probe, "_identity"),
+            (ui.center, "Store"),
+            (ui.wifi, "_interface"),
+            (ui.up.urllib.request, "build_opener"),
+            (ui.up, "_openssl"),
+            (ui, "font"),
+        ):
+            self.guards.append(
+                self.guard.enter_context(
+                    patch.object(obj, name, create=True, side_effect=AssertionError("unexpected real I/O"))
+                )
+            )
+        self.addCleanup(self.assert_no_io)
+        self.guard.enter_context(patch.object(ui.threading, "Thread", Worker))
+        self.guard.enter_context(patch.object(ui.secrets, "token_hex", return_value="fixture"))
+        self.clock = self.mock(ui.time, "monotonic", 50.0)
+        self.now = self.mock(ui, "local_now", ui.datetime(2026, 12, 26, tzinfo=ui.CHINA))
+        self.charge = self.mock(ui.center, "battery_percent", 82)
+        self.status = self.mock(ui.wifi, "status", "")
+        self.scan = self.mock(ui.wifi, "scan", [])
+        self.connect = self.mock(ui.wifi, "connect", "192.0.2.7")
+        self.check = self.mock(ui.up, "check", {"status": "unpublished"})
+        self.package = {
+            "version": 37,
+            "directory": "/run/fixture",
+            "sha256": "a" * 64,
+            "status": "verified",
+        }
+        self.verify = self.mock(ui.up, "verify", self.package)
+        self.download = self.mock(ui.up, "stage", dict(self.package, status="staged"))
+        self.mount = self.mock(ui, "mounted", None)
+        self.mount.side_effect = lambda **options: contextlib.nullcontext((Path("/mock"), "8:1"))
+        self.provision = self.mock(ui.center, "provision_files", ({"size": 8192}, b"", b""))
+        self.verify_backup = self.mock(ui.center.backup, "verify_backup", {})
+        self.direct = self.mock(ui, "OFFLINE", None)
+        self.direct.is_dir.return_value = True
+        self.deploy = self.mock(ui, "DEPLOY", None)
+        self.deploy.is_dir.return_value = True
+        self.usage = self.guard.enter_context(patch("shutil.disk_usage"))
+        self.usage.return_value.free = 250 << 20
+        self.app = ui.App(preview=True)
+        # Exercise the real draw code and hitboxes, without reading host font files.
+        self.app.text = Mock()
+        self.store = Mock(public_key="pinned-key")
+        self.base = dict(self.app.model, alternate=32, occupied=False, owned=False, consumed=False)
+        self.installed = dict(self.base, ready=True, owned=True)
+        self.trial = dict(self.installed, trial=True, alternate=37)
+        self.store.inspect.return_value = self.base
+        self.store.read.return_value = ui.center.ZERO
+        self.store.backup.return_value = {"current_backup": True, "manifest_sha256": "backup-sha"}
+        self.store.install.return_value = self.installed
+        self.store.restore_loader.return_value = self.base
+        self.store.stage.return_value = self.trial
+        self.store.finish.return_value = self.installed
+
+    def mock(self, obj, key, value):
+        return self.guard.enter_context(patch.object(obj, key, return_value=value))
+
+    def assert_no_io(self):
+        for blocked in self.guards:
+            blocked.assert_not_called()
+
+    def mock_mode(self, *, operator=True, model=None):
+        a = self.app
+        a.preview = False
+        a.operator = operator
+        a.store = self.store
+        a.model = dict(self.base if model is None else model)
+        a.package = self.package
+        a.checked = True
+        self.store.inspect.return_value = a.model
+        return a
 
     def visible(self):
-        self.app.draw()
-        return {key: box for box, key in self.app.hits}
+        a = self.app
+        a.draw()
+        # main() sets this only after the first frame of the dialog is displayed.
+        if a.needs_hold() and a.confirm_since is None:
+            a.confirm_since = self.clock.return_value
+        visible = {key: box for box, key in a.hits}
+        self.assertEqual(len(visible), len(a.hits))
+        for left, top, right, bottom in visible.values():
+            self.assertTrue(0 <= left < right < ui.W and 0 <= top < bottom < ui.H)
+        return visible
 
-    def press(self, key):
-        x, y, right, bottom = self.visible()[key]
-        self.app.tap((x + right) // 2, (y + bottom) // 2)
+    def press(self, key, *, held=0, origin=None, elapsed=None):
+        hits = self.visible()
+        self.assertIn(key, hits)
+        left, top, right, bottom = hits[key]
+        point = ((left + right) // 2, (top + bottom) // 2)
+        self.clock.return_value += held if elapsed is None else elapsed
+        self.app.tap(*point, held=held, origin=point if origin is None else origin)
+
+    def drain(self):
+        a = self.app
+        self.assertIsNotNone(a.busy)
+        self.assertFalse(self.visible())
+        for _ in range(16):
+            a.receive()
+            if a.busy is None:
+                self.assertTrue(a.results.empty())
+                return
+            self.assertFalse(self.visible())
+        self.fail("wizard did not return from its worker")
+
+    def route(self, *keys):
+        for key in keys:
+            self.press(key)
+            if self.app.busy:
+                self.drain()
+
+    def assert_no_writes(self):
+        for op in ("install", "stage", "restore_loader", "finish"):
+            getattr(self.store, op).assert_not_called()
+        self.assertFalse(any(c.kwargs.get("write") for c in self.mount.call_args_list))
 
     def test_preview_no_real_actions(self):
-        for i in range(5):
-            self.press("page" + str(i))
-            self.assertEqual(self.app.page, i)
-            self.assertFalse((ui.WRITES | {"external"}) & self.visible().keys())
-        self.press("scan")
-        self.assertIsNone(self.app.busy)
+        self.route("advance", "scan", "skip", "pick-candidate", "review", "finish")
+        self.assertEqual(self.app.page, ui.DONE)
         self.press("reboot")
         self.assertEqual(set(self.visible()), {"dismiss", "accept"})
         self.press("accept")
         self.assertIsNone(self.app.busy)
-        for key in ui.WRITES | {"reboot", "probe", "join", "offline", "check"}:
+        for key in ui.WRITES | {"external", "reboot", "probe", "join", "offline", "check"}:
             with self.assertRaises(ValueError):
                 self.app.work(key)
+        self.assertFalse(self.store.mock_calls)
+        self.scan.assert_not_called()
 
     def test_credential_dialog_and_pagination(self):
         a = self.app
-        a.page = 4
-        a.networks = [dict(ssid=str(i), signal=-51, security=ui.wifi.WPA2) for i in range(4)]
+        self.press("advance")
+        self.assertEqual(a.page, ui.WIFI)
+        a.networks = [{"ssid": str(i), "signal": -51, "security": ui.wifi.WPA2} for i in range(4)]
         a.networks[0]["security"] = "Open"
         self.assertNotIn("net0", self.visible())
-        self.press("next")
-        self.press("net3")
+        self.route("next", "prev", "next", "net3")
         self.assertNotIn("join", self.visible())
-        self.assertNotIn("reboot", self.visible())
-        self.press("typea")
-        self.press("shift")
+        self.assertNotIn("skip", self.visible())
+        self.route("typea", "shift")
         for c in "B#C !DE":
             self.press("type" + c)
         self.assertEqual(a.secret, "aB#C !DE")
         self.press("delete")
         self.assertNotIn("join", self.visible())
-        self.press("typeZ")
-        self.press("join")
+        self.route("typeZ", "join")
         self.assertEqual((a.secret, a.ssid), ("", ""))
-        self.press("net3")
-        self.press("typea")
-        self.press("dismiss")
+        self.route("net3", "typea", "dismiss")
         self.assertEqual((a.secret, a.ssid), ("", ""))
-
-    def test_read_only_second_gate(self):
-        a = self.app
-        a.preview = False
-        a.store = Mock()
-        a.snapshot = ("dir", "sha", "8:1")
-        a.package = {"version": 37}
-        a.model.update(ready=True, trial=True, consumed=True)
-        for page in (1, 2, 3):
-            a.page = page
-            self.assertFalse((ui.WRITES | {"external"}) & self.visible().keys())
-        for key in ui.WRITES | {"external"}:
-            with self.assertRaises(ValueError):
-                a.work(key)
-        self.assertFalse(a.store.mock_calls)
-
-    def test_operator_requires_confirmation(self):
-        a = self.app
-        a.preview = False
-        a.operator = True
-        a.store = Mock()
-        a.package = {"version": 37, "directory": "fake"}
-        a.model.update(ready=True, trial=False, alternate=32)
-        a.page = 2
-        self.press("stage")
-        self.assertFalse(a.store.mock_calls)
-        self.assertEqual(set(self.visible()), {"dismiss", "accept"})
-        self.press("dismiss")
-        self.assertFalse(a.store.mock_calls)
-        self.press("stage")
-        a.store.stage.return_value = dict(a.model, trial=True, alternate=37)
-        self.press("accept")
-        self.assertFalse(self.visible())
-        for _ in range(200):
-            a.receive()
-            if a.busy is None:
-                break
-            time.sleep(0.01)
-        a.store.stage.assert_called_once_with("fake")
-        self.assertTrue(a.model["trial"])
-        self.assertNotIn("confirm", self.visible())
-        a.model.update(consumed=True)
-        self.assertIn("confirm", self.visible())
-        self.assertIsNone(a.package)
 
     def test_no_raw_credential_error(self):
-        a = self.app
-        a.preview = False
-        with patch.object(ui.wifi, "connect", side_effect=RuntimeError("secret placeholder")):
-            a.execute("join", "Test", "secret placeholder")
-            a.receive()
+        a = self.mock_mode(operator=False)
+        self.scan.return_value = [{"ssid": "Mock network", "signal": -42, "security": ui.wifi.WPA2}]
+        self.connect.side_effect = RuntimeError("secret placeholder")
+        self.route("advance", "net0", *("type" + c for c in "password"), "join")
         self.assertTrue(a.failure)
         self.assertNotIn("secret", a.message)
+        self.assertEqual((a.secret, a.ssid, a.ip), ("", "", ""))
+
+    def test_wrong_clock_requires_explicit_correction_before_https(self):
+        a = self.mock_mode(operator=False)
+        self.now.return_value = ui.datetime(1970, 4, 18, tzinfo=ui.CHINA)
+        a.ip = "192.0.2.2"
+        clock = self.guard.enter_context(patch.object(ui.time, "clock_settime", create=True))
+        self.route("advance", "correct", *("digit" + c for c in "202602301100"))
+        self.assertNotIn("apply-clock", self.visible())
+        self.route("erase", "dismiss")
+        self.assertIsNone(a.clock_input)
+        self.assertNotIn("check", self.visible())
+        clock.assert_not_called()
+        self.check.assert_not_called()
+        self.route("clock", *("digit" + c for c in "202612311159"))
+        with (
+            patch.object(ui.os, "geteuid", return_value=0),
+            patch.object(ui.center.probe, "_identity", return_value=dict(boot_environment="uboot-ram")),
+        ):
+            self.press("apply-clock")
+        clock.assert_called_once_with(
+            ui.time.CLOCK_REALTIME, ui.datetime(2026, 12, 31, 11, 59, tzinfo=ui.CHINA).timestamp()
+        )
+        self.check.assert_not_called()
+        self.assert_no_writes()
+        self.route("skip")
+        self.assertEqual(a.page, ui.VERSIONS)
+
+    def test_read_only_second_gate(self):
+        a = self.mock_mode(operator=False)
+        a.snapshot = ("dir", "sha", "8:1")
+        self.route("advance", "skip", "pick-candidate", "review")
+        self.assertIn("finish", self.visible())
+        self.assertFalse((ui.WRITES | {"external"}) & self.visible().keys())
+        self.route("back", "back", "back", "more")
+        for model in (self.base, self.installed, dict(self.trial, consumed=True)):
+            a.model = model
+            self.assertFalse((ui.WRITES | {"external"}) & self.visible().keys())
+            for key in ui.WRITES | {"external"}:
+                with self.assertRaises(ValueError):
+                    a.work(key)
+        self.assertFalse(self.store.mock_calls)
+        self.assert_no_writes()
+
+    def test_automatic_local_only(self):
+        a = self.mock_mode(operator=False)
+        a.start("probe")
+        self.drain()
+        self.assertTrue(a.checked and a.ram_backup)
+        self.assertIsNone(a.snapshot)
+        self.assertEqual([r[1] for r in a.rows], ["ok"] * 4)
+        self.store._empty.assert_called_once()
+        self.store.backup.assert_called_once_with(Path("/run/Iceland-fixture"))
+        self.verify.assert_called_once_with(self.direct, current=0, public_key=self.store.public_key)
+        self.assertEqual(a.package["sha256"], self.package["sha256"])
+        self.check.assert_not_called()
+        self.scan.assert_not_called()
+        self.mount.assert_not_called()
+        self.assert_no_writes()
+
+    def test_automatic_failure_blocks_every_write(self):
+        a = self.mock_mode()
+        for index, target in enumerate(
+            (self.store.inspect, self.store._empty, self.store.backup, self.verify)
+        ):
+            with self.subTest(index=index):
+                a.ram_backup = False
+                target.side_effect = ValueError("mock rejection")
+                a.start("probe")
+                self.drain()
+                target.side_effect = None
+                self.assertFalse(a.checked)
+                self.assertTrue(a.failure)
+                self.assertEqual(a.rows[index][1], "bad")
+                self.assertIsNone(a.package)
+                self.assertNotIn("advance", self.visible())
+                self.assertIn("probe", self.visible())
+                self.press("more")
+                self.assertFalse((ui.WRITES | {"external"}) & self.visible().keys())
+                for key in ui.WRITES | {"external"}:
+                    with self.assertRaises(ValueError):
+                        a.work(key)
+        self.assert_no_writes()
+
+    def test_foreign_slot_or_wrong_source_blocks_before_backup(self):
+        a = self.mock_mode()
+        for changes in ({"slot": None}, {"slot": "a"}, {"boot_environment": "other-linux"}):
+            self.store.inspect.return_value = dict(self.base, **changes)
+            a.start("probe")
+            self.drain()
+            self.assertFalse(a.checked)
+            self.assertNotIn("advance", self.visible())
+        self.store.backup.assert_not_called()
+        self.verify.assert_not_called()
+        self.assert_no_writes()
+
+    def test_low_or_unknown_battery_locks_writes_but_readonly_can_inspect(self):
+        a = self.mock_mode()
+        for charge in (None, 0, 29):
+            self.charge.return_value = charge
+            a.start("probe")
+            self.drain()
+            self.assertFalse(a.checked)
+            self.assertEqual(a.rows[0][1], "bad")
+            self.assertNotIn("advance", self.visible())
+            self.assertIn("30%", a.message)
+            reason = a.message
+            self.route("more", "home")
+            self.assertEqual(a.message, reason)
+            for key in ui.WRITES | {"external"}:
+                with self.assertRaises(ValueError):
+                    a.work(key)
+        self.store.backup.assert_not_called()
+        self.charge.return_value = 30
+        self.route("probe")
+        self.assertTrue(a.checked)
+        self.charge.return_value = None
+        a.operator = False
+        a.start("probe")
+        self.drain()
+        self.assertTrue(a.checked)
+        self.assertFalse(a.writable())
+        self.assert_no_writes()
+
+    def test_fresh_install_without_provision_never_reaches_backup(self):
+        a = self.mock_mode()
+        self.deploy.is_dir.return_value = False
+        a.start("probe")
+        self.drain()
+        self.assertFalse(a.checked)
+        self.assertEqual(a.rows[1][1], "bad")
+        self.assertNotIn("advance", self.visible())
+        self.store.backup.assert_not_called()
+        self.assert_no_writes()
+
+    def test_ready_requires_verified_factory_and_kit_even_without_deploy(self):
+        a = self.mock_mode(model=dict(self.trial, consumed=True))
+        self.deploy.is_dir.return_value = False
+        self.store._owner.return_value = {"size": 3, "kit": ui.center.digest(b"kit").hex()}
+        self.store.read.side_effect = lambda pos, size: b"kit" if pos == ui.center.KIT else b"factory"
+        with patch.object(ui.center, "SOURCE", ui.center.digest(b"wrong").hex()):
+            a.start("probe")
+            self.drain()
+            self.assertFalse(a.checked)
+            self.assertEqual(a.rows[1][1], "bad")
+            self.press("more")
+            self.assertNotIn("confirm", self.visible())
+        with patch.object(ui.center, "SOURCE", ui.center.digest(b"factory").hex()):
+            self.route("probe")
+            self.assertTrue(a.checked)
+            self.assertIsNone(a.package)
+            self.press("advance")
+            self.assertEqual(a.page, ui.MORE)
+            self.assertIn("confirm", self.visible())
+        self.assert_no_writes()
+
+    def test_touch_deploy_requires_independent_backup_and_two_signatures(self):
+        a = self.mock_mode()
+        a.start("probe")
+        self.drain()
+        self.route("advance", "skip", "pick-candidate", "review")
+        self.assertEqual(a.page, ui.REVIEW)
+        self.assertNotIn("deploy", self.visible())
+        self.route("external", "dismiss")
+        self.mount.assert_not_called()
+        self.route("external", "accept")
+        self.assertEqual(a.snapshot, ("Iceland-fixture", "backup-sha", "8:1"))
+        self.assertEqual(self.mount.call_args_list, [call(write=True), call(expected="8:1")])
+        self.verify_backup.assert_called_once_with(Path("/mock/Iceland-fixture"), "backup-sha")
+        self.press("deploy")
+        self.store.install.assert_not_called()
+        self.press("accept", held=2)
+        self.drain()
+        self.assertFalse(a.failure, a.message)
+        self.assertEqual(a.page, ui.DONE)
+        self.verify.assert_called_with(
+            "/run/fixture", current=32, public_key="pinned-key", expected_sha256=self.package["sha256"]
+        )
+        self.store.install.assert_called_once_with(self.deploy, Path("/mock/Iceland-fixture"), "backup-sha")
+        self.store.stage.assert_called_once_with("/run/fixture", expected_sha256=self.package["sha256"])
+        self.assertTrue(a.model["trial"])
+        self.assertIsNone(a.package)
+        self.assertIsNone(a.snapshot)
+
+    def test_failed_usb_readback_never_enables_install(self):
+        a = self.mock_mode()
+        self.verify_backup.side_effect = ValueError("bad readback")
+        self.route("advance", "skip", "review", "external", "accept")
+        self.assertTrue(a.failure)
+        self.assertIsNone(a.snapshot)
+        self.assertNotIn("install", self.visible())
+        self.store.install.assert_not_called()
+
+    def test_offline_package_changed_before_deployment(self):
+        a = self.mock_mode()
+        a.snapshot = ("mock", "hash", "8:1")
+        self.verify.side_effect = ui.up.UpdateError("package changed")
+        self.route("advance", "skip", "pick-candidate", "review", "deploy")
+        self.press("accept", held=2.2)
+        self.drain()
+        self.assertTrue(a.failure)
+        self.assertFalse(a.checked)
+        self.assertEqual(a.page, ui.HOME)
+        self.assertIsNone(a.package)
+        self.assert_no_writes()
+
+    def test_operator_requires_hold_inside_modal_and_can_cancel(self):
+        a = self.mock_mode(model=self.installed)
+        self.route("advance", "skip", "pick-candidate", "review", "stage")
+        self.assertEqual(set(self.visible()), {"dismiss", "accept"})
+        self.press("accept", held=1.99)
+        self.assertTrue(a.short_press)
+        self.press("accept", held=2.1, origin=(1, 1))
+        self.assertTrue(a.needs_hold())
+        self.press("dismiss")
+        self.press("stage")
+        self.press("accept", held=2.1, elapsed=0.5)
+        self.assertTrue(a.needs_hold())
+        self.assert_no_writes()
+        a.press_animation((1000, 750, 1))
+        self.assertAlmostEqual(a.hold, 0.5)
+        a.press_animation(None)
+        self.assertEqual(a.hold, 0)
+        self.press("accept", held=2.5)
+        self.assertFalse(self.visible())
+        self.drain()
+        self.assertEqual(a.page, ui.DONE)
+        self.store.stage.assert_called_once_with("/run/fixture", expected_sha256=self.package["sha256"])
+
+    def test_trial_confirmation_and_cancellation(self):
+        a = self.mock_mode(model=self.trial)
+        self.press("advance")
+        self.assertEqual(a.page, ui.MORE)
+        self.assertNotIn("confirm", self.visible())
+        self.route("cancel", "dismiss")
+        self.assert_no_writes()
+        a.model = dict(self.trial, consumed=True)
+        self.press("confirm")
+        self.press("accept")
+        self.assert_no_writes()
+        self.store.finish.return_value = dict(self.installed, active=37)
+        self.press("accept", held=2)
+        self.drain()
+        self.store.finish.assert_called_once_with("confirm")
+        self.assertEqual(a.model["active"], 37)
+
+    def test_cancel_pending_trial_uses_only_cancel(self):
+        a = self.mock_mode(model=self.trial)
+        self.route("advance", "cancel")
+        self.press("accept", held=2)
+        self.drain()
+        self.store.finish.assert_called_once_with("cancel")
+        self.assertFalse(a.model["trial"])
 
     def test_usb_update_is_staged_in_ram(self):
-        a = self.app
-        a.preview = False
-        a.store = Mock()
-        a.store.inspect.return_value = dict(active=32, alternate=32)
-        with (
-            patch.object(ui, "OFFLINE") as direct,
-            patch.object(ui, "mounted") as mount,
-            patch("shutil.disk_usage") as usage,
-            patch.object(ui.up, "stage") as stage,
-        ):
-            direct.is_dir.return_value = False
-            usage.return_value.free = 250 << 20
-            mount.return_value = contextlib.nullcontext((Path("/test"), "8:1"))
-            stage.return_value = dict(status="staged", version=37, directory="/run/slot")
-            _, out = a.work("offline")
-            self.assertEqual(out["package"]["version"], 37)
-            mount.assert_called_once_with()
-            self.assertEqual(stage.call_args.args[0], "/run/iceland-updates")
-            self.assertEqual(stage.call_args.kwargs["offline"], Path("/test/Iceland-Update"))
-            a.store.stage.assert_not_called()
+        a = self.mock_mode(model=self.installed)
+        a.package = None
+        self.direct.is_dir.return_value = False
+        self.route("advance", "skip", "pick-usb", "review")
+        self.assertEqual(a.page, ui.REVIEW)
+        self.assertEqual(a.package["version"], 37)
+        self.mount.assert_called_once_with()
+        self.download.assert_called_once_with(
+            "/run/iceland-updates",
+            current=32,
+            public_key="pinned-key",
+            offline=Path("/mock/Iceland-Update"),
+        )
+        self.assert_no_writes()
+
+    def test_online_download_pins_checked_digest_and_rechecks_at_stage(self):
+        a = self.mock_mode(model=self.installed)
+        self.scan.return_value = [{"ssid": "Lab", "signal": -45, "security": ui.wifi.WPA2}]
+        self.check.return_value = {"status": "available", "version": 38, "sha256": "b" * 64}
+        self.download.return_value = {
+            "status": "staged",
+            "directory": "/run/next",
+            "version": 38,
+            "sha256": "b" * 64,
+        }
+        self.route("advance", "net0", *("type" + c for c in "abcdefgh"), "join", "check")
+        self.assertEqual(a.page, ui.VERSIONS)
+        self.check.assert_called_once_with(current=32, public_key="pinned-key")
+        self.route("pick-download", "review")
+        self.download.assert_called_once_with(
+            "/run/iceland-updates", current=32, public_key="pinned-key", expected_sha256="b" * 64
+        )
+        self.assertEqual(a.page, ui.REVIEW)
+        self.assertEqual(a.package["version"], 38)
+        self.assert_no_writes()
+        self.press("stage")
+        self.press("accept", held=2)
+        self.drain()
+        self.store.stage.assert_called_once_with("/run/next", expected_sha256="b" * 64)
+
+    def test_install_keep_does_not_stage_or_consume_package(self):
+        a = self.mock_mode()
+        self.route("more", "home", "advance", "skip", "pick-keep", "review", "external", "accept")
+        self.assertIn("install", self.visible())
+        self.press("install")
+        self.press("accept", held=2)
+        self.drain()
+        self.assertEqual(a.page, ui.DONE)
+        self.assertTrue(a.model["ready"])
+        self.store.install.assert_called_once_with(self.deploy, Path("/mock/Iceland-fixture"), "backup-sha")
+        self.store.stage.assert_not_called()
+
+    def test_recovery_backup_and_confirmed_uninstall(self):
+        a = self.mock_mode(model=self.installed)
+        self.press("more")
+        self.assertNotIn("uninstall", self.visible())
+        self.route("external", "accept", "uninstall", "dismiss")
+        self.store.restore_loader.assert_not_called()
+        self.press("uninstall")
+        self.press("accept", held=2)
+        self.drain()
+        self.store.restore_loader.assert_called_once_with(Path("/mock/Iceland-fixture"), "backup-sha")
+        self.assertFalse(a.model["ready"])
+        self.assertEqual(a.page, ui.DONE)
+
+    def test_rollback_and_factory_actions_are_distinct(self):
+        a = self.mock_mode(model=dict(self.installed, active=38, alternate=37))
+        for index, (command, expected) in enumerate((("rollback", 37), ("factory", 32)), 1):
+            a.page = ui.HOME
+            a.checked = True
+            self.store.finish.return_value = dict(self.installed, active=expected, alternate=38)
+            self.route("more", command)
+            self.assertTrue(a.needs_hold())
+            self.press("accept", held=2)
+            self.drain()
+            self.assertEqual(a.page, ui.DONE)
+            self.assertEqual(a.model["active"], expected)
+            self.assertEqual(self.store.finish.call_count, index)
+            self.store.finish.assert_called_with(command)
+
+    def test_partial_deployment_must_return_to_recheck(self):
+        a = self.mock_mode()
+        self.store.stage.side_effect = ValueError("simulated failure")
+        self.route("advance", "skip", "pick-candidate", "review", "external", "accept", "deploy")
+        self.press("accept", held=2)
+        self.drain()
+        self.store.install.assert_called_once()
+        self.store.stage.assert_called_once()
+        self.assertFalse(a.checked)
+        self.assertTrue(a.failure)
+        self.assertEqual(a.page, ui.HOME)
+        self.assertIn("试用准备未完成", a.message)
+        self.assertIsNone(a.snapshot)
+        self.assertNotIn("advance", self.visible())
+
+    def test_download_hash_changed_stays_on_version_selection(self):
+        a = self.mock_mode(model=self.installed)
+        a.ip = "192.0.2.7"
+        self.check.return_value = {"status": "available", "version": 38, "sha256": "b" * 64}
+        self.download.side_effect = ui.up.UpdateError("release changed")
+        self.route("advance", "check", "pick-download", "review")
+        self.assertTrue(a.failure)
+        self.assertEqual(a.page, ui.VERSIONS)
+        self.assertEqual(a.choice, "keep")
+        self.assertEqual(self.download.call_args.kwargs["expected_sha256"], "b" * 64)
+        self.assert_no_writes()
+
+    def test_release_disappears_without_substituting_existing_package(self):
+        a = self.mock_mode(model=self.installed)
+        a.ip = "192.0.2.7"
+        self.check.return_value = {"status": "available", "version": 38, "sha256": "b" * 64}
+        self.download.return_value = {"status": "unpublished"}
+        self.route("advance", "check", "pick-download", "review")
+        self.assertEqual(a.page, ui.VERSIONS)
+        self.assertEqual(a.choice, "keep")
+        self.assert_no_writes()
 
 
 if __name__ == "__main__":

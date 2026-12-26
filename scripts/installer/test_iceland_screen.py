@@ -4,6 +4,7 @@ import os
 import struct
 import time
 import unittest
+from unittest.mock import patch
 from iceland_screen import Screen, _EVENT, _Touch, _Mouse, _Pogo, _layout
 
 
@@ -112,6 +113,140 @@ class Input(unittest.TestCase):
         trackpad.feed(0, 0, 0)
         trackpad.feed(1, 272, 0)
         self.assertIsNone(trackpad.feed(0, 0, 0))
+
+
+class Hold(unittest.TestCase):
+    down = [(3, 57, 1), (3, 53, 16960), (3, 54, 12000), (1, 330, 1), (0, 0, 0)]
+    up = [(3, 57, -1), (1, 330, 0), (0, 0, 0)]
+    press = [(1, 272, 1), (0, 0, 0)]
+    release = [(1, 272, 0), (0, 0, 0)]
+
+    def setUp(self):
+        self.screen = Screen.__new__(Screen)
+        self.screen._devices = {}
+        self.screen._frame = None
+        self.screen._next_scan = time.monotonic() + 60
+
+    def add(self, reader):
+        rd, wr = os.pipe()
+        self.addCleanup(os.close, wr)
+        self.addCleanup(os.close, rd)
+        self.screen._devices[rd] = ('mock', reader)
+        return wr
+
+    def send(self, wr, micros, events):
+        stamp = divmod(micros, 1_000_000)
+        os.write(wr, b''.join(_EVENT.pack(*stamp, *event) for event in events))
+
+    def test_two_seconds_exact_and_animation(self):
+        wr = self.add(touch())
+        self.send(wr, 1_333_333, self.down)
+        self.assertIsNone(self.screen.poll(0))
+        self.assertEqual(self.screen.held_seconds, 0)
+        with patch('iceland_screen.time.monotonic_ns', return_value=3_333_333_000):
+            self.assertEqual(self.screen.contact(), (848, 600, 2.0))
+        self.send(wr, 3_333_333, [(3, 53, 17400), (0, 0, 0)] + self.up)
+        self.assertEqual(self.screen.poll(0), (870, 600))
+        self.assertEqual(self.screen.press_origin, (848, 600))
+        self.assertEqual(self.screen.held_seconds, 2.0)
+        self.assertAlmostEqual(self.screen.press_started, 1.333333)
+        self.assertIsNone(self.screen.contact())
+        self.assertRaises(AttributeError, setattr, self.screen, 'held_seconds', 300)
+        self.assertIsNone(self.screen.poll(0))
+        self.assertEqual(self.screen.held_seconds, 0)
+        self.assertIsNone(self.screen.press_origin)
+
+    def test_delayed_batch_uses_first_tap_time_only(self):
+        wr = self.add(touch())
+        self.send(wr, 123, self.down)
+        self.send(wr, 2_000_122, self.up)
+        self.send(wr, 3_000_000, self.down)
+        self.send(wr, 7_000_000, self.up)
+        self.assertEqual(self.screen.poll(0), (848, 600))
+        self.assertEqual(self.screen.held_seconds, 1.999999)
+        self.assertLess(self.screen.held_seconds, 2)
+        self.assertIsNone(self.screen.poll(0))
+        self.assertEqual(self.screen.held_seconds, 0)
+
+    def test_cancelled_touch_must_restart(self):
+        for interruption in [
+            [(3, 53, 17420), (0, 0, 0), (3, 53, 16960)],
+            [(3, 53, 17360), (3, 54, 12400)],
+            [(3, 47, 1), (3, 57, 2), (3, 57, -1), (3, 47, 0)],
+            [(3, 57, -1), (3, 57, 7)],
+            [(0, 3, 0)],
+        ]:
+            with self.subTest(interruption=interruption):
+                wr = self.add(touch())
+                self.send(wr, 0, self.down)
+                self.send(wr, 1_000_000, interruption + [(0, 0, 0)])
+                self.assertIsNone(self.screen.poll(0))
+                self.assertIsNone(self.screen.contact())
+                self.send(wr, 3_000_000, self.up)
+                self.assertIsNone(self.screen.poll(0))
+                self.assertEqual(self.screen.held_seconds, 0)
+                self.send(wr, 4_000_000, self.down)
+                self.send(wr, 4_005_000, self.up)
+                self.assertEqual(self.screen.poll(0), (848, 600))
+                self.assertEqual(self.screen.held_seconds, 0.005)
+
+    def test_mouse_and_dock_use_physical_button(self):
+        for reader, motion in [(_Mouse(1696, 1200), [(2, 0, 23), (2, 0, -23)]),
+                               (_Pogo(1696, 1200), [(3, 53, 17000), (0, 0, 0), (3, 53, 16960)])]:
+            with self.subTest(reader=reader):
+                wr = self.add(reader)
+                if isinstance(reader, _Pogo):
+                    self.send(wr, 1, self.down)
+                    self.assertIsNone(self.screen.poll(0))
+                    self.assertIsNone(self.screen.contact())
+                self.send(wr, 5_000_000, self.press)
+                self.send(wr, 7_020_000, self.release)
+                self.assertEqual(self.screen.poll(0), (848, 600))
+                self.assertEqual(self.screen.held_seconds, 2.02)
+                self.send(wr, 8_000_000, self.press)
+                self.send(wr, 9_000_000, motion + [(0, 0, 0)])
+                self.send(wr, 11_000_000, self.release)
+                self.assertIsNone(self.screen.poll(0))
+                self.assertIsNone(self.screen.contact())
+                self.assertEqual(self.screen.held_seconds, 0)
+
+    def test_dock_lift_multitouch_palm_and_drop(self):
+        for interruption in [self.up, [(3, 47, 1), (3, 57, 2)], [(3, 55, 2)], [(0, 3, 0)]]:
+            with self.subTest(interruption=interruption):
+                wr = self.add(_Pogo(1696, 1200))
+                self.send(wr, 100, self.down + self.press)
+                self.send(wr, 500, interruption + [(0, 0, 0)])
+                self.send(wr, 3_000_000, self.release)
+                self.assertIsNone(self.screen.poll(0))
+                self.assertIsNone(self.screen.contact())
+                self.assertEqual(self.screen.held_seconds, 0)
+
+    def test_clock_regression_and_mouse_drop(self):
+        for when, events in [(0, [(0, 0, 0)]), (3_000_000, [(0, 3, 0), (0, 0, 0)])]:
+            wr = self.add(_Mouse(1696, 1200))
+            self.send(wr, 2_000_000, self.press)
+            self.send(wr, when, events)
+            self.send(wr, 5_000_000, self.release)
+            self.assertIsNone(self.screen.poll(0))
+            self.assertEqual(self.screen.held_seconds, 0)
+
+    def test_overlapping_devices(self):
+        touch_fd = self.add(touch())
+        mouse_fd = self.add(_Mouse(1696, 1200))
+        self.send(touch_fd, 1, self.down)
+        self.send(mouse_fd, 1_000_000, self.press)
+        self.assertIsNone(self.screen.poll(0))
+        self.assertIsNone(self.screen.contact())
+        self.send(touch_fd, 5_000_000, self.up)
+        self.send(mouse_fd, 6_000_000, self.release)
+        self.assertIsNone(self.screen.poll(0))
+        self.assertEqual(self.screen.held_seconds, 0)
+        self.send(touch_fd, 7_000_000, self.down)
+        self.send(mouse_fd, 8_000_000, self.press)
+        self.send(touch_fd, 10_000_000, self.up)
+        self.send(mouse_fd, 11_000_000, self.release)
+        self.assertIsNone(self.screen.poll(0))
+        self.assertEqual(self.screen.held_seconds, 0)
 
 
 class Display(unittest.TestCase):
