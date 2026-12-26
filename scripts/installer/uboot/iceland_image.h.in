@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Generated outside the repository. A board build must supply all values.
+#define MAINT_REPO "@REPO@"
+#define ICELAND_BMP_SIZE 24422454UL
+#define ICELAND_PACKED @PACKED_SIZE@UL
+#define ICELAND_RAW @RAW_SIZE@UL
+#define MAINT_KIT_SIZE @KIT_SIZE@UL
+static unsigned char maint_origin_sha[32] = { @ORIGIN_SHA_BYTES@ };
+static unsigned char maint_kit_sha[32] = { @KIT_SHA_BYTES@ };
+static unsigned char packed_sha[32] = { @PACKED_SHA_BYTES@ };
+static unsigned char raw_sha[32] = { @RAW_SHA_BYTES@ };
+static unsigned char iceland_art[] = { @GZIP_BMP_BYTES@ };

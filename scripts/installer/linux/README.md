@@ -1,0 +1,63 @@
+# OPD2513 维护环境的本地构建
+
+这个目录提供 RAM 启动链、触屏界面所需的 Linux 用户空间和启动脚本。构建只生成本地文件，不连接平板。这里没有系统镜像、设备转储、固件、网络配置、SSH 密钥或签名私钥。生成的镜像包含使用者提供的固件与公钥，应保留在本地。
+
+## 准备
+
+在隔离的 Ubuntu 24.04 ARM64 构建环境中运行。需要大小写敏感且可执行的临时目录。使用受信任的构建系统和源码。构建会用 `sudo -n chroot --userspec=65534:65534` 在新目录内运行非特权检查，不绑定宿主机的设备节点。应事先在构建环境中取得所需的 chroot 权限。用 `sudo -v` 可预先完成本机认证。
+
+- 安装 Python 3.12 及完整标准库、BusyBox 静态版本、OpenSSL 3、ca-certificates、tzdata、iproute2、util-linux、binutils、kmod、zstd、lz4、cpio、device-tree-compiler 和 U-Boot 的 AArch64 编译依赖。用于生成启动镜像的 AOSP mkbootimg 目录需同时含有 `mkbootimg.py` 和 `unpack_bootimg.py`。
+- 准备 [OPD2513 Linux 及其 U-Boot 子模块](https://github.com/wannacu/opd2513-linux/tree/49cfd50448417b8bfbae43e9501e04aaf0619020)。需要匹配的 64 位 EFI Image、模块、设备树和原机的内存布局。只针对 16 GB 国行板。请按该项目说明自行获取设备所需固件。
+- 从 [UniXNU](https://github.com/UniXNU/UniXNU) 源码提供 `scripts/dual_sys/gpt.py` 和 `drivers/DarwinBoot/Test/packed_ramdisk.py`。
+- 独立提供 Ed25519 公钥 PEM。签名和发布流程在主机进行。构建不需要也不接收私钥。
+
+`ubuntu-noble.sha256` 固定 Pillow、Noto Sans CJK、iw、wpa_supplicant 和部分动态库的 Ubuntu 包。缺少缓存时脚本会按精确版本执行 `apt-get download` 并校验后解包，不改构建机的已安装包。已下架的包可用原始校验匹配的缓存。其余系统库仍需在当前环境可用，缺失时会提示具体库名。构建会检查镜像内的 ELF 依赖、内核模块版本和装载顺序。
+
+## 生成根文件系统
+
+从板级仓库根目录执行。下列环境变量分别指向本地的内核版本、模块目录、两个触摸模块所在的目录、触摸固件文件、无线固件目录、DSP 固件目录、无线监管数据库目录、UniXNU 源码树、公钥文件和输出目录。
+
+```sh
+L=scripts/installer/linux
+python3 -B "$L/make_rootfs.py" \
+    --kernel-release "$KERNEL_RELEASE" --modules "$MODULES" \
+    --touch-modules "$TOUCH_MODULES" --touch-firmware "$TOUCH_FIRMWARE" \
+    --wifi-firmware "$WIFI_FIRMWARE" --dsp-firmware "$DSP_FIRMWARE" \
+    --regulatory "$REGULATORY" --unixnu "$UNIXNU" --public-key "$UPDATE_PUBLIC_KEY" \
+    --debs "$OUT/deb-cache" --output "$OUT/root.cpio.lz4"
+```
+
+| 输入 | 所需内容 |
+| --- | --- |
+| MODULES | 对应内核的 modules.dep 和 kernel/ 下的 .ko.zst 文件 |
+| TOUCH_MODULES | spi-geni-qcom.ko 和 nt36536_ts.ko |
+| TOUCH_FIRMWARE | novatek_nt36536_fw.bin |
+| WIFI_FIRMWARE | ath12k/WCN7860/hw2.0/ 下的 amss.bin、aux_ucode.bin、board.bin、m3.bin、qdss.cfg、regdb.bin |
+| DSP_FIRMWARE | adsp.mbn、adsp_dtb.mbn、cdsp.mbn、cdsp_dtb.mbn |
+| REGULATORY | regulatory.db 和 regulatory.db.p7s |
+
+默认镜像把已枚举的 UFS 设备和分区设为只读，不挂载系统卷。初始化仅挂载虚拟文件系统，加载触控、无线、USB 和电源相关模块，随后启动 `/opt/iceland/tablet.py`。连接 Wi-Fi 和向可移动介质导出备份均由用户触发。没有自动关联、SSH、登录终端、无人值守安装或自动重试写入。界面缺失或程序退出时保留只读状态。
+
+- `--offline DIR` 收录 `manifest.json`、`manifest.sig` 和 `boot.img`。
+- `--provision DIR` 收录 `manifest.json`、`manifest.sig`、`loader.bin` 和 `linux-efi-kit.img`。
+- 两类输入均会在目标根目录内重新验签与校验载荷。首用镜像可包含一个独立签名的驻留镜像。内嵌镜像的操作权限不会传给外层系统。
+- `--operator` 只增加 GUI 操作者确认所需的标记。此时对各分区独立设置只读，保留整盘原有标志，避免 Linux 的整盘只读覆盖分区级状态。仍须通过机型、槽位、布局、备份与人工确认等应用检查。首次实机测试使用默认只读模式。
+
+## 构建两个 RAM 镜像
+
+`OPD` 指向上面的 Linux 仓库，`STOCK_DTB` 是设备自己的原始设备树。`HANDOFF` 必须使用针对本机的 handoff DTB，启用 UFS 和 Novatek 触控、禁用 simplefb 与外接 DP。构建器检查两个设备树和 U-Boot 的内存窗口。请同时核对实际机器的可用内存与保留区域。不要将本配置套到其他内存布局。
+
+```sh
+python3 -B "$L/check_abl_slot.py" "$OPD/u-boot"
+python3 -B "$L/make_ram.py" \
+    --uboot "$OPD/u-boot" --boot-files "$OPD/boot" --stock-dtb "$STOCK_DTB" \
+    --kernel "$IMAGE" --handoff "$HANDOFF" --initramfs "$OUT/root.cpio.lz4" \
+    --mkbootimg "$MKBOOTIMG" --output "$OUT/ram"
+(cd "$OUT/ram" && sha256sum -c SHA256SUMS)
+```
+
+第一阶段 `boot-uboot.img` 为 Android v4 容器。构建在临时源码副本中完成，禁用 UFS、SCSI、MMC 和 fastboot 刷写。它会在内存中启动另一轮 fastboot，控制台标记为 `OPD2513_RAM_MAINT02_ABL`。第二阶段 `linux-efi-kit.img` 为 Android v2 容器，由该 U-Boot 经 EFI 启动。两个文件都用于内存测试，不应直接覆盖 Android 启动分区。若打算配对驻留套件，构建第二阶段时另加 `--resident` 检查 192 MiB 上限。
+
+`abl_slot.py` 与 `abl_slot.h` 只在前级解析 ABL 已装载的 v4 bootconfig。长度和校验和均正确、槽位字段有效且 DT 参数无冲突时，才通过 `ice.abl_slot` 传递槽位。无法确认时不猜测，不修改槽位或 GPT。脚本同时保留 `abl_boot_mode` 原有逻辑。
+
+`check_abl_slot.py` 覆盖截断、坏校验、重复、引号、冲突等输入。构建中的 ARM64 检查覆盖 Python、TLS、签名工具、Noto 中文字形、五个界面、软键盘和 3392×2400 内存帧缓冲。真实触控方向、USB 主机协商、无线连接、硬件开机和重启仍需单独在本机验证。

@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build a local OPD2513 ARM64 rootfs from explicit module, firmware and public-key paths."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+from urllib.parse import unquote
+
+HERE = Path(__file__).resolve().parent
+MULTIARCH = 'aarch64-linux-gnu'
+FONT = 'usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc'
+MODULES = ('rfkill', 'qcom-rng', 'qcom_stats', 'pwrseq-qcom-wcn', 'pci-pwrctrl-pwrseq',
+           'mhi', 'cfg80211', 'mac80211', 'ath12k', 'ath12k_wifi7', 'hid-generic', 'usbhid',
+           'exfat', 'qrtr', 'qrtr-smd', 'qcom_pd_mapper', 'qcom_glink_smem', 'qcom_common',
+           'qcom_sysmon', 'qcom_q6v5', 'qcom_pil_info', 'qcom_q6v5_pas', 'qcom_battmgr')
+TOUCH = ('spi-geni-qcom', 'nt36536_ts')
+
+
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(*args, **kwargs):
+    return sp.run(args, check=True, stdout=sys.stderr, **kwargs)
+
+
+def install(src, dest, mode=0o644):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    check(not dest.is_symlink(), f'overlapping destination: {dest}')
+    shutil.copyfile(src, dest)
+    dest.chmod(mode)
+
+
+def locked_packages(dest, debs):
+    debs.mkdir(parents=True, exist_ok=True)
+    packages = []
+    need = []
+    for row in (HERE / 'ubuntu-noble.sha256').read_text().splitlines():
+        digest, filename = row.split()
+        package = debs / filename
+        if not package.is_file():
+            name, version, _ = unquote(filename).split('_')
+            need.append(f'{name}={version}')
+        packages.append((package, digest))
+    if need:
+        run('apt-get', '-o', 'Acquire::Retries=2', 'download', *need, cwd=debs)
+    for package, digest in packages:
+        check(not package.is_symlink() and hashlib.sha256(package.read_bytes()).hexdigest() == digest,
+              f'unexpected Ubuntu package: {package}')
+        run('dpkg-deb', '-x', package, dest)
+
+
+def userspace(root, pkgs, release):
+    # Never copy a complete machine root, boot ramdisk, host trust store, network config or /etc.
+    for d in ('dev', 'proc', 'sys', 'run', 'tmp', 'root', 'etc', 'bin', 'sbin', 'usr/sbin', 'usr/bin',
+              'usr/lib/ssl', 'lib', 'rescue', 'opt/iceland', 'var', 'etc/udhcpc', 'usr/share/udhcpc'):
+        (root / d).mkdir(exist_ok=True, parents=True)
+    (root / 'root').chmod(0o700)
+    (root / 'tmp').chmod(0o1777)
+    (root / 'var/run').symlink_to('../run')
+    install('/usr/bin/busybox', root / 'bin/busybox', 0o755)
+    applets = ('ash awk base64 basename blockdev cat chmod chown cp cut date dd dirname dmesg echo env '
+               'false find findfs grep head hostname ifconfig insmod ls lsmod mkdir mktemp mount mv poweroff '
+               'printf readlink reboot rm route sed sh sha256sum sleep sort stat stty sync sysctl test timeout '
+               'touch tr true udhcpc umount uname usleep wc [').split()
+    check(set(applets) <= set(sp.check_output(['busybox', '--list'], text=True).split()), 'missing applet')
+    for cmd in applets:
+        (root / 'bin' / cmd).symlink_to('busybox')
+    for name in ('reboot', 'poweroff', 'udhcpc', 'blockdev'):
+        (root / 'sbin' / name).symlink_to('../bin/busybox')
+    for name in ('usr/bin/python3.12', 'usr/bin/openssl', 'usr/sbin/ip', 'usr/sbin/blkid'):
+        install('/' + name, root / name, 0o755)
+    (root / 'sbin/blkid').symlink_to('../usr/sbin/blkid')
+    (root / 'usr/bin/python3').symlink_to('python3.12')
+    for name in ('iw', 'wpa_supplicant', 'wpa_cli', 'wpa_passphrase'):
+        src = next((pkgs / f'usr/{d}/{name}' for d in ('bin', 'sbin') if (pkgs / f'usr/{d}/{name}').is_file()))
+        install(src, root / src.relative_to(pkgs), 0o755)
+    shutil.copytree('/usr/lib/python3.12', root / 'usr/lib/python3.12', symlinks=True,
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'config-3.12-*', 'sitecustomize.py',
+                                                  'test', 'tests'))
+    pil = 'usr/lib/python3/dist-packages/PIL'
+    shutil.copytree(pkgs / pil, root / pil, ignore=shutil.ignore_patterns('__pycache__'))
+    install(pkgs / FONT, root / FONT)
+    # ldd is used only with Ubuntu runtime binaries and pinned Ubuntu packages.
+    env = dict(os.environ, LD_LIBRARY_PATH=str(pkgs / 'usr/lib' / MULTIARCH), LANG='C')
+    elf = list((root / 'usr').rglob('*.so')) + [p for d in ('usr/bin', 'usr/sbin')
+                                                for p in (root / d).iterdir() if not p.is_symlink()]
+    linked = sp.check_output(['ldd', *sorted(elf)], env=env, text=True)
+    check('not found' not in linked, 'missing .so: ' + str([s for s in linked.splitlines() if 'not found' in s]))
+    for lib in sorted(set(re.findall(r'^\s+(?:\S+ => )?(/\S+) \(0x', linked, re.M))):
+        dest = root / 'lib' / Path(lib).name
+        install(lib, dest, 0o755 if 'ld-linux' in lib else 0o644)
+    for name in ('libnss_dns.so.2', 'libnss_files.so.2'):
+        install(Path('/usr/lib') / MULTIARCH / name, root / 'lib' / name)
+    # Noto and the application dependencies retain their package copyright notices.
+    for doc in sorted((pkgs / 'usr/share/doc').glob('*/copyright')):
+        install(doc, root / doc.relative_to(pkgs))
+    for name in ('busybox-static', 'python3.12', 'openssl', 'iproute2', 'ca-certificates'):
+        doc = f'usr/share/doc/{name}/copyright'
+        install('/' + doc, root / doc)
+    install('/usr/share/zoneinfo/Asia/Shanghai', root / 'etc/localtime')
+    ca = root / 'etc/ssl/certs/ca-certificates.crt'
+    ca.parent.mkdir(parents=True)
+    # Exclude localhost and any enterprise/custom roots. Respect disabled Mozilla CAs.
+    sources = sorted(line for line in Path('/etc/ca-certificates.conf').read_text().splitlines()
+                     if re.fullmatch(r'mozilla/[A-Za-z0-9._+-]+\.crt', line))
+    check(len(sources) > 80, 'too few enabled Mozilla root certificates')
+    ca.write_bytes(b''.join((Path('/usr/share/ca-certificates') / name).read_bytes().rstrip() + b'\n' for name in sources))
+    (root / 'usr/lib/ssl/cert.pem').symlink_to('../../../etc/ssl/certs/ca-certificates.crt')
+    (root / 'etc/nsswitch.conf').write_text('hosts: files dns\n')
+    (root / 'etc/hosts').write_text('127.0.0.1 localhost\n::1 localhost\n')
+    (root / 'etc/resolv.conf').write_text('')
+    (root / 'etc/passwd').write_text('root:!:0:0:root:/root:/bin/false\n')
+    (root / 'etc/group').write_text('root:x:0:\n')
+    init = root / 'rescue/mainline-init'
+    init.write_text((HERE / 'init').read_text().replace('@KERNEL_RELEASE@', release))
+    init.chmod(0o755)
+    (root / 'init').symlink_to('rescue/mainline-init')
+    install(HERE / 'dhcp.py', root / 'etc/udhcpc/default.script', 0o755)
+    (root / 'usr/share/udhcpc/default.script').symlink_to('../../../etc/udhcpc/default.script')
+
+
+def hardware(root, args):
+    modules = args.modules
+    tables = [line.split(':')[0] for line in (modules / 'modules.dep').read_text().splitlines()]
+    loaded = set()
+    (root / 'lib/modules').mkdir()
+    for name in TOUCH + MODULES:
+        target = root / 'lib/modules' / (name.replace('-', '_') + '.ko')
+        if name in TOUCH:
+            install(args.touch_modules / (name + '.ko'), target)
+        else:
+            source, = [modules / item for item in tables if item.endswith('/' + name + '.ko.zst')]
+            check(source.resolve().is_relative_to(modules.resolve()), 'module outside expected directory')
+            run('zstd', '-qd', source, '-o', target)
+            if not sp.check_output(['modinfo', '-F', 'signer', target]).strip():
+                run('strip', '--strip-debug', target)
+        def modinfo(field):
+            return sp.check_output(['modinfo', '-F', field, target], text=True).strip()
+        check(modinfo('vermagic').startswith(args.kernel_release + ' '), f'wrong module version: {name}')
+        check(modinfo('name') == target.stem, f'module name mismatch: {name}')
+        deps = set(filter(None, modinfo('depends').split(',')))
+        check(deps <= loaded, f'module dependencies not met: {deps - loaded}')
+        loaded.add(modinfo('name'))
+        target.chmod(0o644)
+    for name in ('regulatory.db', 'regulatory.db.p7s'):
+        install(args.regulatory / name, root / 'lib/firmware' / name)
+    for name in ('amss.bin', 'aux_ucode.bin', 'board.bin', 'm3.bin', 'qdss.cfg', 'regdb.bin'):
+        fw = f'ath12k/WCN7860/hw2.0/{name}'
+        install(args.wifi_firmware / fw, root / 'lib/firmware' / fw)
+    install(args.touch_firmware, root / 'lib/firmware/novatek/novatek_nt36536_fw.bin')
+    for name in ('adsp.mbn', 'adsp_dtb.mbn', 'cdsp.mbn', 'cdsp_dtb.mbn'):
+        install(args.dsp_firmware / name, root / 'lib/firmware/qcom/kaanapali/iceland' / name)
+
+
+def verify(root):
+    # Exercise ARM64 libraries in the exact staged filesystem, unprivileged with no device nodes.
+    cmd = ['sudo', '-n', 'chroot', '--userspec=65534:65534', root, '/bin/env', '-i',
+           'PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'PYTHONDONTWRITEBYTECODE=1', 'PYTHONUTF8=1',
+           'UNIXNU_ROOT=/opt/UniXNU', 'PYTHONPATH=/opt/iceland:/opt/UniXNU/scripts:/opt/UniXNU/drivers/DarwinBoot/Test']
+    run(*cmd, '/bin/sh', '-n', '/rescue/mainline-init')
+    # DEVNULL works in the minimal chroot without creating or binding real device nodes.
+    (root / 'dev/null').touch()
+    (root / 'dev/null').chmod(0o666)
+    run(*cmd, '/usr/bin/python3', '-B', '-', input=(HERE / 'smoke.py').read_bytes())
+    (root / 'dev/null').unlink()
+    # Version checks do not require a random device. On the tablet devtmpfs supplies it.
+    for program in ('wpa_supplicant', 'wpa_cli'):
+        out = sp.run([*cmd, program, '-v'], capture_output=True, check=True)
+        check(b'v2.10' in out.stdout, f'unexpected version: {program}')
+        print(next(line for line in out.stdout.decode().splitlines() if 'v2.10' in line), file=sys.stderr)
+    run(*cmd, 'iw', '--version')
+    check(b'iproute2' in sp.run([*cmd, 'ip', '-V'], capture_output=True, check=True).stdout, 'ip tool')
+    run(*cmd, 'openssl', 'pkey', '-pubin', '-in', '/etc/iceland/update.pub', '-noout')
+    run(*cmd, 'openssl', 'version')
+
+
+def scripts(root, args):
+    key = args.public_key
+    check(key.is_file() and not key.is_symlink() and key.stat().st_size < 4096, 'expected a public key file')
+    encoded = key.read_bytes()
+    check(re.fullmatch(rb'-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+-----END PUBLIC KEY-----\n?', encoded),
+          'only a PEM public key may be supplied')
+    der = sp.check_output(['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=encoded)
+    check(len(der) == 44 and der.startswith(bytes.fromhex('302a300506032b6570032100')),
+          'expected an Ed25519 update key')
+    (root / 'etc/iceland').mkdir()
+    (root / 'etc/iceland/update.pub').write_bytes(encoded)
+    if args.operator:
+        (root / 'etc/iceland/operator-enabled').write_bytes(b'v0.2')
+    for name in ('scripts/dual_sys/gpt.py', 'drivers/DarwinBoot/Test/packed_ramdisk.py'):
+        install(args.unixnu / name, root / 'opt/UniXNU' / name)
+    for name in ('tablet', 'iceland_layout', 'iceland_probe', 'iceland_backup', 'iceland_center',
+                 'iceland_screen', 'iceland_update', 'iceland_usb', 'iceland_wifi'):
+        script = HERE.parent / (name + '.py')
+        install(script, root / 'opt/iceland' / script.name)
+    for name, directory, files in (
+            ('provision', args.provision, {'manifest.json', 'manifest.sig', 'loader.bin', 'linux-efi-kit.img'}),
+            ('offline', args.offline, {'manifest.json', 'manifest.sig', 'boot.img'})):
+        if not directory:
+            continue
+        check(directory.is_dir() and not directory.is_symlink() and
+              {p.name for p in directory.iterdir()} == files, f'unexpected files in {name}')
+        for item in sorted(files):
+            src = directory / item
+            check(not src.is_symlink() and src.is_file() and 0 < src.stat().st_size <= 192 << 20,
+                  f'bad signed input: {item}')
+            install(src, root / 'opt' / name / item)
+        # The exact staged files are authenticated in the unprivileged chroot by smoke.py.
+
+
+def pack(root, output):
+    # No host timestamps, local ownership, hard links or special files.
+    src = []
+    for path in sorted(root.rglob('*')):
+        check(path.is_symlink() or path.is_file() or path.is_dir(), f'special file: {path}')
+        os.utime(path, (0, 0), follow_symlinks=False)
+        src.append(os.fsencode(path.relative_to(root)))
+    archive = sp.check_output(['cpio', '--quiet', '--create', '--format=newc', '--owner=0:0',
+                               '--reproducible', '--null'], cwd=root, input=b'\0'.join(src) + b'\0')
+    compressed = sp.check_output(['lz4', '-q', '-l', '-9', '-c'], input=archive)
+    check(sp.check_output(['lz4', '-q', '-d', '-c'], input=compressed) == archive, 'initramfs round trip')
+    output.parent.mkdir(exist_ok=True, parents=True)
+    with output.open('xb') as f:
+        f.write(compressed)
+    print(json.dumps(dict(bytes=len(compressed), entries=len(src), sha256=hashlib.sha256(compressed).hexdigest())))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--kernel-release', required=True, help='exact uname -r of the target kernel')
+    parser.add_argument('--modules', required=True, type=Path, help='directory with modules.dep and kernel/')
+    parser.add_argument('--touch-modules', required=True, type=Path, help='directory with both touch .ko files')
+    parser.add_argument('--touch-firmware', required=True, type=Path, help='NT36536 firmware file')
+    parser.add_argument('--wifi-firmware', required=True, type=Path, help='firmware root with ath12k/')
+    parser.add_argument('--dsp-firmware', required=True, type=Path, help='directory with four DSP .mbn images')
+    parser.add_argument('--regulatory', required=True, type=Path, help='directory with both regulatory.db files')
+    parser.add_argument('--unixnu', required=True, type=Path, help='UniXNU core source root')
+    parser.add_argument('--public-key', required=True, type=Path, help='Ed25519 public PEM, never a signing key')
+    parser.add_argument('--debs', type=Path, help='optional cache of the locked Ubuntu package downloads')
+    parser.add_argument('--offline', type=Path, help='signed update folder to stage and verify, no activation')
+    parser.add_argument('--provision', type=Path, help='signed loader and Linux kit to stage and verify')
+    parser.add_argument('--operator', action='store_true', help='allow manual confirmation UI, no automatic install')
+    parser.add_argument('--output', required=True, type=Path, help='new .cpio.lz4 file')
+    args = parser.parse_args()
+    check(platform.machine() == 'aarch64' and sys.version_info[:2] == (3, 12), 'requires Ubuntu 24.04 arm64')
+    check(re.fullmatch('[A-Za-z0-9._+-]{1,64}', args.kernel_release), 'invalid release')
+    check(not os.path.lexists(args.output), 'output exists')
+    os.umask(0o022)
+    with tempfile.TemporaryDirectory(prefix='iceland-build-') as tmp:
+        root, pkgs = Path(tmp) / 'root', Path(tmp) / 'packages'
+        locked_packages(pkgs, args.debs or Path(tmp) / 'debs')
+        userspace(root, pkgs, args.kernel_release)
+        hardware(root, args)
+        scripts(root, args)
+        verify(root)
+        os.umask(0o077)
+        pack(root, args.output)
+
+
+if __name__ == '__main__':
+    main()

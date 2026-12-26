@@ -1,0 +1,104 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Early userspace for OPD2513. No system root or persistent data is mounted.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1 LANG=C.UTF-8
+export UNIXNU_ROOT=/opt/UniXNU PYTHONPATH=/opt/iceland:/opt/UniXNU/scripts:/opt/UniXNU/drivers/DarwinBoot/Test
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+umask 077
+
+hold() {
+    # Never fall through to a shell, retry an update, or loop over device writes.
+    echo "OPD2513 maintenance stopped: $*. No storage mounted. Hold power to restart." >/dev/tty1 2>/dev/null || :
+    while :; do sleep 60; done
+}
+
+mount -t devtmpfs devtmpfs /dev || hold devtmpfs
+mount -t proc proc /proc || hold proc
+mount -t sysfs sysfs /sys || hold sysfs
+mount -t tmpfs -o size=2048m,nosuid,nodev,mode=0700 tmpfs /run || hold tmpfs
+exec </dev/null >>/run/maintenance.log 2>&1
+echo 'OPD2513 maintenance | RAM startup, storage unmounted' >/dev/tty1
+[ "$(uname -r)" = @KERNEL_RELEASE@ ] || hold kernel
+tree=/sys/firmware/devicetree/base
+case "$(tr -d '\000' <"$tree/model")" in
+    'OnePlus Pad 3 Pro (OPD2513)'|'OnePlus Pad 3 Pro OPD2513') ;;
+    *) hold board ;;
+esac
+tr '\000' '\n' <"$tree/compatible" | grep -qx oneplus,iceland-cn || hold compatible
+tr '\000' '\n' <"$tree/compatible" | grep -qx qcom,kaanapali || hold SoC
+[ "$(tr -d '\000' <"$tree/soc@0/ufs@1d84000/status")" = okay ] || hold UFS
+# After first paint kernel printk must not draw through the framebuffer.
+echo 1 >/proc/sys/kernel/printk
+printf '\033[?25l\033[9;0]' >/dev/tty1
+
+load() {
+    [ -d "/sys/module/$1" ] || insmod "/lib/modules/$1.ko"
+}
+
+# Preserve the tested order for the SPI controller and Novatek driver.
+load spi_geni_qcom && sleep 1 && load nt36536_ts || echo 'Touchscreen module unavailable'
+load qcom_rng || :
+ip link set lo up
+(
+    # The type-C controller depends on PMIC GLINK. Use the stock remoteprocs
+    # and dual-role negotiation. Never force peripheral or host role.
+    for mod in exfat hid_generic usbhid qrtr qrtr_smd qcom_pd_mapper qcom_glink_smem qcom_common \
+               qcom_sysmon qcom_q6v5 qcom_pil_info qcom_q6v5_pas qcom_battmgr; do
+        load "$mod" || echo "Driver unavailable: $mod"
+    done
+    for proc in /sys/class/remoteproc/remoteproc*; do
+        [ -r "$proc/name" ] || continue
+        case "$(cat "$proc/name")" in adsp|cdsp) ;; *) continue ;; esac
+        [ "$(cat "$proc/state")" = offline ] && echo start >"$proc/state"
+    done
+) &
+(
+    for mod in rfkill qcom_stats pwrseq_qcom_wcn pci_pwrctrl_pwrseq mhi cfg80211 mac80211 ath12k ath12k_wifi7; do
+        load "$mod" || echo "Driver unavailable: $mod"
+    done
+    # Clear only soft blocks on WLAN. No scan, association, service or DHCP on boot.
+    for r in /sys/class/rfkill/rfkill*; do
+        [ -r "$r/type" ] && [ "$(cat "$r/type")" = wlan ] && echo 0 >"$r/soft"
+    done
+) &
+
+# UFS LUNs are asynchronous. The real GUI also validates geometry and identities.
+# Do not use a fixed /dev/sdX number or make a device writable here.
+n=0
+while [ "$n" -lt 30 ]; do
+    if [ -c /dev/fb0 ] && grep -qsx 'PARTNAME=unixnu' /sys/class/block/sd*/uevent &&
+       grep -qsx 'PARTNAME=boot_b' /sys/class/block/sd*/uevent; then
+        break
+    fi
+    n=$((n+1))
+    sleep 1
+done
+protect() {
+    for node in /dev/sd*; do
+        [ -b "$node" ] || continue
+        # Linux checks the whole LUN's RO flag on every partition open.
+        # An operator build leaves only that flag alone and locks every partition.
+        if [ ! -e "/sys/class/block/${node##*/}/partition" ]; then
+            [ "$1" = partitions ] && continue
+            # An external USB disk may be used for an explicitly requested backup.
+            # Do not set the whole-device flag there. Keep its partitions protected.
+            case "$(readlink -f "/sys/class/block/${node##*/}")" in
+                */usb[0-9]*/*) continue ;;
+            esac
+        fi
+        blockdev --setro "$node" && [ "$(blockdev --getro "$node")" = 1 ] || hold 'read-only protection'
+    done
+}
+if [ -s /opt/iceland/tablet.py ] && [ -c /dev/fb0 ] && [ -f /etc/iceland/operator-enabled ] && [ "$(cat /etc/iceland/operator-enabled)" = v0.2 ]; then
+    protect partitions
+else
+    protect all
+fi
+[ -s /opt/iceland/tablet.py ] || hold interface
+[ -c /dev/fb0 ] || hold display
+cd /opt/iceland || hold software
+/usr/bin/python3 -B /opt/iceland/tablet.py
+result=$?
+protect all
+hold "interface exit $result"

@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Runs only in the newly staged, device-free arm64 root."""
+import ctypes
+from pathlib import Path
+import hashlib
+import runpy
+import ssl
+import socket
+import subprocess
+from PIL import Image, ImageDraw, ImageFont
+import iceland_layout
+import packed_ramdisk
+import iceland_center
+import iceland_update
+import iceland_screen
+import iceland_wifi
+from dual_sys import gpt
+
+for name in ('IW','IP','WPA','CLI','DHCP','HOOK'):
+    assert Path(getattr(iceland_wifi,name)).is_file(),name
+assert iceland_layout.GPT is gpt.GPT and iceland_layout.packed is packed_ramdisk
+assert ctypes.sizeof(ctypes.c_void_p) == 8
+assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 80
+assert 'OpenSSL 3.' in ssl.OPENSSL_VERSION
+assert b'pkeyutl' in subprocess.check_output(['openssl', 'list', '-commands'])
+assert len(hashlib.pbkdf2_hmac('sha1', b'public-test', b'example', 4096, 32)) == 32
+assert socket.AF_UNIX and socket.AF_NETLINK
+assert b'nl80211' in subprocess.run(['wpa_supplicant', '-h'], capture_output=True).stdout
+if Path('/opt/iceland/tablet.py').exists():
+    import tablet
+    view = tablet.App(preview=True)
+    assert not view.operator
+    width, height = 1696, 1200
+    for page in range(5):
+        view.page = page
+        canvas = view.draw()
+        assert canvas.size == (width, height) and canvas.mode == 'RGB'
+    view.ssid = 'Test'
+    canvas = view.draw()
+    screen = iceland_screen.Screen.__new__(iceland_screen.Screen)
+    screen.width, screen.height = width, height
+    screen._w, screen._h, screen._offset, screen._stride = 3392, 2400, 0, 3392*4
+    screen._order, screen._fb, screen._cursor = 'BGRA', bytearray(3392*2400*4), None
+    screen.show(canvas)
+    assert any(screen._fb) and len(screen._fb) == 3392*2400*4
+    print('PASS five UI pages, keyboard, 3392x2400 memory framebuffer')
+if Path('/opt/offline').exists():
+    iceland_update.verify('/opt/offline', current=0)
+    print('PASS signed offline macOS package')
+if Path('/opt/provision').exists():
+    iceland_center.provision_files('/opt/provision', '/etc/iceland/update.pub')
+    print('PASS signed maintenance package')
+font = ImageFont.truetype('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', size=48, index=2)
+assert font.getname()[0] == 'Noto Sans CJK SC'
+image = Image.new('RGB', (480, 120))
+ImageDraw.Draw(image).text((20, 8), '维护中心 • 只读', font=font, fill='white')
+assert image.getbbox() and len(image.tobytes('raw', 'BGRX')) == 480 * 120 * 4
+for source in Path('/opt').rglob('*.py'):
+    compile(source.read_bytes(), str(source), 'exec')
+for path in ('/etc/udhcpc/default.script', '/usr/share/udhcpc/default.script'):
+    configure = runpy.run_path(path)['configure']
+    calls = []
+    resolv = Path('/tmp/check-dns')
+    params = dict(interface='wlan0', ip='192.0.2.9', subnet='255.255.255.0', router='192.0.2.1', dns='192.0.2.2')
+    configure('bound', params, lambda cmd, **kw: calls.append(cmd), resolv)
+    assert len(calls) == 3 and '192.0.2.9/24' in calls[1] and resolv.read_text() == 'nameserver 192.0.2.2\n'
+    try:
+        configure('renew', dict(params, dns='bad.invalid'), lambda cmd, **kw: calls.append(cmd), resolv)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('malformed DNS accepted')
+    assert len(calls) == 3
+    resolv.unlink()
+print('PASS arm64 Python, Pillow/FreeType SC, ctypes, TLS trust roots, pkeyutl, layout, DHCP validation')
