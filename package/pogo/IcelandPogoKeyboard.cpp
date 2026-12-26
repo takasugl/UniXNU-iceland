@@ -25,6 +25,14 @@
 
 #include "PogoPointer.h"
 #include "PogoWake.h"
+#include "PogoLamp.h"
+extern "C" bool iceland_backlight_is_dark(void);
+extern "C" bool iceland_lid_closed(void);
+extern "C" bool iceland_sleep_is_dark_charge(void);
+extern "C" void iceland_sleep_exit_dark_charge(const char *reason);
+extern "C" uint32_t iceland_pogo_power_status(void);
+extern "C" void iceland_pogo_power_sleep(bool sleep);
+
 extern "C" int armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_mask(uint32_t,bool) __attribute__((weak_import));
 extern "C" void iceland_pogo_sleep_prepare(void);
@@ -436,6 +444,14 @@ uint16_t crc16(const uint8_t *data, uint32_t length) {
     return crc;
 }
 
+// The worker is the sole transmitter. PM requests a fresh epoch and waits
+// for completion of the off command, never for an unbounded dock reply.
+uint32_t lampRequest, lampComplete, lampFence, lampOnline, lampTimeouts, lampLast;
+bool suppressWakeReport(unsigned cmd, const uint8_t *payload, unsigned length);
+bool blockPogoInput() {
+    return (__atomic_load_n(&lampRequest, __ATOMIC_ACQUIRE) & 1u) || iceland_lid_closed();
+}
+
 void finishFrame(Parser &parser) {
     const uint8_t *frame = parser.frame;
     const uint32_t length = parser.length;
@@ -458,6 +474,12 @@ void finishFrame(Parser &parser) {
     }
     if (src == kAddrKbd && frame[2] == kAddrPad) {
         parser.lastRx = nowMs();
+        if (suppressWakeReport(cmd, frame + 5, payloadLength)) return;
+        if (cmd >= 1 && cmd <= 3 && blockPogoInput()) return;
+        if (iceland_sleep_is_dark_charge() && PogoWakeFilter::input(frame + 5,payloadLength,cmd)) {
+            iceland_sleep_exit_dark_charge("iceland pogo");
+            return;
+        }
         if (cmd == 0x01u && payloadLength >= 8u) {
             parser.keyFrames++;
             parser.shortcut = 0;
@@ -911,6 +933,7 @@ void runKeyboard(uint32_t mode) {
         return;
     }
     bool rearm = false;
+    uint8_t savedLight = ctx.parser.lightLevel;
     for (;;) {
         iceland_power_log("iceland-pogo: waiting for attach rearm=%u\n", rearm ? 1u : 0u);
         waitForAttach(ctx, rearm);
@@ -920,6 +943,7 @@ void runKeyboard(uint32_t mode) {
             if (!isolatedUartTest(ctx)) return;
         }
         static_cast<RxSession &>(ctx) = RxSession{};
+        ctx.parser.lightLevel = savedLight;
         ctx.parser.forward = mode >= 3u;
         SpmiGpio power;
         const int rc = setSpmiGpio(kPpidPower, true, 2u, power);
@@ -933,7 +957,8 @@ void runKeyboard(uint32_t mode) {
         iceland_power_log("iceland-pogo: idle=%u ready=%u\n", idle ? 1u : 0u, ready ? 1u : 0u);
         if (ready && mode==4u) publishRxForSleep(ctx.se.va);
         const bool retry = ready && receiveKeyboard(ctx);
-        __atomic_store_n(&wakeRx,uintptr_t(0),__ATOMIC_RELEASE);
+        savedLight = ctx.parser.lightLevel;
+        unpublishRxForSleep();
         SpmiGpio shutdown;
         const int off = setSpmiGpio(kPpidPower, false, 2u, shutdown);
         iceland_power_log("iceland-pogo: power off rc=%d\n", off);
@@ -950,16 +975,37 @@ bool receiveKeyboard(PogoContext &ctx) {
     uint64_t nextLog = 1000;
     uint64_t nextWake = 0, nextRelease = 0;
     uint32_t handledPlugs = 0;
-    unsigned wakeAttempts = 0, lightAttempts = 0;
-    unsigned lightChange = 0, lightBase = 0, lightPlug = 0;
-    uint64_t nextLight = start + 300;
+    unsigned wakeAttempts = 0;
+    PogoLamp lamp;
+    bool blocked = false;
+    if (mode == 4u) __atomic_store_n(&lampOnline, 1u, __ATOMIC_RELEASE);
     for (;;) {
+        Parser &p = ctx.parser;
+        const uint32_t request = __atomic_load_n(&lampRequest, __ATOMIC_ACQUIRE);
+        const bool resumed = mode == 4u && (resumeWakeWorker() ||
+            (lamp.initialized && request != lamp.epoch && !(request & 1u)));
+        const bool inhibit = blockPogoInput();
+        if (resumed || (inhibit && !blocked)) {
+            p.pointer.release();
+            releaseMedia(p);
+            if (p.held) {
+                const uint8_t up[8] = {};
+                sendKeys(p, up);
+            }
+        }
+        blocked = inhibit;
+        if (resumed) {
+            p.inFrame = false;
+            p.length = p.expected = p.syncCount = 0;
+            if (p.lastRx) p.lastRx = nowMs();
+        }
         (void)drainRx(ctx);
         const uint64_t now = nowMs();
         const uint64_t elapsed = now - start;
         if (mode == 4u && !ctx.parser.lastRx && elapsed >= 1000u && elapsed < 5000u)
             sampleRxTiming(ctx);
-        if (mode == 4u && ctx.parser.plugFrames > handledPlugs &&
+        if (mode == 4u && !(__atomic_load_n(&lampRequest, __ATOMIC_ACQUIRE) & 1u) &&
+            ctx.parser.plugFrames > handledPlugs &&
             !ctx.parser.wakeAcks && !ctx.parser.heartbeats && wakeAttempts < 3u && now >= nextWake) {
             handledPlugs = ctx.parser.plugFrames;
             ++wakeAttempts;
@@ -970,18 +1016,24 @@ bool receiveKeyboard(PogoContext &ctx) {
             nextWake = now + 100u;
             continue;
         }
-        Parser &p = ctx.parser;
-        if (lightPlug != p.plugFrames || lightChange != p.lightChange) {
-            lightPlug = p.plugFrames; lightChange = p.lightChange;
-            lightBase = p.lightAcks; lightAttempts = 0; nextLight = now + 50;
-        }
-        if (mode == 4 && (p.wakeAcks || p.heartbeats || p.keyFrames || p.touchFrames) &&
-            p.lightAcks == lightBase &&
-            lightAttempts < 3 && now >= nextLight && !p.inFrame && now - p.lastRx >= 3) {
-            ++lightAttempts;
-            nextLight = now + 400;
-            // A busy half-duplex line must never disable the input path.
-            (void)sendGeneral(ctx, 0x1c, p.lightLevel);
+        if (mode == 4u) {
+            const uint32_t epoch = request;
+            const bool dark = (epoch & 1u) || iceland_lid_closed() || iceland_backlight_is_dark();
+            lamp.update(now, epoch, dark, p.lightLevel, p.plugFrames, p.lightChange, p.lightAcks);
+            const bool live = p.wakeAcks || p.heartbeats || p.keyFrames || p.touchFrames;
+            if (live && lamp.ready(now, p.lightAcks, !p.inFrame && now - p.lastRx >= 3) &&
+                epoch == __atomic_load_n(&lampRequest, __ATOMIC_ACQUIRE) &&
+                (!(epoch & 1u) || __atomic_load_n(&lampFence, __ATOMIC_ACQUIRE) != epoch)) {
+                const bool ok = sendGeneral(ctx, 0x1c, lamp.level);
+                lamp.record(now, p.lightAcks, ok);
+                if (ok) {
+                    __atomic_store_n(&lampLast, 0x80u | lamp.level, __ATOMIC_RELEASE);
+                    if (epoch & 1u) {
+                        __atomic_store_n(&lampFence, epoch, __ATOMIC_RELEASE);
+                        __atomic_store_n(&lampComplete, epoch, __ATOMIC_RELEASE);
+                    }
+                }
+            }
         }
         if (p.consumer || p.shortcut || p.brightness || p.toggleHeld || p.lightHeld) {
             if (now - p.lastMedia > 1600 || now - p.lastRx > 500) releaseMedia(p);
@@ -992,7 +1044,7 @@ bool receiveKeyboard(PogoContext &ctx) {
         }
         if (elapsed >= nextLog) {
             iceland_power_log("iceland-pogo: media=%u lightAttempts=%u lightReplies=%u\n",
-                              p.mediaFrames, lightAttempts, p.lightAcks);
+                              p.mediaFrames, lamp.attempts, p.lightAcks);
             if (elapsed >= 5000u && nextLog < 9000u && !ctx.parser.lastRx) {
                 const RxTiming &timing = ctx.timing;
                 const uint32_t periods = timing.periods ? timing.periods : 1u;
@@ -1031,6 +1083,7 @@ bool receiveKeyboard(PogoContext &ctx) {
         if (ctx.parser.forward && ctx.parser.lastRx && now - ctx.parser.lastRx > 2000u) break;
         IOSleep(1);
     }
+    __atomic_store_n(&lampOnline, 0u, __ATOMIC_RELEASE);
     ctx.parser.pointer.release();
     releaseMedia(ctx.parser);
     if (ctx.parser.held) {
@@ -1049,6 +1102,35 @@ void pogoWorker(void *arg, wait_result_t) {
 }
 
 }  // namespace
+
+extern "C" void iceland_pogo_power_sleep(bool sleep) {
+    const uint32_t old = __atomic_load_n(&lampRequest, __ATOMIC_ACQUIRE);
+    if (bool(old & 1u) == sleep) return;
+    const uint32_t seq = old + 1u;
+    __atomic_store_n(&lampRequest, seq, __ATOMIC_RELEASE);
+    if (!sleep) return;
+    for (unsigned i = 0; i < 48; ++i) {
+        if (!__atomic_load_n(&lampOnline, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&lampFence, seq, __ATOMIC_RELEASE);
+            return;
+        }
+        if (__atomic_load_n(&lampComplete, __ATOMIC_ACQUIRE) == seq) {
+            IOSleep(5); // leave time for the half-duplex line to turn around
+            return;
+        }
+        IOSleep(2);
+    }
+    __atomic_store_n(&lampFence, seq, __ATOMIC_RELEASE);
+    IOSleep(5);
+    __atomic_fetch_add(&lampTimeouts, 1u, __ATOMIC_RELAXED);
+}
+
+extern "C" uint32_t iceland_pogo_power_status(void) {
+    return (pogoWakeStatus() & 0xfffu) |
+           (__atomic_load_n(&lampOnline, __ATOMIC_ACQUIRE) << 12) |
+           (__atomic_load_n(&lampLast, __ATOMIC_ACQUIRE) << 16) |
+           ((__atomic_load_n(&lampTimeouts, __ATOMIC_RELAXED) & 255u) << 24);
+}
 
 extern "C" void iceland_pogo_sleep_prepare(void) { prepareWakeRx(); }
 extern "C" int iceland_pogo_sleep_check(void) { return consumeWakeRx() ? 1 : 0; }

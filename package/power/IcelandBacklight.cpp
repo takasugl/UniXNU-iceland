@@ -655,6 +655,13 @@ const OSMetaClass *IcelandBacklight::getMetaClass() const {
 OSMetaClassConstructorInit(IcelandBacklight, IOService, )
 OSDefineDefaultStructors(IcelandBacklight, IOService)
 
+extern "C" bool iceland_backlight_is_dark(void);
+extern "C" bool iceland_backlight_is_dark(void) {
+    return __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gClamshellDark, __ATOMIC_ACQUIRE);
+}
+
 extern "C" bool iceland_swipe_ready(void) {
     return mach_absolute_time()<__atomic_load_n(&gSwipeUntil,__ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&gSystemAsleep,__ATOMIC_ACQUIRE) &&

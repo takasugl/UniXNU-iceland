@@ -9,22 +9,36 @@ constexpr uint32_t kPogoWakeIntid = 32u + 586u;
 struct PogoWakeFilter {
     uint8_t data[138];
     unsigned sync, used, size;
-    static bool input(const uint8_t *p, unsigned n, unsigned cmd) {
-        if (cmd == 1 && n == 8) {
-            if (p[0]) return true;
-            for (unsigned i=2; i<8; ++i) if (p[i] > 3) return true;
+    // Track report families only, never forward or cache a wake keystroke.
+    unsigned held;
+    enum State { Ignore, Released, Pressed };
+    static State classify(const uint8_t *p, unsigned n, unsigned cmd) {
+        // The awake parser also accepts a report with an extension.
+        if (cmd == 1 && n >= 8) {
+            bool key = p[0] != 0;
+            for (unsigned i=2; i<8; ++i) {
+                if (p[i] && p[i] <= 3) return Ignore; // HID rollover/error
+                if (p[i]) key = true;
+            }
+            return key ? Pressed : Released;
         }
-        if (cmd == 2 && n == 4) return (p[0]|p[1]|p[2]|p[3]) != 0;
-        if (cmd != 3 || n < 2) return false;
+        if (cmd == 2 && n >= 4) return (p[0]|p[1]|p[2]|p[3]) ? Pressed : Released;
+        if (cmd != 3 || n < 2) return Ignore;
         const unsigned count = p[n-2];
-        if (count > 5 || n < 5*count+2) return false;
-        if (p[n-1] & 3) return true;
+        if (count > 5 || n < 5*count+2) return Ignore;
+        unsigned ids=0;
         for (unsigned i=0; i<count; ++i) {
             const uint8_t *c=p+5*i;
-            if ((c[0]&3)==3 && (c[0]>>4)<10 &&
-                (c[1]+256u*c[2])<=2560 && (c[3]+256u*c[4])<=1440) return true;
+            if ((c[0]&3)!=3) continue;
+            const unsigned id=c[0]>>4;
+            if (id>=10 || (ids & (1u<<id)) ||
+                (c[1]+256u*c[2])>2560 || (c[3]+256u*c[4])>1440) return Ignore;
+            ids |= 1u<<id;
         }
-        return false;
+        return ids || (p[n-1] & 3) ? Pressed : Released;
+    }
+    static bool input(const uint8_t *p, unsigned n, unsigned cmd) {
+        return classify(p,n,cmd) == Pressed;
     }
     bool byte(uint8_t v, uint16_t (*checksum)(const uint8_t*,uint32_t)) {
         if (!used) {
@@ -40,9 +54,14 @@ struct PogoWakeFilter {
         }
         if (!size || used<size) return false;
         used=0;
-        return data[1]==0xa1 && data[2]==0xa2 && data[size-3]==0xfe &&
-            data[size-2]==0xaa && data[size-1]==0xaa &&
-            checksum(data,size-5)==((uint16_t(data[size-5])<<8) | data[size-4]) &&
-            input(data+5,data[4],data[3]);
+        if (data[1]!=0xa1 || data[2]!=0xa2 || data[size-3]!=0xfe ||
+            data[size-2]!=0xaa || data[size-1]!=0xaa ||
+            checksum(data,size-5)!=((uint16_t(data[size-5])<<8) | data[size-4])) return false;
+        const State state=classify(data+5,data[4],data[3]);
+        if (state==Ignore) return false;
+        const unsigned mask=1u<<data[3]; // classify accepts only commands 1,2,3
+        if (state==Released) { held &= ~mask; return false; }
+        held |= mask;
+        return true;
     }
 };
