@@ -74,3 +74,7 @@ python3 -B uboot/rehearse.py "$FIXTURE" "$NEW_BUNDLE" "$NEW_UPDATE" "$PUBLIC_KEY
 演练所用 FIXTURE 为独立的普通文件目录，按 `iceland_probe.py` 的模拟输入准备。演练程序在新的临时目录中复制这些文件并创建全零模拟尾区，通过 C 测试桩拦截启动跳转，检查损坏拒绝、试启动、回退、确认和还原。它不能判断实机尾区是否可用，历史副本不得作为当前设备的恢复来源。
 
 在线检查固定使用 `takasugl/UniXNU-iceland` 的 `opd2513-boot-stable` 发布标签。文件为 `manifest.json`、`manifest.sig` 和 `boot.img`。没有签名发布时界面显示尚未发布。推送源码不会发布或自动启用更新。
+
+## 可选 USB 检查
+
+只读首用版可在构建时添加[受限的 USB 诊断](linux/README.md#可选的-usb-只读诊断)。当检查被未知占用阻止时，可通过数据线了解空间分布和无线模块状态，仍不能用诊断结果代替备份、确认或写入授权。

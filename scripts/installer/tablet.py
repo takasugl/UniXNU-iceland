@@ -138,6 +138,9 @@ class App:
         self.ram_backup = False
         self.check_error = ""
         self.clock_input = None
+        self.usb_state = ""
+        self.recheck = threading.Event()
+        self.displayed_usb_state = ""
         self.charge = None
         if preview:
             self.model = dict(
@@ -203,6 +206,11 @@ class App:
         self.d.polygon([(119, 105), (130, 92), (140, 105)], "#a4caff")
         self.text(177, 87, "Iceland", 32, bold=True)
         self.text(315, 89, "v0.2", 23, MUTED)
+        self.displayed_usb_state = self.usb_state
+        if self.displayed_usb_state:
+            self.text(
+                100, 154, self.displayed_usb_state, 23, OK if "就绪" in self.displayed_usb_state else MUTED
+            )
         if self.page != MORE:
             for i, caption in enumerate(("检查", "联网", "选择", "确认", "完成")):
                 x = 556 + i * 130
@@ -946,6 +954,8 @@ class App:
             rows[n] = (rows[n][0], "bad", "未通过")
             reason = str(exc) if isinstance(exc, (ValueError, up.UpdateError)) else type(exc).__name__
             changes.update(rows=rows, model=m, checked=False, package=None, network=None, failure=True)
+            if n == 1 and ("已有" in reason or "未知" in reason or "proof" in reason):
+                return "维护空间中已有未确认的数据。已停止安装，原数据未改动。", changes
             return rows[n][0] + "检查未通过，" + reason[:100], changes
         changes.update(rows=rows, model=m, checked=True)
         return "", changes
@@ -1173,6 +1183,7 @@ def main():
         previews(args.preview)
         return
     from iceland_screen import Screen
+    import iceland_diag
 
     center.require(
         os.geteuid() == 0 and Path("/opt/iceland/tablet.py").resolve() == Path(__file__).resolve(),
@@ -1182,9 +1193,23 @@ def main():
     try:
         app = App()
         app.start("probe")
+        iceland_diag.start(app)
         next_frame = next_battery = 0
         while True:
             app.receive()
+            if app.recheck.is_set():
+                app.recheck.clear()
+                if (
+                    not app.busy
+                    and not app.operator
+                    and app.page == HOME
+                    and not app.ssid
+                    and not app.confirm
+                    and app.clock_input is None
+                ):
+                    app.start("probe")
+            if app.usb_state != app.displayed_usb_state:
+                app.dirty = True
             if not app.busy and time.monotonic() >= next_battery:
                 next_battery = time.monotonic() + 10
                 charge = center.battery_percent()

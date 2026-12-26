@@ -209,10 +209,23 @@ def scripts(root, args):
     (root / 'etc/iceland/update.pub').write_bytes(encoded)
     if args.operator:
         (root / 'etc/iceland/operator-enabled').write_bytes(b'v0.2')
+    if args.usb_host_public:
+        host = args.usb_host_public
+        check(not args.operator and args.provision and args.offline,
+              'USB diagnostics require the read-only first-use kit')
+        check(host.is_file() and not host.is_symlink() and host.stat().st_size < 4096, 'expected USB public key')
+        raw = host.read_bytes()
+        check(re.fullmatch(rb'-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+-----END PUBLIC KEY-----\n?', raw),
+              'USB host key must be a public PEM')
+        host_der = sp.check_output(['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=raw)
+        check(len(host_der) == 44 and host_der[:12] == der[:12] and host_der != der,
+              'use a separate Ed25519 diagnostic host key')
+        (root / 'etc/iceland/usb-host.pub').write_bytes(raw)
     for name in ('scripts/dual_sys/gpt.py', 'drivers/DarwinBoot/Test/packed_ramdisk.py'):
         install(args.unixnu / name, root / 'opt/UniXNU' / name)
     for name in ('tablet', 'iceland_layout', 'iceland_probe', 'iceland_backup', 'iceland_center',
-                 'iceland_screen', 'iceland_update', 'iceland_usb', 'iceland_wifi'):
+                 'iceland_screen', 'iceland_update', 'iceland_usb', 'iceland_wifi',
+                 'iceland_diag', 'iceland_health', 'iceland_ncm'):
         script = HERE.parent / (name + '.py')
         install(script, root / 'opt/iceland' / script.name)
     for name, directory, files in (
@@ -262,6 +275,7 @@ def main():
     parser.add_argument('--offline', type=Path, help='signed update folder to stage and verify, no activation')
     parser.add_argument('--provision', type=Path, help='signed loader and Linux kit to stage and verify')
     parser.add_argument('--operator', action='store_true', help='allow manual confirmation UI, no automatic install')
+    parser.add_argument('--usb-host-public', type=Path, help='optional USB diagnostics host public key (read-only RAM only)')
     parser.add_argument('--output', required=True, type=Path, help='new .cpio.lz4 file')
     args = parser.parse_args()
     check(platform.machine() == 'aarch64' and sys.version_info[:2] == (3, 12), 'requires Ubuntu 24.04 arm64')
