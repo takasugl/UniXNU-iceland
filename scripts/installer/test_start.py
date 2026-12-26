@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Synthetic RAM bundles. Every Fastboot invocation is intercepted."""
+
+import gzip
+import io
+import json
+import stat
+import struct
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from linux import make_ram, make_rootfs, start
+
+SERIAL = "example-device"
+USB = "usb:1-2.1"
+ABL = f"{SERIAL} fastboot {USB}\n"
+RAM = f"???????????? fastboot {USB}\n"
+VERSION = "U-Boot 2026.10-rc5"
+CONSOLE = f"""(bootloader) Model: OnePlus Pad 3 Pro OPD2513
+(bootloader) ABL boot mode: normal (oplusboot.mode=normal)
+(bootloader) {start.MARKER}
+(bootloader) === fastboot 1: starting U-Boot fastboot over USB ===
+OKAY [ 0.001s]
+"""
+
+
+def cpio(files):
+    raw = bytearray()
+    for i, (name, data) in enumerate([*files.items(), ("TRAILER!!!", b"")]):
+        name = name.encode() + b"\0"
+        mode = stat.S_IFLNK if name == b"init\0" else stat.S_IFREG | 0o755
+        fields = [i, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name), 0]
+        raw += b"070701" + "".join(f"{n:08x}" for n in fields).encode() + name
+        raw += bytes(-len(raw) % 4)
+        raw += data
+        raw += bytes(-len(raw) % 4)
+    return bytes(raw)
+
+
+def images(ram, *, first=False, suffix=None, base=b""):
+    if suffix is None:
+        suffix = b" gpt" if first else b""
+    args = b"${kit_bootargs} ${abl_slot_arg}" + (b" ${abl_unlock_arg}" if first else b"") + suffix
+    loader = gzip.compress(
+        b"\0".join(
+            (
+                VERSION.encode(),
+                f"bootcmd=echo {start.MARKER}; run fastboot_loop".encode(),
+                b"ice.abl_slot=a",
+                b"ice.abl_slot=b",
+                b"fastboot_android=setenv bootargs " + args + b"; bootefi",
+                b"ice.abl_unlocked=1" if first else b"",
+                b"kit_bootargs=rdinit=/rescue/mainline-init" + base,
+                b"",
+            )
+        )
+    )
+    header = struct.pack("<8s9I", b"ANDROID!", len(loader), 0, 0, 1584, 0, 0, 0, 0, 4)
+    first = header.ljust(4096, b"\0") + loader + bytes(-len(loader) % 4096)
+    kernel = b"MZ" + bytes(54) + b"ARM\x64" + bytes(4)
+    dtb = b"OnePlus Pad 3 Pro (OPD2513)\0oneplus,iceland-cn\0qcom,kaanapali\0"
+    dtb = struct.pack(">II", 0xD00DFEED, len(dtb) + 8) + dtb
+    second = bytearray(4096)
+    struct.pack_into(
+        "<8s9I",
+        second,
+        0,
+        b"ANDROID!",
+        len(kernel),
+        0x80080000,
+        len(ram),
+        0x81000000,
+        0,
+        0,
+        0x80000100,
+        4096,
+        2,
+    )
+    second[48:61] = b"opd2513-maint"
+    struct.pack_into("<IQIIQ", second, 1632, 0, 0, 1660, len(dtb), 0x81F00000)
+    for item in (kernel, ram, dtb):
+        second.extend(item + bytes(-len(item) % 4096))
+    return {start.LOADER: first, start.KIT: bytes(second)}
+
+
+class StartTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.devices = [ABL, ABL, "", ABL, RAM, RAM]
+        self.native = dict(start.NATIVE, serialno=SERIAL)
+        self.console = CONSOLE
+        self.version = VERSION
+        self.ack = "Sending 'boot.img' (636 KB)  OKAY [ 0.1s]\nBooting    OKAY [ 0.1s]\n"
+        self.sent = []
+        self.archive = {
+            "init": b"rescue/mainline-init",
+            "rescue/mainline-init": b"example",
+            "opt/iceland/tablet.py": b"example",
+            "etc/iceland/update.pub": b"example",
+            "opt/UniXNU/scripts/dual_sys/gpt.py": b"example",
+            "opt/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py": b"example",
+        }
+        for module in (
+            "backup",
+            "center",
+            "diag",
+            "health",
+            "layout",
+            "ncm",
+            "probe",
+            "screen",
+            "update",
+            "usb",
+            "wifi",
+        ):
+            self.archive[f"opt/iceland/iceland_{module}.py"] = b"example"
+        self.runner = self.enterContext(patch.object(start.sp, "run", side_effect=self.fake))
+        self.enterContext(patch.object(start.time, "sleep"))
+        self.enterContext(patch.object(start, "_inflate", side_effect=lambda data: self.raw))
+        self.build()
+
+    def build(self, *, first=False, legacy=False):
+        if first:
+            self.archive[start.OPERATOR] = b"v0.2"
+            self.archive[start.FIRST] = b"OPD2513-stock-v1"
+        for name in make_rootfs.INSTALL_MODULES:
+            key = "opt/iceland/" + name + ".py"
+            if legacy:
+                self.archive.pop(key, None)
+            else:
+                self.archive[key] = b"example"
+        self.raw = cpio(self.archive)
+        ram = b"\x02\x21\x4c\x18mock"
+        self.files = images(ram, first=first)
+        self.manifest = start.describe(self.files, resident=False, legacy=legacy)
+        if legacy:
+            self.files.update({start.RAMDISK: ram, start.LEGACY: b"old loader"})
+            self.manifest.pop("first_install")
+            self.manifest.pop("resident")
+            self.manifest["sha256"] = {k: start.sha(v) for k, v in self.files.items()}
+        for key, value in self.files.items():
+            (self.root / key).write_bytes(value)
+        (self.root / "SHA256SUMS").write_text(
+            "".join(f"{start.sha(data)}  {name}\n" for name, data in self.files.items())
+        )
+        self.pin = self.save()
+
+    def save(self):
+        data = json.dumps(self.manifest).encode()
+        (self.root / "manifest.json").write_bytes(data)
+        return start.sha(data)
+
+    def fake(self, command, **kwargs):
+        self.assertEqual(command[0], "fastboot")
+        if command[1:] == ["devices", "-l"]:
+            output = self.devices.pop(0)
+        else:
+            self.assertEqual(command[1], "-s")
+            target, op, arg = command[2:]
+            if op == "getvar":
+                self.assertEqual(target, USB if arg == "version-bootloader" and self.sent else SERIAL)
+                value = self.version if self.sent else self.native[arg]
+                output = f"{arg}: {value}\n"
+            elif op == "oem":
+                self.assertEqual((target, arg), (USB, "console"))
+                output = self.console
+            else:
+                self.assertEqual(op, "boot")
+                name = start.KIT if self.sent else start.LOADER
+                self.assertEqual(target, USB if self.sent else SERIAL)
+                self.assertEqual(Path(arg).name, name)
+                self.assertNotEqual(Path(arg).parent, self.root)
+                self.assertEqual(Path(arg).read_bytes(), self.files[name])
+                self.sent.append(name)
+                output = self.ack
+        return subprocess.CompletedProcess(command, 0, output)
+
+    def run_cli(self, *args):
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+            start.main([str(self.root), *args])
+        return json.loads(output.getvalue())
+
+    def boot(self, *args):
+        return self.run_cli("--boot", "--manifest-sha256", self.pin, *args)
+
+    def test_check_only_and_two_accepted_transfers(self):
+        self.assertEqual(self.run_cli()["status"], "offline-verified")
+        self.runner.assert_not_called()
+        report = self.boot()
+        self.assertEqual(report["status"], "two-ram-transfers-accepted")
+        self.assertNotIn(SERIAL, json.dumps(report))
+        self.assertEqual(self.sent, [start.LOADER, start.KIT])
+        for invoked in self.runner.call_args_list:
+            command = invoked.args[0]
+            if "boot" in command:
+                self.assertFalse(Path(command[-1]).exists())
+
+    def test_local_first_use_bundle(self):
+        self.build(legacy=True)
+        self.boot()
+        self.assertEqual(self.sent, [start.LOADER, start.KIT])
+
+    def test_only_first_install_requests_linux_backup_gpt_scanning(self):
+        for first, suffix, base in (
+            (False, b" gpt", b""),
+            (False, b"", b" gpt"),
+            (True, b"", b""),
+            (True, b" gpt=0", b""),
+            (True, b" gpt gpt", b""),
+        ):
+            loader = images(b"", first=first, suffix=suffix, base=base)[start.LOADER]
+            with self.subTest(first=first, suffix=suffix, base=base), self.assertRaises(ValueError):
+                start._loader_version(loader, first)
+        self.runner.assert_not_called()
+
+    def test_incomplete_modules_are_rejected_even_before_manifest_generation(self):
+        self.assertIn("iceland_origin", make_rootfs.INSTALL_MODULES)
+        for first in (False, True):
+            self.build(first=first)
+            for name in self.archive:
+                if not name.endswith(".py"):
+                    continue
+                for value in (None, b""):
+                    incomplete = self.archive.copy()
+                    if value is None:
+                        del incomplete[name]
+                    else:
+                        incomplete[name] = value
+                    self.raw = cpio(incomplete)
+                    with self.subTest(first=first, name=name, value=value), self.assertRaises(ValueError):
+                        start.describe(self.files, resident=False)
+        self.runner.assert_not_called()
+
+    def test_first_install_requires_both_actual_markers_and_explicit_selection(self):
+        self.build(first=True)
+        self.assertTrue(self.manifest["first_install"])
+        with self.assertRaises(SystemExit):
+            self.boot()
+        self.runner.assert_not_called()
+        with self.assertRaises(ValueError):
+            start.describe(self.files, resident=True)
+        with self.assertRaises(ValueError):
+            start.describe(images(b"\x02\x21\x4c\x18mock"), resident=False)
+        self.boot("--first-install")
+        self.assertEqual(self.sent, [start.LOADER, start.KIT])
+
+    def test_refuse_marker_conflicts_and_mislabeled_archives(self):
+        for markers in (
+            {start.FIRST: b"OPD2513-stock-v1"},
+            {start.OPERATOR: b"v0.2", start.FIRST: b"wrong"},
+            {start.OPERATOR: b"v0.2", start.DIAG: b"usb"},
+            {start.OPERATOR: b"v0.2", start.FIRST: b"OPD2513-stock-v1"},
+            {"../init": b"x"},
+        ):
+            self.raw = cpio({**self.archive, **markers})
+            with self.assertRaises(ValueError):
+                start.describe(self.files, resident=False)
+        self.raw = cpio({**self.archive, start.OPERATOR: b"v0.2"})
+        with self.assertRaises(SystemExit):
+            self.boot()
+        self.runner.assert_not_called()
+
+    def test_untrusted_manifest_forbidden_arguments_and_destructive_commands(self):
+        for args in (
+            ["--boot"],
+            ["--boot", "--manifest-sha256", "0" * 64],
+            ["--flash"],
+            ["--set-active", "a"],
+            ["--reboot"],
+        ):
+            with self.assertRaises(SystemExit):
+                self.run_cli(*args)
+        for op, arg in (
+            ("flash", "boot_b"),
+            ("erase", "misc"),
+            ("reboot", "bootloader"),
+            ("set_active", "a"),
+            ("oem", "other"),
+            ("getvar", "all"),
+        ):
+            with self.assertRaises(ValueError):
+                start._fastboot("-s", SERIAL, op, arg)
+        self.runner.assert_not_called()
+
+    def test_wrong_board_mode_or_malicious_manifest(self):
+        original = self.manifest
+        for field, value in (
+            ("device", "other"),
+            ("first_install", True),
+            ("resident", True),
+            ("persistent_writes_on_boot", True),
+            ("operator_prerequisite", True),
+            ("remote_login", True),
+            ("gui_included", False),
+            ("kit_bytes", 512),
+            ("kernel_sha256", "1" * 64),
+            ("dtb_sha256", "1" * 64),
+        ):
+            self.manifest = dict(original, **{field: value})
+            self.pin = self.save()
+            with self.subTest(field=field), self.assertRaises(SystemExit):
+                self.boot()
+        data = ('{"device":"other",' + json.dumps(original)[1:]).encode()
+        (self.root / "manifest.json").write_bytes(data)
+        self.pin = start.sha(data)
+        with self.assertRaises(SystemExit):
+            self.boot()
+        self.runner.assert_not_called()
+
+    def test_changed_image_bad_loader_or_kit_and_symlink(self):
+        for name in (start.LOADER, start.KIT):
+            with self.assertRaises(ValueError):
+                start.describe({**self.files, name: bytes(8192)}, resident=False)
+        kit = self.root / start.KIT
+        kit.write_bytes(b"new")
+        with self.assertRaises(SystemExit):
+            self.boot()
+        kit.unlink()
+        kit.symlink_to(self.root / start.LOADER)
+        with self.assertRaises(SystemExit):
+            self.boot()
+        self.runner.assert_not_called()
+
+    def test_refuse_changed_or_ambiguous_device_and_non_abl_state(self):
+        for rows in ([""], [ABL + ABL], [RAM], [ABL, ABL.replace(USB, "usb:2-1")], [ABL, RAM]):
+            self.devices = rows
+            with self.assertRaises(SystemExit):
+                self.boot()
+        for name, value in list(self.native.items()):
+            self.devices = [ABL]
+            self.native[name] = "unexpected"
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.boot()
+            self.native[name] = value
+        self.assertFalse(self.sent)
+
+    def test_interrupted_reenumeration_never_retries(self):
+        for rows in (
+            [""] * 60,
+            [ABL + RAM],
+            [RAM.replace(USB, "usb:other")],
+            [RAM, ABL],
+            [RAM.replace("?", "a")],
+        ):
+            self.devices, self.sent = [ABL, ABL, *rows], []
+            with self.assertRaises(SystemExit):
+                self.boot()
+            self.assertEqual(self.sent, [start.LOADER])
+
+    def test_wrong_console_version_or_ack(self):
+        for token in (start.MARKER, "OPD2513", "ABL boot mode: normal", "starting U-Boot fastboot"):
+            self.devices, self.sent = [ABL, ABL, RAM], []
+            self.console = CONSOLE.replace(token, "other")
+            with self.assertRaises(SystemExit):
+                self.boot()
+            self.assertEqual(self.sent, [start.LOADER])
+        self.console, self.version = CONSOLE, "U-Boot different"
+        self.devices, self.sent = [ABL, ABL, RAM], []
+        with self.assertRaises(SystemExit):
+            self.boot()
+        self.assertEqual(self.sent, [start.LOADER])
+        for ack in ("Booting OKAY", self.ack + "FAILED (remote failure)", self.ack * 2):
+            self.ack, self.devices, self.sent = ack, [ABL, ABL], []
+            with self.assertRaises(SystemExit):
+                self.boot()
+            self.assertEqual(self.sent, [start.LOADER])
+
+    def test_rootfs_modes(self):
+        args = SimpleNamespace(first_install=True, operator=True, resident=False, usb_host_public=None)
+        make_rootfs.check_mode(args)
+        for key, value in (("operator", False), ("resident", True), ("usb_host_public", "diag")):
+            with self.assertRaises(RuntimeError):
+                make_rootfs.check_mode(SimpleNamespace(**{**vars(args), key: value}))
+        self.assertEqual(make_ram.MARKER, start.MARKER)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -22,6 +22,8 @@ MODULES = ('rfkill', 'qcom-rng', 'qcom_stats', 'pwrseq-qcom-wcn', 'pci-pwrctrl-p
            'hid-generic', 'usbhid', 'exfat', 'qrtr-smd', 'qcom_pd_mapper', 'qcom_glink_smem', 'qcom_common',
            'qcom_sysmon', 'qcom_q6v5', 'qcom_pil_info', 'qcom_q6v5_pas', 'qcom_battmgr')
 TOUCH = ('spi-geni-qcom', 'nt36536_ts')
+INSTALL_MODULES = ('iceland_fresh', 'iceland_stock_gpt', 'iceland_firstboot', 'iceland_clean',
+                   'iceland_media', 'iceland_origin', 'iceland_transaction', 'iceland_install_ui')
 # These are independent device probes, so ath12k's ELF dependencies do not
 # pull them in. In particular the WLAN firmware uses QRTR over MHI, not SMD.
 WLAN_ALIASES = {
@@ -196,7 +198,13 @@ def verify(root):
     run(*cmd, 'openssl', 'version')
 
 
+def check_mode(args):
+    check(not args.first_install or (args.operator and not args.resident and not args.usb_host_public),
+          'first install requires a non-resident operator image with USB diagnostics disabled')
+
+
 def scripts(root, args):
+    check_mode(args)
     key = args.public_key
     check(key.is_file() and not key.is_symlink() and key.stat().st_size < 4096, 'expected a public key file')
     encoded = key.read_bytes()
@@ -209,6 +217,8 @@ def scripts(root, args):
     (root / 'etc/iceland/update.pub').write_bytes(encoded)
     if args.operator:
         (root / 'etc/iceland/operator-enabled').write_bytes(b'v0.2')
+    if args.first_install:
+        (root / 'etc/iceland/first-install').write_bytes(b'OPD2513-stock-v1')
     if args.usb_host_public:
         host = args.usb_host_public
         check(not args.operator and args.provision and args.offline,
@@ -225,7 +235,7 @@ def scripts(root, args):
         install(args.unixnu / name, root / 'opt/UniXNU' / name)
     for name in ('tablet', 'iceland_layout', 'iceland_probe', 'iceland_backup', 'iceland_center',
                  'iceland_screen', 'iceland_update', 'iceland_usb', 'iceland_wifi',
-                 'iceland_diag', 'iceland_health', 'iceland_ncm'):
+                 'iceland_diag', 'iceland_health', 'iceland_ncm', *INSTALL_MODULES):
         script = HERE.parent / (name + '.py')
         install(script, root / 'opt/iceland' / script.name)
     for name, directory, files in (
@@ -275,9 +285,12 @@ def main():
     parser.add_argument('--offline', type=Path, help='signed update folder to stage and verify, no activation')
     parser.add_argument('--provision', type=Path, help='signed loader and Linux kit to stage and verify')
     parser.add_argument('--operator', action='store_true', help='allow manual confirmation UI, no automatic install')
+    parser.add_argument('--first-install', action='store_true', help='enable the OPD2513 stock installation UI')
+    parser.add_argument('--resident', action='store_true', help='staging a resident maintenance environment')
     parser.add_argument('--usb-host-public', type=Path, help='optional USB diagnostics host public key (read-only RAM only)')
     parser.add_argument('--output', required=True, type=Path, help='new .cpio.lz4 file')
     args = parser.parse_args()
+    check_mode(args)
     check(platform.machine() == 'aarch64' and sys.version_info[:2] == (3, 12), 'requires Ubuntu 24.04 arm64')
     check(re.fullmatch('[A-Za-z0-9._+-]{1,64}', args.kernel_release), 'invalid release')
     check(not os.path.lexists(args.output), 'output exists')

@@ -14,6 +14,7 @@ import stat
 import struct
 
 import iceland_probe as probe
+import iceland_origin as origin
 import iceland_backup as backup
 import iceland_update as updates
 from iceland_layout import BLOCK, MACOS_BYTES, METADATA_BLOCKS, DATA_PAGES, ROOT_BLOCKS, require
@@ -133,7 +134,9 @@ def provision_files(directory, public_key):
 
 
 def anchor(doc):
-    return pack(ANCHOR.pack(b"ICEMNT02", 2, doc["size"], bytes.fromhex(doc["kit"]), bytes.fromhex(SOURCE)))
+    return pack(
+        ANCHOR.pack(b"ICEMNT02", 2, doc["size"], bytes.fromhex(doc["kit"]), bytes.fromhex(doc["base"]))
+    )
 
 
 def _read(fd, offset, length):
@@ -299,7 +302,43 @@ class Store:
         buf = self.read(PROOF, BLOCK)
         length = struct.unpack_from("<I", buf)[0]
         require(0 < length <= 3000 and pack(buf[: 68 + length]) == buf, "invalid maintenance proof")
-        return proof(buf[68 : 68 + length], buf[4:68], self.public_key)
+        raw, sig = buf[68 : 68 + length], buf[4:68]
+        if b'"ICESTOCK1"' in raw:
+            size, _ = origin.proof(raw, sig, self.public_key)["files"]["resident.img"]
+            with self._file("boot_b") as (fd, base):
+                image = _read(fd, base, BOOT)
+            return origin.verify(
+                raw, sig, self.public_key, image, self.read(FACTORY, BOOT), self.read(KIT, size)
+            )
+        return proof(raw, sig, self.public_key)
+
+    def _stock_origin(self, doc):
+        identity, files = probe._live() if self.sim is None else probe._simulation(self.sim)
+        require(
+            identity["boot_a_sha256"] == doc["base"] == probe.ANDROID_SHA256
+            and identity["model"] == "OPD2513"
+            and identity["disk_bytes"] == probe.DISK_BYTES
+            and probe.digest(files["boot_b.img"]) == doc["installed"],
+            "首装引导不匹配",
+        )
+        table = probe._disk(files["gpt-primary.img"], files["gpt-backup.img"])
+        layout = probe.layout.preview(
+            table,
+            files["root-header.bin"],
+            seed=doc["seed"],
+            metadata=files["metadata.bin"],
+            expected_seed=doc["seed_id"],
+        )
+        require(layout["mode"] == "inspect", "首装数据卷缺失")
+        return dict(
+            identity,
+            layout=layout,
+            boot_b_sha256=doc["installed"],
+            installed_version="first-install",
+            fresh_origin=True,
+            data_seed_id=doc["seed_id"],
+            writes_enabled=False,
+        )
 
     def _admit(self):
         self.identity = None
@@ -312,6 +351,9 @@ class Store:
             try:
                 candidate = self._owner()
                 if anchor(candidate) == header:
+                    if "seed_id" in candidate:
+                        self.identity = self._stock_origin(candidate)
+                        return self.identity, candidate
                     doc = candidate
                     probe.KNOWN_IMAGES[doc["installed"]] = "plus32-gmem-maintenance"
             except (ValueError, updates.UpdateError):
@@ -433,7 +475,7 @@ class Store:
     def _installed(self):
         info, doc = self._gate()
         require(doc and info["boot_b_sha256"] == doc["installed"], "maintenance not installed")
-        require(digest(self.read(FACTORY, BOOT)).hex() == SOURCE, "damaged factory backup")
+        require(digest(self.read(FACTORY, BOOT)).hex() == doc["base"], "damaged factory backup")
         require(digest(self.read(KIT, doc["size"])).hex() == doc["kit"], "damaged recovery environment")
         return self._state()
 
@@ -467,6 +509,8 @@ class Store:
             and digest(self.read(SLOTS[idx], size)) == sha,
             "damaged slot image",
         )
+        if self.identity.get("fresh_origin"):
+            origin.validate_update(self.read(SLOTS[idx], size), self.identity["data_seed_id"])
 
     def stage(self, folder, *, expected_sha256=None):
         seq, trial, a, b, page, _ = self._installed()
@@ -480,6 +524,8 @@ class Store:
         idx = 2 if a[0] == 1 else 1
         candidate = (idx, update["version"], len(payload), digest(payload))
         require(valid_slot(candidate) and candidate[3].hex() == update["sha256"], "package changed")
+        if self.identity.get("fresh_origin"):
+            origin.validate_update(payload, self.identity["data_seed_id"])
         raw = probe.regular(folder / "manifest.json", 3000, exact=False)
         sig = probe.regular(folder / "manifest.sig", 64)
         updates._authenticate(raw, sig, self.public_key)

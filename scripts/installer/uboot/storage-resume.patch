@@ -1,0 +1,245 @@
+diff --git a/package/IcelandSourceStorage.cpp b/package/IcelandSourceStorage.cpp
+--- a/package/IcelandSourceStorage.cpp
++++ b/package/IcelandSourceStorage.cpp
+@@ -21,6 +21,7 @@
+ #include <sys/param.h>
+ #include <string.h>
+ #include "IcelandUfsApi.h"
++#include "IcelandDataPolicy.h"
+
+ #ifndef ICELAND_OS_VOLUME_UUID
+ #define ICELAND_OS_VOLUME_UUID "84581E99-85BE-4957-AC53-2947E887B3E4"
+@@ -48,6 +49,8 @@
+
+ /* Expected sizeof(IOBlockStorageDevice) compiled with TARGET_OS_OSX=1 (generated header) */
+ extern const uint32_t iceland_expected_ioblockstoragedevice_size;
++extern volatile uint64_t native_ram_block_bytes;
++extern uint8_t native_ram_block_seed_sha256[32];
+ }
+
+ namespace {
+@@ -59,8 +62,7 @@
+ static uint64_t g_unixnu_last_lba = 0;
+ static uint64_t g_unixnu_total_sectors = 0;
+ static uint64_t g_data_store_rel_lba = 0;
+-static uint64_t g_data_store_sectors = 0;
+-static bool g_data_store_open = false;
++static iceland_data::Window g_data_window = {};
+
+ static thread_call_t g_hb_call = nullptr;
+ static uint32_t g_hb_ticks = 0;
+@@ -291,25 +293,20 @@
+ /* --- Persistent Data overlay hooks consumed by NativeRamBlock.cpp (PersistOverlay) --- */
+ unsigned native_ufs_store_mode(void)
+ {
+-    uint32_t persist_arg = 2;
++    uint32_t persist_arg = 0, reset = 0;
+     (void)PE_parse_boot_argn("data-persist", &persist_arg, sizeof(persist_arg));
+-    if (persist_arg == 0 || g_data_store_rel_lba == 0 || g_data_store_sectors == 0) {
++    (void)PE_parse_boot_argn("data-reset", &reset, sizeof(reset));
++    return persist_arg == 2 && reset == 0 && g_data_store_rel_lba == iceland_data::kFloor ? 2U : 0U;
++}
++
++int native_ufs_store_open(uint64_t blocks, uint64_t *first_lba, const char **why)
++{
++    if (native_ufs_store_mode() != 2 ||
++        !g_data_window.open(blocks, native_ram_block_bytes, native_ram_block_seed_sha256,
++                            g_data_store_rel_lba, g_unixnu_total_sectors)) {
++        if (why) *why = "Data seed or layout rejected by OPD2513 resume-only policy";
+         return 0;
+     }
+-    return persist_arg == 1 ? 1U : 2U;
+-}
+-
+-int native_ufs_store_open(uint64_t blocks, uint64_t *first_lba, const char **why)
+-{
+-    if (!g_data_store_rel_lba || !g_data_store_sectors) {
+-        if (why) *why = "unixnu data window unavailable";
+-        return 0;
+-    }
+-    if (blocks == 0 || blocks > g_data_store_sectors) {
+-        if (why) *why = "requested Data overlay exceeds unixnu free space";
+-        return 0;
+-    }
+-    g_data_store_open = true;
+     if (first_lba) *first_lba = g_unixnu_first_lba + g_data_store_rel_lba;
+     if (why) *why = "ok";
+     IOLog("IcelandUfs: opened persistent Data store at unixnu rel_lba=%llu (%llu blocks = %llu MiB)\n",
+@@ -317,42 +314,45 @@
+     return 1;
+ }
+
++bool iceland_accept_resumed_data(const persist::Overlay &overlay, bool direct, unsigned state,
++                                 unsigned gptBefore, unsigned gptAfter)
++{
++    if (!g_data_window.resume(overlay, direct, state, gptBefore, gptAfter)) return false;
++    IOLog("IcelandUfs: OPD2513 Data v1 resumed pages=%llu present=%llu generation=%llu\n",
++          overlay.pages, overlay.present, overlay.generation);
++    return true;
++}
++
+ int native_ufs_store_read(uint64_t block, uint32_t count, void *dst)
+ {
+-    if (!g_data_store_open || !dst || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
+-        return 0;
+-    }
++    if (!dst || !g_data_window.permits(block, count, false)) return 0;
+     iceland_ufs_io_lock();
+     int r = opd_ufs_unixnu_read(g_data_store_rel_lba + block, count, dst);
+     iceland_ufs_io_unlock();
++    return r == 0 && (block || g_data_window.validHeader(dst)) ? 1 : 0;
++}
++
++int native_ufs_store_write(uint64_t block, uint32_t count, const void *src)
++{
++    if (!src || !g_data_window.permits(block, count, true)) return 0;
++    iceland_ufs_io_lock();
++    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 1);
++    iceland_ufs_io_unlock();
+     return r == 0 ? 1 : 0;
+ }
+
+-int native_ufs_store_write(uint64_t block, uint32_t count, const void *src)
+-{
+-    if (!g_data_store_open || !src || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
+-        return 0;
+-    }
+-    iceland_ufs_io_lock();
+-    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 1);
++int native_ufs_store_write_cached(uint64_t block, uint32_t count, const void *src)
++{
++    if (!src || !g_data_window.permits(block, count, true)) return 0;
++    iceland_ufs_io_lock();
++    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 0);
+     iceland_ufs_io_unlock();
+     return r == 0 ? 1 : 0;
+ }
+
+-int native_ufs_store_write_cached(uint64_t block, uint32_t count, const void *src)
+-{
+-    if (!g_data_store_open || !src || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
+-        return 0;
+-    }
+-    iceland_ufs_io_lock();
+-    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 0);
+-    iceland_ufs_io_unlock();
+-    return r == 0 ? 1 : 0;
+-}
+-
+ int native_ufs_store_sync(void)
+ {
+-    if (!g_data_store_open) return 0;
++    if (!g_data_window.ready) return 0;
+     iceland_ufs_io_lock();
+     int r = opd_ufs_unixnu_sync();
+     iceland_ufs_io_unlock();
+@@ -465,7 +465,7 @@
+           version, count, image_bytes, image_bytes >> 20);
+
+     if ((version != 1 && version != 2) || count == 0 || count > 8 ||
+-        image_bytes < 0x100000ULL || image_bytes > g_unixnu_total_sectors * 4096ULL) {
++        !iceland_data::rootMatches(g_unixnu_first_lba, g_unixnu_last_lba, image_bytes, computed)) {
+         IOFree(hdr, 4096);
+         IOLog("IcelandUfs: invalid SHNGROOT geometry\n");
+         return false;
+@@ -474,14 +474,10 @@
+     /* Set hardware write protection floor strictly ABOVE SHNGROOT image (1 MiB aligned) */
+     uint64_t data_start_bytes = (image_bytes + 0xFFFFFULL) & ~0xFFFFFULL;
+     g_data_store_rel_lba = data_start_bytes / 4096ULL;
+-    g_data_store_sectors = (g_unixnu_total_sectors > g_data_store_rel_lba)
+-                               ? (g_unixnu_total_sectors - g_data_store_rel_lba)
+-                               : 0;
+     iceland_ufs_io_lock();
+     opd_ufs_unixnu_set_data_min_rel_lba(g_data_store_rel_lba);
+     iceland_ufs_io_unlock();
+-    IOLog("IcelandUfs: Data store floor rel_lba=%llu, free=%llu MiB\n",
+-          g_data_store_rel_lba, (g_data_store_sectors * 4096ULL) >> 20);
++    IOLog("IcelandUfs: resume-only Data floor rel_lba=%llu\n", g_data_store_rel_lba);
+
+     /* Parse windows and match compile-time macOS 27.3 profile pins */
+     struct Pin {
+@@ -588,23 +584,11 @@
+     IOService *ram = iceland_create_ram_block(this);
+     IOLog("IcelandUfs: published NativeRamBlock -> %p\n", ram);
+
+-    /* Plan A: Expose remaining unused unixnu tail (> 128 GiB PersistOverlay + 64 MiB guard) as a
+-     * native 4K read-write persistent UFS disk ("Extra", ~155.6 GiB) without touching existing Data. */
+-    constexpr uint64_t kDataOverlayReserve = 33555457ULL + 16384ULL; // 128 GiB PersistOverlay + 64 MiB guard
+-    const uint64_t extra_rel_lba = (g_data_store_rel_lba + kDataOverlayReserve + 255ULL) & ~255ULL;
+-    if (g_unixnu_total_sectors > extra_rel_lba + 262144ULL) {
+-        const uint64_t extra_sectors = (g_unixnu_total_sectors - extra_rel_lba) & ~255ULL;
+-        IcelandWindowSpec extra = {};
+-        strlcpy(extra.name, "Extra", sizeof(extra.name));
+-        extra.offset_bytes = extra_rel_lba * 4096ULL;
+-        extra.size_bytes = extra_sectors * 4096ULL;
+-        extra.writable = 1u;
+-        extra.block_size = 4096u;
+-        IOService *extraWin = iceland_create_ufs_window(&extra, this);
+-        IOLog("IcelandUfs: published persistent RW Extra disk rel_lba=%llu (%llu MiB) -> %p\n",
+-              extra_rel_lba, extra.size_bytes >> 20, extraWin);
+-    }
+-
++    if (!ram || !g_data_window.ready) {
++        IOLog("IcelandUfs: persistent Data unavailable, no writable disk published\n");
++        return false;
++    }
++    // The remaining space belongs to the maintenance environment.
+     iceland_ufs_io_lock();
+     opd2513_ufs_heartbeat_flush("xnu-storage-ready");
+     iceland_ufs_io_unlock();
+diff --git a/package/build-iceland-source-storage.py b/package/build-iceland-source-storage.py
+--- a/package/build-iceland-source-storage.py
++++ b/package/build-iceland-source-storage.py
+@@ -147,13 +147,50 @@
+     if not ramblock_cpp.is_file():
+         ramblock_cpp = unixnu / 'drivers/RamBlock/NativeRamBlock.cpp'
+
++    # OPD2513 only. Keep the shared RamBlock checkout untouched and use its
++    # existing v1 reader. The default attach-on-mount path may expose a volatile
++    # seed on refusal. Require a complete resume before registering this disk.
++    ramblock_dir = ramblock_cpp.parent
++    for name, expected in (
++        ('NativeRamBlock.cpp', '23d2872827fc20423b66f44c7748b316dc62c0a6e9255591e2860d3620545c4c'),
++        ('PersistOverlay.h', '090b8e97cfc056619ab8621d8f4b5e7e20025753d29f958a42a4cdaf0b832b2d'),
++        ('SeedDisk.h', '3911e66c4749575ba03cce3417ea4e352e08ef1ee8b3848d8f67e59e6295a89d'),
++        ('DirectDisk.h', 'c6c8b18abc2c9db7a247da8178f7d43d4c21e6333cdcb40086734f2419273ff2'),
++        ('SparseDisk.h', '5ab6516488b7daaef88e788fffef17195e7d2f74746da2206c6d9ed3a63c8c74'),
++    ):
++        if hashlib.sha256((ramblock_dir / name).read_bytes()).hexdigest() != expected:
++            raise SystemExit(f'RamBlock input changed. Recheck OPD2513 resume rules for {name}')
++    staged = ramblock_cpp.read_text()
++    for old, new in (
++        ('#include "PersistOverlay.h"', '#include "IcelandDataPolicy.h"'),
++        ('overlayBits, discardRequested())', 'overlayBits, false)'),
++        ('  online = true;', '''  if (!isBig || !&native_ufs_store_mode || native_ufs_store_mode() != 2 || discardRequested()) {
++    IOLog("NativeRamBlock: OPD2513 requires persistent Data with reset disabled\\n");
++    return false;
++  }
++  attachStore();
++  if (!iceland_accept_resumed_data(overlay, direct, native_data_persist_state,
++                                   native_data_persist_gpt, native_data_persist_gpt_after)) {
++    IOLog("NativeRamBlock: OPD2513 refused Data state=%u header=%u gpt=%u/%u\\n",
++          native_data_persist_state, native_data_persist_header,
++          native_data_persist_gpt, native_data_persist_gpt_after);
++    return false;
++  }
++  online = true;'''),
++    ):
++        if staged.count(old) != 1:
++            raise SystemExit('Unexpected RamBlock insertion point')
++        staged = staged.replace(old, new)
++    ramblock_cpp = out / 'NativeRamBlock.cpp'
++    ramblock_cpp.write_text(staged)
++
+     includes = [
+         '-I', str(headers_inc),
+         '-I', str(pkg),
+-        '-I', str(ramblock_cpp.parent),
++        '-I', str(ramblock_dir),
+         '-I', str(tree / '.cache/xnu-work/osfmk'),
+     ]
+-    flags = ['-include', str(osx_hdr), '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global']
++    flags = ['-include', str(osx_hdr), '-Wno-missing-designated-field-initializers', '-Wno-unknown-warning-option']
+     for env_key, def_name in (
+         ('UNIXNU_ROOT_OS_UUID', 'ICELAND_OS_VOLUME_UUID'),
+         ('UNIXNU_ROOT_OS_SHA256', 'ICELAND_OS_IMAGE_SHA256'),

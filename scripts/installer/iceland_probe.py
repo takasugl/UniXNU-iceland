@@ -187,7 +187,7 @@ def _identity():
                 boot_session=session, disk_bytes=DISK_BYTES, mode='live')
 
 
-def _devices():
+def _devices(*, allow_stock=False):
     """Find partitions by labels, never by SCSI enumeration order."""
     wanted = {'unixnu', 'userdata', 'boot_a', 'boot_b'}
     parts = {}
@@ -200,8 +200,9 @@ def _devices():
             continue
         require(name in wanted and name not in parts, 'duplicate or ambiguous partition label')
         parts[name] = node.resolve(strict=True)
-    require(set(parts) == wanted, 'missing required partitions')
-    lun = parts['unixnu'].parent
+    require(set(parts) == wanted or (allow_stock and set(parts) == wanted - {'unixnu'}),
+            'missing required partitions')
+    lun = parts.get('unixnu', parts['userdata']).parent
     boot = parts['boot_b'].parent
     require(lun != boot and parts['userdata'].parent == lun and parts['boot_a'].parent == boot,
             'unexpected OPD2513 LUN mapping')

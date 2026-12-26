@@ -24,6 +24,18 @@ python3 -B uboot/test_maint.py
 # 补测短按、连点、拖出、多指、取消和忙碌状态。检查失败时原地展示原因。
 python3 -B -m unittest test_tablet test_iceland_screen
 
+# 首次安装逻辑
+# linux/install.py 从 guided 进入 wizard，先调用 inventory。linux/prepare.py 负责来源检查。
+# linux/start.py 的 check 与 _send 分开。默认只走 check。
+# iceland_install_ui.py 的 process 经 iceland_fresh.py 调用 iceland_transaction.py。
+# 原厂识别失败时禁止切换到清除流程。每次重入都必须验证原始记录和用户确认。
+# iceland_stock_gpt.py 的 state 只接受 _STEPS 的已知顺序。修改时补测每个中断点。
+python3 -B -m unittest test_install_assistant test_prepare test_start
+python3 -B -m unittest test_iceland_stock_gpt test_iceland_fresh test_iceland_transaction
+python3 -B -m unittest test_iceland_clean test_iceland_media test_iceland_firstboot
+python3 -B -m unittest test_iceland_origin test_iceland_install
+python3 -B uboot/test_data_policy.py
+
 # 设备检查与状态转换
 # 从 App.automatic 追踪到 iceland_probe.py 和 iceland_layout.py。
 # iceland_center.py 的 Store.inspect 读取状态，Store._gate 独立检查操作前提。

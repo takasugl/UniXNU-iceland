@@ -11,7 +11,17 @@ from contextlib import contextmanager
 from iceland_layout import require
 
 
-def external():
+def choose_volume(candidates, *, install):
+    # A normal Mac GUID disk often has both a FAT EFI partition and an exFAT data partition.
+    if install:
+        matches = [row for row in candidates if row[2] == "exfat"]
+        require(len(matches) == 1, "请只连接一个带 exFAT 分区的安装 U 盘")
+        return matches[0]
+    require(len(candidates) == 1, "请接入只有一个可用分区的 U 盘，支持 FAT32、exFAT 或 ext4")
+    return candidates[0]
+
+
+def external(*, install=False):
     candidates = []
     mounts = {line.split()[2] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
     for p in Path("/sys/class/block").iterdir():
@@ -37,13 +47,12 @@ def external():
         ).stdout.strip()
         if fs in ("vfat", "ext4", "exfat"):
             candidates.append((path, number, fs))
-    require(len(candidates) == 1, "请接入只有一个可用分区的 U 盘，支持 FAT32、exFAT 或 ext4")
-    return candidates[0]
+    return choose_volume(candidates, install=install)
 
 
 @contextmanager
-def mounted(write=False, expected=None):
-    path, number, fs = external()
+def mounted(write=False, expected=None, *, install=False):
+    path, number, fs = external(install=install)
     require(expected is None or expected == number, "U 盘发生变化，请重新备份")
     dest = Path("/run/iceland-usb")
     dest.mkdir(mode=0o700, exist_ok=True)

@@ -4,6 +4,139 @@
 
 音量键循环选择 macOS、Android、Bootloader 和维护中心。电源键确认。无人操作时，首次显示后 5 秒启动 macOS。按键会取消倒计时。充电模式直接走 Android。
 
+## 原厂 Android 首装的本地构建
+
+本节供维护者在仓库外制作一台设备的首装组件，目标为国行 OPD2513、16 GB 内存、512 GB 存储和 macOS 27.3（26C5035r）。下列命令只生成和验证本地文件。**不要把 `template.bin`、`resident.img` 或任一 RAM 镜像直接刷入启动分区。** 已运行 plus32 的维护接管走[现有部署流程](../README.md)，使用不同的清单和回退镜像。
+
+本目录提供首装存储策略模板和驱动补丁。构建完整的 macOS 启动包还需要配套的 XNU 构建环境、UEFI 和固件。以下命令均从 `scripts/installer/uboot` 执行。每台构建主机分别设置绝对路径，`OUT` 指向仓库外已有的私有工作目录，输出文件和子目录必须尚未创建。用 `UNIXNU_ROOT` 指向配套的 UniXNU 源码树。
+
+### 1. 在 Mac 准备基础数据卷和菜单
+
+`IMAGES` 存放合法取得并解密的 26C5035r 映像，文件名见 [iceland_clean.py](../iceland_clean.py) 的 `WINDOWS`。需要 Python 3.11 或更高版本、Swift、AppKit、CoreText 和 ImageMagick。生成独立 APFS 卷需要管理员权限。
+
+```sh
+set -eu
+umask 077
+export UNIXNU_ROOT="$UNIXNU"
+sudo env UNIXNU_ROOT="$UNIXNU_ROOT" "$(command -v python3)" -B ../iceland_clean.py \
+    seed "$IMAGES" "$OUT/BASE.dbr"
+python3 -B render.py "$OUT/art"
+shasum -a 256 "$OUT/BASE.dbr" "$OUT/art/menu.bmp"
+```
+
+保留本次生成的 `BASE.dbr` 和摘要。后续更新复用同一个基础卷，账户在[个人安装盘制作阶段](../linux/prepare.py)单独创建。不要将已登录系统的 Data、个人覆盖层、旧版启动镜像或另一台设备的备份作为构建输入。生成时会检查账户状态，签名环节无法仅凭文件格式证明输入不含个人资料。
+
+### 2. 配套编译 XNU 和 BootShim
+
+`DEVICE_COPY` 指向用户 fork 在 `2cddb4c3` 的全新独立构建副本。下面的命令检查基线并仅在副本中修改存储驱动和构建脚本。不要在正在开发的工作树上应用补丁。把上一步的 `BASE.dbr` 放到当前主机的 `OUT` 下，先核对其摘要。
+
+```sh
+set -eu
+umask 077
+export UNIXNU_ROOT="$UNIXNU"
+test "$(git -C "$DEVICE_COPY" rev-parse HEAD)" = 2cddb4c3e372ffc77be608eb79eafc719f408e68
+test -z "$(git -C "$DEVICE_COPY" status --porcelain)"
+test ! -e "$DEVICE_COPY/package/IcelandDataPolicy.h"
+test ! -L "$DEVICE_COPY/package/IcelandDataPolicy.h"
+git -C "$DEVICE_COPY" apply --check "$PWD/storage-resume.patch"
+git -C "$DEVICE_COPY" apply "$PWD/storage-resume.patch"
+python3 -B make_data_policy.py --seed "$OUT/BASE.dbr" --output "$OUT/IcelandDataPolicy.h"
+cp "$OUT/IcelandDataPolicy.h" "$DEVICE_COPY/package/IcelandDataPolicy.h"
+cmp "$OUT/IcelandDataPolicy.h" "$DEVICE_COPY/package/IcelandDataPolicy.h"
+```
+
+[生成器](make_data_policy.py)校验[模板](IcelandDataPolicy.h.in)摘要、基础卷结构和固定分区布局后，写入与该卷相配的 `SHNGSEED2` 身份和根卷摘要。生成的头文件只放在私有构建副本中，不要提交。驱动仅接受 283 GiB 的 Data、代数至少为 2 且存在有效页的覆盖层。恢复前禁止写入，恢复后仍保护头块及尾部 512 MiB 维护区，始终不发布 Extra。
+
+用打过补丁的副本重新构建存储驱动并链接 XNU。制作 UniXNU 载荷时传入同一份 `BASE.dbr`，不要再次修改种子或启用自动登录。默认板级配置中的 128 GiB 和一秒超时与这个流程不匹配。构建结果需满足以下条件。
+
+- 在 200 MiB 的 `ICELANDESP` FAT32 卷内，`EFI/UniXNU/unixnu.toml` 默认启动唯一的 `xnu` 条目，设 `timeout = 0`，参数中恰好有一个 `data-persist=2`，不含 `data-reset` 或 `data-volatile-mib`。
+- `EFI/UniXNU/Payloads` 中只有 `kernel.macho`、`kernel.macho.adt`、`kernel.macho.gpuaddon`、`kernel.macho.trustcache` 和 `scratch-data.img`。最后一项必须逐字节等于 `BASE.dbr`。`KERNEL_MACHO` 指向载荷中完成所有构建步骤后的实际内核文件。
+- `BootShim.gz` 是单个 gzip 流，压缩后大于 39 MiB 且小于 92 MiB。展开顺序为 288 字节 BootShim、3 MiB UEFI 和上述 FAT32 卷。不得拼入 Android 头、尾随 DTB 或对齐填充。
+
+**平台标识需要逐机处理。** 当前 `board.toml` 要求 `unique_chip_id`，配套 UniXNU 会把平台标识和构建时生成的随机种子写入 `kernel.macho.adt`。不要沿用开发机的 ADT 或环境中的旧标识。签名工具不会去除这些字段。当前未实现安装时逐机注入，含有这些数据的模板和签名目录仅限对应设备本地使用，不应作跨设备通用下载包。
+
+如果配套构建输出的是新生成的 Android v4 直启镜像 `BOOT_IMG`，可用下列离线检查取出第一段 gzip。若构建工具已直接生成符合要求的 `BootShim.gz`，跳过此步。
+
+```sh
+python3 -B - "$BOOT_IMG" "$OUT/BootShim.gz" <<'PY'
+import io
+from pathlib import Path
+import struct
+import sys
+sys.path.insert(0, '..')
+import iceland_probe as probe
+import iceland_update as update
+
+blob = probe.regular(Path(sys.argv[1]), 94 << 20, exact=False)
+update._check_boot(io.BytesIO(blob), len(blob))
+size, = struct.unpack_from('<I', blob, 8)
+kernel = blob[4096:4096 + size]
+_, used = probe._inflate(kernel, update.SHIM + update.UEFI + update.ESP)
+with Path(sys.argv[2]).open('xb') as out:
+    out.write(kernel[:used])
+PY
+```
+
+### 3. 在 Linux 构建驻留维护环境和四菜单模板
+
+按 [Linux 构建说明](../linux/README.md) 准备 Ubuntu 24.04 ARM64、Python 3.12、交叉编译器、模块、固件、设备树及软件包缓存。以下沿用该文档的路径变量。`UPDATE_PUBLIC_KEY` 是独立保管的 Ed25519 签名密钥对应的 PEM 公钥。只将公钥交给构建环境。将菜单和上两步的构建产物放在该主机的 `OUT` 中，核对传输前后的摘要。
+
+```sh
+set -eu
+umask 077
+export UNIXNU_ROOT="$UNIXNU"
+L=../linux
+python3 -B "$L/make_rootfs.py" --operator --resident \
+    --kernel-release "$KERNEL_RELEASE" --modules "$MODULES" \
+    --touch-modules "$TOUCH_MODULES" --touch-firmware "$TOUCH_FIRMWARE" \
+    --wifi-firmware "$WIFI_FIRMWARE" --dsp-firmware "$DSP_FIRMWARE" \
+    --regulatory "$REGULATORY" --unixnu "$UNIXNU" --public-key "$UPDATE_PUBLIC_KEY" \
+    --debs "$OUT/deb-cache" --output "$OUT/resident.cpio.lz4"
+python3 -B "$L/make_ram.py" --resident \
+    --uboot "$OPD/u-boot" --boot-files "$OPD/boot" --stock-dtb "$STOCK_DTB" \
+    --kernel "$IMAGE" --handoff "$HANDOFF" --initramfs "$OUT/resident.cpio.lz4" \
+    --mkbootimg "$MKBOOTIMG" --output "$OUT/resident"
+(cd "$OUT/resident" && sha256sum -c SHA256SUMS)
+python3 -B build_firstboot.py \
+    --uboot "$OPD/u-boot" --boot-files "$OPD/boot" --menu "$OUT/art/menu.bmp" \
+    --kit "$OUT/resident/linux-efi-kit.img" --packed "$OUT/BootShim.gz" \
+    --kernel "$KERNEL_MACHO" --seed "$OUT/BASE.dbr" --output "$OUT/first"
+(cd "$OUT/first" && sha256sum -c SHA256SUMS)
+```
+
+驻留版必须带操作确认标记，不带首装标记、USB 诊断公钥、旧部署包或离线更新包。首装向导另行构建，使用 `make_rootfs.py --operator --first-install`，两个构建阶段均不加 `--resident`。两个环境需要同一发布公钥。驻留版只取第二阶段 `linux-efi-kit.img`，上限 192 MiB。
+
+`build_firstboot.py` 在临时 U-Boot 副本中生成四菜单，核对 Android 引导源码、板级配置、Linux 内核、handoff DTB 和菜单环境的固定摘要。其他版本需重新验收。输出包含 `template.bin`、`build.json` 和 `SHA256SUMS`。此时没有签名，报告中的 `device_tested` 为假。
+
+### 4. 在独立签名主机离线签名和复核
+
+准备 OpenSSL 3、`lz4`、Python 3.11 或更高版本及配套源码。`OWNER_KEY` 指向由当前用户独占的 Ed25519 私钥文件，权限建议为 `0600`。私钥应位于仓库、两个输入目录和输出目录之外，不能使用符号链接或额外的硬链接。签名前先核对构建来源、种子摘要和驻留包摘要。以下复核使用独立取得的公钥。
+
+```sh
+set -eu
+umask 077
+export UNIXNU_ROOT="$UNIXNU"
+python3 -B sign_first.py --template "$OUT/first/template.bin" \
+    --resident "$OUT/resident/linux-efi-kit.img" --key "$OWNER_KEY" --out "$OUT/signed"
+python3 -B - "$OUT/signed" "$UPDATE_PUBLIC_KEY" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, '..')
+import iceland_media
+
+iceland_media.board(Path(sys.argv[1]), Path(sys.argv[2]))
+print('首装清单签名及两个组件的长度和摘要均通过')
+PY
+```
+
+签名工具检查驻留环境的模式、必需模块和内置公钥。签名目录仅含 `template.bin`、`resident.img`、`manifest.json` 和 `manifest.sig`，交给 `../linux/prepare.py --board` 使用。`check-release.py` 校验的是后续更新包。首装清单格式为 `ICESTOCK1`，不能与旧版 `ICEMNT02` 部署清单混用。
+
+### 安装与恢复限制
+
+首装会清除 Android 用户数据，需要另行备份。只接受已解锁、启动成功的 B 槽，两个启动分区各为 96 MiB，原始内容必须匹配 [iceland_firstboot.py](../iceland_firstboot.py) 的固定摘要。安装器先验证目标机自己的备份。若 A 与 B 不同，须单独确认将原厂 B 内核镜像复制到 A 并回读，之后才安装 B。Android 从 A 取内核，继续使用 B 的启动配置和 ramdisk，全程不切槽。
+
+组装 B 时保留该机原始镜像中 40 MiB 至 42 MiB 的区域和载荷以后的尾部。原厂 AVB 签名不再覆盖修改后的镜像，不可据此重新锁定引导器。引导写入失败时先恢复 B 并回读，再按需恢复 A。这只能回退启动分区，无法恢复旧分区表或已清除的用户文件。
+
 ## 主机测试
 
 在本目录执行。测试程序在临时目录编译 C 代码，模拟块设备和启动跳转，无需连接平板。需要 Python 3、C 编译器和 zlib。Linux 另需 OpenSSL 开发头文件，macOS 使用 CommonCrypto。
@@ -15,6 +148,16 @@ python3 -B test-input.py --uboot "$UBOOT_SOURCE"
 ```
 
 最后一项使用目标 U-Boot 源码树的按键映射和命令行解析代码，需要 Clang、ASan 和 UBSan。`test_env.py` 使用本地 Bash 和命令模拟器检查路由及 EFI 地址计算，实际 Hush 解析与硬件启动另需验收。
+
+首装测试使用合成的启动分区、文件系统和临时签名密钥。需要配套 UniXNU 源码、C++17 编译器、OpenSSL 3 和 `lz4`。`test_data_policy.py` 在临时目录编译生成的策略头文件，使用 UniXNU 的 `drivers/RamBlock/PersistOverlay.h` 读取模拟头块和完整位图，检查空卷、旧代数、错误身份和越界读写。默认跳过 U-Boot 交叉编译，最后一条在 Linux 上设置两个变量后才实际编译临时副本，不保留模板。
+
+```sh
+export UNIXNU_ROOT="$UNIXNU"
+python3 -B test_data_policy.py -v
+(cd .. && python3 -B -m unittest test_iceland_firstboot test_iceland_origin)
+python3 -B test_build_firstboot.py
+FIRSTBOOT_SOURCE="$OPD" FIRSTBOOT_MENU="$OUT/art/menu.bmp" python3 -B test_build_firstboot.py -v
+```
 
 在安装了 Swift、AppKit、CoreText 和 ImageMagick 的 macOS 上，可渲染并检查四个选中状态。指定一个仓库外的新目录。
 

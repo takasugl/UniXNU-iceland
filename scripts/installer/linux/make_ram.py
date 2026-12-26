@@ -4,6 +4,7 @@
 import argparse
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import struct
@@ -11,9 +12,13 @@ import subprocess as sp
 import sys
 import tempfile
 
-import abl_slot
+if __package__:
+    from . import abl_slot, start
+else:
+    import abl_slot
+    import start
 
-MARKER = 'OPD2513_RAM_MAINT02_ABL'
+MARKER = start.MARKER
 BUFFER = 0x980000000
 WINDOW = 0x40000000
 
@@ -59,7 +64,7 @@ def check_inputs(args):
 def ram_loader(tmp, args):
     tree, build = tmp / 'u-boot', tmp / 'build'
     sp.run(['cp', '-a', args.uboot, tree], check=True)
-    abl_slot.patch(tree)
+    abl_slot.patch(tree, first_install=args.first_install)
     cfg = (args.boot_files / 'uboot-defconfig.in').read_text().replace(
         '@BUFFER_ADDRESS@', hex(BUFFER)).replace('@BUFFER_BYTES@', hex(WINDOW))
     for option in ('SCSI', 'UFS', 'UFS_QCOM', 'CMD_UFS', 'CMD_SCSI'):
@@ -72,7 +77,10 @@ def ram_loader(tmp, args):
     env = '\n'.join(lines) + '\n'
     old = 'setenv bootargs ${kit_bootargs};'
     check(env.count(old) == 1 and 'scsi ' not in env and 'ext4load' not in env, 'unexpected RAM boot commands')
-    env = env.replace(old, 'setenv bootargs ${kit_bootargs} ${abl_slot_arg};')
+    # If primary entries reached disk before their header, only the backup GPT is valid.
+    # Linux needs "gpt" to enumerate it. Recovery still checks both raw copies and the plan.
+    extra = ' ${abl_unlock_arg} gpt' if args.first_install else ''
+    env = env.replace(old, 'setenv bootargs ${kit_bootargs} ${abl_slot_arg}' + extra + ';')
     (tree / 'board/qualcomm/opd2513-generated.env').write_text(env)
     make = ['make', '-s', '-C', tree, f'O={build}', 'ARCH=arm', 'CROSS_COMPILE=aarch64-linux-gnu-']
     for arg in ('opd2513_generated_defconfig', '-j4'):
@@ -81,7 +89,7 @@ def ram_loader(tmp, args):
     image = (build / 'u-boot.bin').read_bytes()
     settings = (build / '.config').read_text().splitlines()
     for option in (f'FASTBOOT_BUF_SIZE={hex(WINDOW)}', f'FASTBOOT_BUF_ADDR={hex(BUFFER)}', 'CMD_BOOTEFI=y',
-                   'QCOM_ABL_BOOT_MODE=y', 'FASTBOOT_CMD_OEM_CONSOLE=y', 'ENV_IS_NOWHERE=y'):
+                   'OF_BOARD_SETUP=y', 'QCOM_ABL_BOOT_MODE=y', 'FASTBOOT_CMD_OEM_CONSOLE=y', 'ENV_IS_NOWHERE=y'):
         check(f'CONFIG_{option}' in settings, f'missing {option}')
     for option in ('SCSI', 'UFS', 'MMC', 'DFU', 'FASTBOOT_FLASH', 'USE_PREBOOT', 'FAT_WRITE', 'EXT4_WRITE'):
         check(f'CONFIG_{option}=y' not in settings, f'unexpected {option}')
@@ -123,14 +131,23 @@ def main():
     os.environ.setdefault('SOURCE_DATE_EPOCH', '1798214400')
     check(not os.path.lexists(args.output), 'choose a new output directory')
     check_inputs(args)
+    # Derive the mode from the actual initramfs. Never let a build flag
+    # silently turn an ordinary maintenance kit into a stock installer.
+    args.first_install = start.FIRST in start._members(start._inflate(args.initramfs.read_bytes()))
+    check(not (args.resident and args.first_install), 'first-install rootfs cannot be resident')
     with tempfile.TemporaryDirectory(prefix='iceland-ram-') as scratch:
         tmp = Path(scratch)
         files = {'boot-uboot.img': ram_loader(tmp, args), 'linux-efi-kit.img': make_kit(tmp, args)}
+        report = start.describe(files, resident=args.resident)
+        check(report['first_install'] == args.first_install, 'initramfs changed during build')
         args.output.mkdir(parents=True)
         with (args.output / 'SHA256SUMS').open('x') as sums:
             for name, data in files.items():
                 (args.output / name).write_bytes(data)
                 print(hashlib.sha256(data).hexdigest(), ' ' + name, file=sums)
+        blob = (json.dumps(report, indent=2, sort_keys=True) + '\n').encode()
+        (args.output / 'manifest.json').write_bytes(blob)
+        print('manifest SHA-256', hashlib.sha256(blob).hexdigest())
 
 
 if __name__ == '__main__':

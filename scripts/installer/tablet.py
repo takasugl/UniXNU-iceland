@@ -17,6 +17,7 @@ import time
 from PIL import Image, ImageDraw, ImageFont
 import iceland_center as center
 import iceland_health as health
+import iceland_install_ui as first
 import iceland_update as up
 import iceland_wifi as wifi
 from iceland_usb import mounted
@@ -76,7 +77,13 @@ def fresh_rows():
 
 
 def system_line(model):
+    if model.get("fresh_origin"):
+        return "macOS 27.3   ·   Android   ·   B 槽   ·   Data 283 GiB"
     return "macOS plus" + str(model["active"]) + "   ·   Android   ·   B 槽   ·   Data 283 GiB"
+
+
+def version_label(model, version):
+    return "首装版本" if version == 32 and model.get("fresh_origin") else "plus" + str(version)
 
 
 @lru_cache(maxsize=2)
@@ -112,6 +119,8 @@ def backdrop(welcome):
 class App:
     def __init__(self, preview=False):
         self.preview = preview
+        self.live_inventory = not preview
+        self.erasure = False
         marker = Path("/etc/iceland/operator-enabled")
         self.operator = not preview and marker.is_file() and marker.read_text().strip() == "v0.2"
         self.store = None if preview else center.Store(armed=self.operator, checkpoint=self.write_progress)
@@ -214,7 +223,9 @@ class App:
             self.text(
                 100, 154, self.displayed_usb_state, 23, OK if "就绪" in self.displayed_usb_state else MUTED
             )
-        for i, caption in enumerate(("检查", "联网", "选择", "确认", "完成")):
+        for i, caption in enumerate(
+            ("检查", "联网", "安装" if self.model.get("fresh") else "选择", "确认", "完成")
+        ):
             x = 556 + i * 130
             c = ACCENT if self.page == i else OK if self.page > i else "#8192ad"
             self.rect((x, 66, x + 64, 74), c if i <= self.page else "#dbe3ee", 4)
@@ -295,6 +306,8 @@ class App:
 
     def writable(self):
         m = self.model
+        if m.get("fresh"):
+            return bool(self.operator and m.get("unlocked") and first.fresh.armed())
         return bool(
             self.operator
             and m
@@ -329,16 +342,28 @@ class App:
             self.footer("重新检查", "probe", left="")
             return
         self.text(848, 235, "你好", 94, ACCENT, "mm", bold=True)
-        self.text(848, 351, "欢迎使用 Iceland 安装与维护向导", 39, INK, "mm", bold=True)
+        self.text(
+            848,
+            351,
+            "在一加平板上安装 macOS" if m.get("fresh") else "欢迎使用 Iceland 安装与维护向导",
+            39,
+            INK,
+            "mm",
+            bold=True,
+        )
         subtitle = "OnePlus Pad 3 Pro     ·     OPD2513     ·     macOS 27.3"
         if self.checked:
             subtitle = (
-                "检查通过，可以继续。"
-                if self.operator
-                else "检查通过，可以预览安装方案。本次不会写入机身。"
+                "检查通过，可以继续。" if self.operator else "检查通过，可以预览安装方案。本次不会写入机身。"
             )
             if m.get("trial"):
                 subtitle = "有一个试用版本等待处理。"
+            if m.get("fresh"):
+                subtitle = (
+                    "首次安装前，请把 Android 个人文件另存到其他设备。"
+                    if self.writable()
+                    else "原厂设备已识别。本次只能预览安装流程。"
+                )
         self.text(848, 420, subtitle, 26, MUTED, "mm")
         self.summary(self.rows, 473)
         if self.checked:
@@ -354,9 +379,7 @@ class App:
         if enabled:
             if selected:
                 self.d.ellipse((1310, middle - 17, 1344, middle + 17), ACCENT)
-                self.d.line(
-                    [(1318, middle), (1325, middle + 7), (1337, middle - 7)], WHITE, 4, joint="curve"
-                )
+                self.d.line([(1318, middle), (1325, middle + 7), (1337, middle - 7)], WHITE, 4, joint="curve")
             else:
                 self.d.line([(1320, middle - 10), (1331, middle), (1320, middle + 10)], ACCENT, 4)
             self.hits.append(((312, y, 1384, y + height), cmd))
@@ -366,7 +389,9 @@ class App:
         wrong_time = not 2026 <= now.year <= 2099
         self.title(
             "连接 Wi-Fi",
-            "连接后可以检查更新。也可以跳过，使用本地已验证的版本。"
+            "可以联网获取驱动，也可以直接使用安装 U 盘。"
+            if self.model.get("fresh")
+            else "连接后可以检查更新。也可以跳过，使用本地已验证的版本。"
             if self.package
             else "连接后可以检查更新。也可以跳过，从 U 盘读取更新。",
         )
@@ -417,6 +442,9 @@ class App:
             self.button((362, 866, 622, 936), "上一页", "prev")
         if self.offset + 3 < len(self.networks):
             self.button((1066, 866, 1326, 936), "下一页", "next")
+        if self.model.get("fresh"):
+            self.footer("继续" if self.ip else "跳过联网", "skip")
+            return
         self.footer(
             ("先校时再检查更新" if wrong_time else "检查更新并继续") if self.ip else "跳过联网",
             ("correct" if wrong_time else "check") if self.ip else "skip",
@@ -438,9 +466,7 @@ class App:
         )
         for index, digit in enumerate("1234567890"):
             x, y = 392 + (index % 5) * 186, 558 + (index // 5) * 137
-            self.button(
-                (x, y, x + 168, y + 114), digit, "digit" + digit, enabled=len(self.clock_input) < 12
-            )
+            self.button((x, y, x + 168, y + 114), digit, "digit" + digit, enabled=len(self.clock_input) < 12)
         valid = local_timestamp(self.clock_input) is not None
         if len(self.clock_input) == 12 and not valid:
             self.text(848, 883, "请检查日期和时间，使用 24 小时制。", 26, ORANGE, "mm")
@@ -453,9 +479,7 @@ class App:
         active = self.model.get("active", 32)
         choices = []
         if self.network:
-            choices.append(
-                ("download", "在线版 plus" + str(self.network["version"]), "下载并验证后才可继续")
-            )
+            choices.append(("download", "在线版 plus" + str(self.network["version"]), "下载并验证后才可继续"))
         if self.package:
             choices.append(
                 (
@@ -467,11 +491,15 @@ class App:
         choices.append(
             (
                 "keep",
-                "保留 plus" + str(active) if ready else "只安装维护入口",
+                "保留首装版本"
+                if self.model.get("fresh_origin") and active == 32
+                else "保留 plus" + str(active)
+                if ready
+                else "只安装维护入口",
                 "无需更改" if ready else "继续使用当前的 plus" + str(active),
             )
         )
-        if not OFFLINE.is_dir() and not self.preview:
+        if (not OFFLINE.is_dir() or self.model.get("fresh_origin")) and not self.preview:
             choices.append(("usb", "从 U 盘读取", "选择已签名的离线更新"))
         return choices
 
@@ -491,7 +519,11 @@ class App:
             if consumed:
                 self.option(437, "保留 " + version, "设为默认启动版本", "confirm", editable)
             self.option(
-                589 if consumed else 437, "取消试用", "继续使用 plus" + str(m["active"]), "cancel", editable
+                589 if consumed else 437,
+                "取消试用",
+                "继续使用 " + version_label(m, m["active"]),
+                "cancel",
+                editable,
             )
             if not self.busy:
                 self.button((296, 968, 569, 1066), "上一步", "home")
@@ -516,13 +548,19 @@ class App:
         if editable:
             actions = []
             if m.get("alternate", 32) != m["active"]:
-                actions.append(("切回 plus" + str(m["alternate"]), "rollback"))
+                actions.append(("切回 " + version_label(m, m["alternate"]), "rollback"))
             if m["active"] != 32 and m.get("alternate", 32) != 32:
-                actions.append(("恢复内置 plus32", "factory"))
-            if self.snapshot and self.snapshot[2]:
-                actions.append(("恢复原版菜单", "uninstall"))
-            else:
-                actions.append(("备份引导到 U 盘", "external"))
+                actions.append(("恢复首装版本" if m.get("fresh_origin") else "恢复内置 plus32", "factory"))
+            if not m.get("fresh_origin"):
+                if self.snapshot and self.snapshot[2]:
+                    actions.append(("恢复原版菜单", "uninstall"))
+                else:
+                    actions.append(("备份引导到 U 盘", "external"))
+            if not actions:
+                self.footer(
+                    {"download": "下载并验证", "usb": "读取并验证"}.get(self.choice, "继续"), "review"
+                )
+                return
             width = (1072 - 20 * (len(actions) - 1)) // len(actions)
             for i, (label, key) in enumerate(actions):
                 x = 312 + i * (width + 20)
@@ -563,7 +601,8 @@ class App:
                 (
                     "macOS",
                     "info",
-                    "plus" + str(version) + ("  ·  计划试用一次" if cmd in ("stage", "deploy") else ""),
+                    version_label(self.model, version)
+                    + ("  ·  计划试用一次" if cmd in ("stage", "deploy") else ""),
                 ),
                 ("保留", "ok", "Android、macOS 数据和当前分区"),
                 ("引导备份", "ok" if durable or installed else "info", snapshot),
@@ -580,6 +619,8 @@ class App:
 
     def done(self):
         readonly = not self.operator
+        if self.model.get("fresh"):
+            readonly = not self.writable()
         self.d.ellipse((771, 235, 925, 389), OK)
         self.d.line([(813, 309), (840, 339), (886, 283)], WHITE, 13, joint="curve")
         title = "只读检查完成" if readonly else "操作完成"
@@ -596,7 +637,11 @@ class App:
         self.text(
             848,
             704,
-            "点右上角「退出并重启」即可返回 macOS。"
+            "点右上角「退出并重启」返回原系统。"
+            if self.model.get("fresh") and readonly
+            else "点右上角「退出并重启」，默认进入 macOS。"
+            if self.model.get("fresh")
+            else "点右上角「退出并重启」即可返回 macOS。"
             if not self.model.get("trial")
             else "点右上角「退出并重启」开始试用。试用后请回到维护中心确认。",
             27,
@@ -607,6 +652,8 @@ class App:
             self.button((296, 968, 569, 1066), "回到欢迎页", "home")
 
     def pages(self):
+        if self.model.get("fresh") and self.page >= VERSIONS:
+            return first.show(self)
         (self.overview, self.wireless, self.versions, self.review, self.done)[self.page]()
 
     def keyboard(self):
@@ -658,7 +705,7 @@ class App:
             self.button((392, 697, 806, 779), "取消", "dismiss")
             if self.needs_hold():
                 l, t, r, b = HOLD_RECT
-                self.rect(HOLD_RECT, "#b73838" if self.confirm[0] == "reboot" else ACCENT, 18)
+                self.rect(HOLD_RECT, "#b73838" if self.confirm[0] in ("reboot", "first") else ACCENT, 18)
                 if self.hold:
                     self.d.rounded_rectangle((l, t, l + int((r - l) * self.hold), b), 16, fill=OK)
                 hint = (
@@ -745,13 +792,18 @@ class App:
         elif cmd == "skip":
             self.network = None
             self.page = VERSIONS
-            self.choice = "keep"
+            self.choice = "local" if self.model.get("fresh") else "keep"
+        elif cmd == "erase-consent":
+            self.erasure = not self.erasure
         elif cmd == "home":
             if self.page == DONE:
                 self.start("probe")
             else:
                 self.page = HOME
         elif cmd == "back":
+            if self.model.get("fresh"):
+                self.erasure = False
+                self.package = None
             self.page = {WIFI: HOME, VERSIONS: WIFI, REVIEW: VERSIONS}[self.page]
         elif cmd.startswith("pick-"):
             self.choice = cmd[5:]
@@ -762,7 +814,7 @@ class App:
                 self.page = REVIEW
         elif cmd == "finish":
             self.page = DONE
-            self.message = "检查已完成。未写入机身。" if not self.operator else "已保留原来的启动设置。"
+            self.message = "检查已完成。未写入机身。" if not self.writable() else "已保留原来的启动设置。"
         elif cmd in ("next", "prev"):
             self.offset += 3 if cmd == "next" else -3
         elif cmd.startswith("net"):
@@ -777,6 +829,15 @@ class App:
             self.secret = self.secret[:-1]
         elif cmd in WARNINGS:
             self.confirm = (cmd, *WARNINGS[cmd])
+            if cmd == "factory" and self.model.get("fresh_origin"):
+                self.confirm = (cmd, "恢复内置的首装版本？", self.confirm[2], self.confirm[3])
+            if cmd == "first" and self.package and not self.package.get("mirror"):
+                self.confirm = (
+                    cmd,
+                    self.confirm[1],
+                    [self.confirm[2][0], "保留 boot_a，更新 boot_b，仍使用 B 槽。", self.confirm[2][2]],
+                    self.confirm[3],
+                )
             self.confirm_since = None
             self.short_press = False
         else:
@@ -806,6 +867,7 @@ class App:
             return
         self.operation = cmd
         if cmd == "probe":
+            self.erasure = False
             self.page = HOME
             self.failure = False
             self.message = ""
@@ -875,15 +937,9 @@ class App:
         if cmd == "probe":
             # Keep only fixed event codes. They live for this RAM session.
             events = ("device", "space", "backup", "update")
-            failed = next(
-                (events[i] for i, (_, state, _) in enumerate(self.rows) if state == "bad"), "probe"
-            )
+            failed = next((events[i] for i, (_, state, _) in enumerate(self.rows) if state == "bad"), "probe")
             outcome = (
-                "space-occupied"
-                if self.space_blocked
-                else failed + "-failed"
-                if self.failure
-                else "probe-ok"
+                "space-occupied" if self.space_blocked else failed + "-failed" if self.failure else "probe-ok"
             )
             self.history = (*self.history[-11:], outcome)
         elif cmd in ("scan", "join", "check", "online", "offline"):
@@ -930,7 +986,26 @@ class App:
 
         n = 0
         try:
-            step(n, "正在识别平板和双系统…")
+            step(n, "正在识别平板与现有系统…")
+            if self.live_inventory:
+                original = first.fresh.inspect()
+                if original:
+                    charge = center.battery_percent()
+                    if self.operator:
+                        center.require(
+                            first.fresh.armed() and original.get("unlocked"),
+                            "需要专用首装环境，并确认引导器已解锁",
+                        )
+                        center.require(charge is not None and charge >= 50, "请充电至 50% 后再检查")
+                    return "", dict(
+                        model=original,
+                        rows=first.checklist(original),
+                        checked=True,
+                        ip=wifi.status(),
+                        charge=charge,
+                        package=None,
+                        choice="local",
+                    )
             m = self.store.inspect()
             center.require(
                 m["slot"] == "b" and m["boot_environment"] == "uboot-ram", "未确认 B 槽和内存启动环境"
@@ -954,7 +1029,8 @@ class App:
                     )
                 center.require(
                     center.digest(self.store.read(center.KIT, doc["size"])).hex() == doc["kit"]
-                    and center.digest(self.store.read(center.FACTORY, center.BOOT)).hex() == center.SOURCE,
+                    and center.digest(self.store.read(center.FACTORY, center.BOOT)).hex()
+                    == doc.get("base", center.SOURCE),
                     "机身恢复资料需要检查",
                 )
                 done(n, "机身维护和原引导备份已验证")
@@ -970,6 +1046,10 @@ class App:
                     center.provision_files(DEPLOY, self.store.public_key)
                 done(n, "已确认 512 MiB 空闲")
             n = 2
+            if m.get("fresh_origin"):
+                done(2, "原厂引导备份已验证")
+                done(3, "可从 Wi-Fi 或 U 盘检查兼容更新")
+                return "", dict(changes, rows=rows, model=m, checked=True, package=None)
             step(n, "正在创建并回读内存备份…")
             if not self.ram_backup:
                 self.store.backup(Path("/run") / ("Iceland-" + secrets.token_hex(6)))
@@ -1020,6 +1100,10 @@ class App:
             raise ValueError("当前模式不允许该操作")
         if cmd == "probe":
             return self.automatic()
+        if cmd in ("verify-stock", "first"):
+            return first.process(self, cmd)
+        if self.model.get("fresh") and cmd not in ("join", "scan", "reboot"):
+            raise ValueError("原厂设备不能执行维护操作")
         if cmd == "external":
             name = "Iceland-" + secrets.token_hex(6)
             with mounted(write=True) as (root, number):
@@ -1059,16 +1143,14 @@ class App:
         if cmd in ("check", "online", "offline"):
             m = self.store.inspect()
             opts = dict(current=max(m["active"], m["alternate"]), public_key=self.store.public_key)
-            if cmd == "online" or (cmd == "offline" and not OFFLINE.is_dir()):
+            if cmd == "online" or (cmd == "offline" and (not OFFLINE.is_dir() or m.get("fresh_origin"))):
                 import shutil
 
-                center.require(
-                    shutil.disk_usage("/run").free > 100 << 20, "内存空间不足，请重新启动维护环境"
-                )
+                center.require(shutil.disk_usage("/run").free > 100 << 20, "内存空间不足，请重新启动维护环境")
             if cmd == "check":
                 result = up.check(**opts)
             elif cmd == "offline":
-                if OFFLINE.is_dir():
+                if OFFLINE.is_dir() and not m.get("fresh_origin"):
                     result = up.verify(OFFLINE, **opts)
                 else:
                     with mounted() as (root, _):
@@ -1095,7 +1177,7 @@ class App:
             )
         if cmd in ("confirm", "cancel", "rollback", "factory"):
             m = self.store.finish(cmd)
-            return "已回读，新默认版本为 plus" + str(m["active"]) + "。", dict(
+            return "已回读，新默认版本为 " + version_label(m, m["active"]) + "。", dict(
                 model=m, package=None, network=None
             )
         if cmd == "scan":
@@ -1115,8 +1197,17 @@ class App:
         raise ValueError("无法识别操作")
 
 
-WRITES = {"deploy", "install", "uninstall", "stage", "confirm", "cancel", "rollback", "factory"}
+WRITES = {"first", "deploy", "install", "uninstall", "stage", "confirm", "cancel", "rollback", "factory"}
 WARNINGS = {
+    "first": (
+        "确认清除数据并安装 macOS？",
+        [
+            "Android 文件、账户和应用将全部清除，无法撤销。",
+            "用原厂 B 引导覆盖 boot_a，再将双启动写入 boot_b。",
+            "保留 Android 系统，不切槽。中断可能需要电脑恢复。",
+        ],
+        "安装 macOS",
+    ),
     "deploy": (
         "安装入口并准备试用？",
         [
@@ -1172,6 +1263,8 @@ WARNINGS = {
     ),
 }
 BUSY = {
+    "first": "正在复核安装盘、电量和引导状态…",
+    "verify-stock": "正在读取安装盘…",
     "probe": "正在核对设备、引导和分区…",
     "scan": "正在扫描无线网络…",
     "join": "正在加入无线网络…",
@@ -1246,6 +1339,21 @@ def previews(directory):
     save("blocked")
     a.confirm = ("reboot", *WARNINGS["reboot"])
     save("reboot")
+    a = App(preview=True)
+    a.model = dict(fresh=True, slot="b", unlocked=True, mirror=True)
+    a.rows = first.checklist(a.model)
+    a.message = ""
+    save("first-welcome")
+    a.page = VERSIONS
+    a.choice = "local"
+    save("first-source")
+    a.page = REVIEW
+    a.package = dict(code="123456ABCD", mirror=True)
+    a.writable = lambda: True
+    save("first-review")
+    a.erasure = True
+    a.confirm = ("first", *WARNINGS["first"])
+    save("first-hold")
 
 
 def main():

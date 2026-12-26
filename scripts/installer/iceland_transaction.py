@@ -1,0 +1,251 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Fixed OPD2513 first install. All offsets are absolute bytes. No device discovery here."""
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import struct
+
+import iceland_stock_gpt as gpt
+import iceland_center as center
+import iceland_firstboot as boot
+import iceland_clean as clean
+import iceland_media as media
+import iceland_probe as probe
+import iceland_update as up
+from iceland_layout import BLOCK, MACOS_BYTES, require, partition
+
+GEOMETRY = dict(disk_bytes=gpt.DISK_BYTES, sector_size=BLOCK)
+ROOT = gpt.MACOS_OFFSET
+DATA = ROOT + media.ROOT_SIZE
+PAYLOAD = DATA + clean.META_BYTES
+TAIL = ROOT + center.START
+PENDING = TAIL + (496 << 20)
+# No writes outside old Android userdata, metadata and the four GPT pages on LUN0.
+require(
+    PAYLOAD + clean.layout.DATA_BYTES <= TAIL and PENDING + BLOCK <= ROOT + MACOS_BYTES,
+    "invalid first install offsets",
+)
+BACKUP = "Iceland-Original"
+BOTH = ("boot_a", "boot_b")
+
+
+@dataclass(frozen=True)
+class Saved:
+    tables: dict
+    android: dict
+    boot_table: str
+    package: str
+
+    def manifest(self):
+        gpt.validate(self.tables)
+        return up._canonical(
+            dict(
+                schema="ICEFRESH1",
+                boot_table=self.boot_table,
+                package=self.package,
+                tables={name: probe.digest(data) for name, data in self.tables.items()},
+                android={name: probe.digest(self.android[name]) for name in BOTH},
+            )
+        )
+
+    def token(self):
+        return probe.digest(self.manifest())
+
+    def marker(self):
+        return center.pack(b"ICEPEND1" + bytes.fromhex(self.token()))
+
+    def write(self, root):
+        folder = Path(root) / BACKUP
+        folder.mkdir(mode=0o700)
+        for key, data in self.tables.items():
+            up._write(folder, key, data)
+        for key in BOTH:
+            up._write(folder, key, self.android[key])
+        up._write(folder, "plan.json", self.manifest())
+        up._sync_dir(folder)
+        up._sync_dir(folder.parent)
+
+
+def load_backup(root, identity, expected=None):
+    folder = Path(root) / BACKUP
+    require(folder.is_dir() and not folder.is_symlink(), "缺少初次安装时的原始备份")
+    raw = probe.regular(folder / "plan.json", 4096, exact=False)
+    doc = json.loads(raw, object_pairs_hook=up._unique)
+    require(type(doc) is dict and type(doc.get("package")) is str, "备份索引错误")
+    boot._pin(doc["package"])
+    tables = {name: probe.regular(folder / name, size) for name, size in gpt.FILES.items()}
+    android = dict(identity)
+    for name in BOTH:
+        android[name] = probe.regular(folder / name, probe.BOOT_BYTES)
+    saved = Saved(tables, android, identity["boot_table"], doc["package"])
+    require(saved.manifest() == raw and (expected is None or saved.token() == expected), "原始备份回读不一致")
+    require(
+        probe.digest(android["boot_a"]) in (boot.STOCK_A_SHA256, boot.STOCK_B_SHA256)
+        and probe.digest(android["boot_b"]) == boot.STOCK_B_SHA256,
+        "原始引导备份不匹配",
+    )
+    return saved
+
+
+def _put(io, offset, data):
+    require(offset % BLOCK == 0 and len(data) > 0 and len(data) % BLOCK == 0, "unaligned region")
+    for index in range(0, len(data), media.STEP):
+        chunk = memoryview(data)[index : index + media.STEP]
+        require(io.write(offset + index, chunk) == len(chunk), "机身写入中断")
+    io.sync()
+    for index in range(0, len(data), media.STEP):
+        chunk = memoryview(data)[index : index + media.STEP]
+        require(io.read(offset + index, len(chunk)) == chunk, "机身回读失败")
+
+
+def _system(io, package, progress):
+    # Publish SHNGROOT only after the OS windows and initial Data are durable.
+    _put(io, ROOT, center.ZERO)
+    _put(io, DATA, center.ZERO)
+    pos = 0
+    digest = hashlib.sha256()
+    for offset, chunk in package.chunks():
+        require(offset == pos and chunk and pos + len(chunk) <= media.ROOT_SIZE, "系统内容不连续")
+        digest.update(chunk)
+        if not offset:
+            require(chunk[:BLOCK] == clean.root_header(), "系统头不匹配")
+            chunk = chunk[BLOCK:]
+            offset += BLOCK
+        if chunk:
+            _put(io, offset + ROOT, chunk)
+        if pos % (256 << 20) == 0:
+            progress(f"写入并回读 macOS   {pos * 100 // media.ROOT_SIZE}%")
+        pos = offset + len(chunk)
+    require(pos == media.ROOT_SIZE and digest.hexdigest() == media.ROOT_SHA, "系统来源变更")
+    progress("正在初始化并核验 283 GiB 数据卷…")
+    # Batch adjacent changes, including zero pages overriding the immutable seed.
+    run, base = bytearray(), None
+    for index, page in clean.overlay_pages(package.metadata, package.present):
+        at = PAYLOAD + index * BLOCK
+        require(PAYLOAD <= at <= TAIL - BLOCK, "用户数据越界")
+        if run and (len(run) >= media.STEP or base + len(run) != at):
+            _put(io, base, run)
+            run.clear()
+        if not run:
+            base = at
+        run.extend(page)
+    require(run, "没有初始用户数据")
+    _put(io, base, run)
+    _put(io, DATA + BLOCK, package.metadata[BLOCK:])
+    _put(io, DATA, package.metadata[:BLOCK])
+    _put(io, ROOT, clean.root_header())
+
+
+def _resident(io, saved, package):
+    info = package.target.report
+    kit, proof = package.kit, package.proof
+    require(
+        len(kit) == info["kit_size"]
+        and probe.digest(kit) == info["kit_sha256"]
+        and len(kit) <= 192 << 20
+        and info["origin_sha256"] == boot.STOCK_B_SHA256,
+        "驻留组件不匹配",
+    )
+    # This is a new factory origin, never a legacy plus32 backup.
+    anchor = center.pack(
+        center.ANCHOR.pack(
+            b"ICEMNT02", 2, len(kit), bytes.fromhex(info["kit_sha256"]), bytes.fromhex(boot.STOCK_B_SHA256)
+        )
+    )
+    records = (
+        (center.PROOF, center.pack(struct.pack("<I", len(proof)) + package.signature + proof)),
+        (center.FACTORY, saved.android["boot_b"]),
+        (center.RECORD, center.pack(saved.manifest())),
+        (center.KIT, kit),
+        (BLOCK, center.selector(1, 0, center.DEFAULT, center.DEFAULT)),
+        (0, anchor),
+    )
+    for at, data in records:
+        require(TAIL + at + len(data) <= PENDING, "维护组件越界")
+        _put(io, TAIL + at, data)
+
+
+def _boot(io, saved, package):
+    plan = package.target
+    require(
+        io.boot("boot_b") == saved.android["boot_b"]
+        and io.boot("boot_a") in (saved.android["boot_a"], plan.boot_a),
+        "引导分区发生变动",
+    )
+    touched = []
+    try:
+        for name in BOTH:
+            data = getattr(plan, name)
+            if data != io.boot(name):
+                touched.append(name)
+                io.replace(name, data)
+                require(io.boot(name) == data, "启动项回读不一致")
+        boot.verify_readback(plan, io.boot("boot_a"), io.boot("boot_b"))
+    except Exception as error:
+        # Restore B first. Never try to restore GPT or the old filesystem.
+        for name in reversed(touched):
+            io.replace(name, saved.android[name])
+            require(io.boot(name) == saved.android[name], "引导恢复失败，请保留备份并停止操作")
+        raise ValueError("启动写入失败，已回读原引导。Android 数据已清除，请使用原备份续装。") from error
+
+
+def check_state(io, saved):
+    status = gpt.state(saved.tables, io.read, **GEOMETRY)
+    pending = io.read(PENDING, BLOCK)
+    # A power cut may leave a durable marker but both GPT copies still stock.
+    if status != "stock" or pending.startswith(b"ICEPEND1"):
+        require(pending == saved.marker(), "不是本次中断的安装，禁止覆盖")
+    allowed_a = (
+        (saved.android["boot_a"], saved.android["boot_b"])
+        if status == "converted"
+        else (saved.android["boot_a"],)
+    )
+    require(
+        io.boot("boot_a") in allowed_a and io.boot("boot_b") == saved.android["boot_b"],
+        "原厂启动内容不匹配，停止续装",
+    )
+    return status
+
+
+def install(io, saved, package, progress, *, backup_token, erase_android, change_boot_a):
+    require(
+        erase_android is True and backup_token == saved.token() and saved.package == package.identity,
+        "必须验证本机备份、安装来源并明确确认清除 Android 数据",
+    )
+    require(package.target.report["write_boot_a"] is change_boot_a, "需要单独确认 Android 引导备份位置")
+    status = check_state(io, saved)
+    io.guard()
+    if status != "stock":
+        require(
+            io.read(DATA, BLOCK) in (center.ZERO, package.metadata[:BLOCK])
+            and io.read(ROOT, BLOCK) in (center.ZERO, clean.root_header()),
+            "中断后系统或用户数据已变化，不能续装",
+        )
+    if status == "stock":
+        progress("正在清除已确认的 Android 用户数据…")
+        old = gpt.GPT(
+            saved.tables["gpt-primary.before"], saved.tables["gpt-backup.before"], BLOCK, gpt.DISK_BLOCKS
+        )
+        meta = partition(old, "metadata")
+        io.zero(gpt.USER_OFFSET, gpt.OLD_ANDROID_BYTES, progress)
+        io.zero(meta["start"] * BLOCK, (meta["end"] - meta["start"] + 1) * BLOCK, progress)
+        io.sync()
+        for at in (gpt.USER_OFFSET, meta["start"] * BLOCK, ROOT, DATA, TAIL, PENDING):
+            require(io.read(at, BLOCK) == center.ZERO, "清除后回读失败")
+        _put(io, PENDING, saved.marker())
+    progress("正在核对主、备分区表…")
+    io.guard()
+    gpt.apply(saved.tables, io.read, io.write, io.sync, **GEOMETRY, backup_verified=True, erase_userdata=True)
+    io.refresh(saved.tables)
+    require(check_state(io, saved) == "converted", "分区布局未生效")
+    _system(io, package, progress)
+    progress("正在安装机身维护入口…")
+    _resident(io, saved, package)
+    io.guard()
+    progress("正在安装双系统引导，切勿断电…")
+    _boot(io, saved, package)
+    # Stale markers cannot authorize a reinstall: both stock boot digests are mandatory.
+    _put(io, PENDING, center.ZERO)
+    progress("系统和引导均已回读")

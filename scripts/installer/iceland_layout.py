@@ -57,14 +57,16 @@ def check_root(header):
             'SHNGROOT does not match the installed storage driver')
 
 
-def check_existing_data(seed, metadata):
+def check_existing_data(seed, metadata, *, expected_seed=None):
+    if expected_seed is None:
+        expected_seed = SEED_ID
     logical, extents = packed.regions(seed)
     require(logical == DATA_BYTES and extents, 'only the 283 GiB Data seed is supported')
     require(len(metadata) == METADATA_BLOCKS * BLOCK, 'unexpected Data metadata length')
     magic, version, length, count, identity, generation, crc = struct.unpack_from('<8sIIQ32sII', metadata)
     require((magic, version, length) == (b'SHNGDATA', 1, 64) and generation >= 2 and
             crc == zlib.crc32(metadata[:60]) and not any(metadata[64:BLOCK]), 'bad Data header')
-    require(count == DATA_PAGES and identity.hex() == SEED_ID == packed.seed_identity(logical, extents),
+    require(count == DATA_PAGES and identity.hex() == expected_seed == packed.seed_identity(logical, extents),
             'Data header or seed does not match the 283 GiB profile')
     # 283 GiB fills 2264 whole bitmap blocks. The resume-only driver rejects an empty overlay.
     require(any(memoryview(metadata)[BLOCK:]), 'cannot resume empty Data')
@@ -76,7 +78,7 @@ def partition(gpt, name):
     return matches[0]
 
 
-def preview(gpt, root, *, seed=None, metadata=None):
+def preview(gpt, root, *, seed=None, metadata=None, expected_seed=None):
     """Fresh plans only split in memory. Existing installations only allow inspection."""
     require(gpt.sector == BLOCK and gpt.total == DISK_BLOCKS and gpt.h['count'] <= 128 and
             gpt.h['last'] == DISK_BLOCKS - 6, 'unsupported OPD2513 disk geometry')
@@ -98,7 +100,7 @@ def preview(gpt, root, *, seed=None, metadata=None):
             part['end'] == max(p['end'] for p in gpt.entries), 'expected the fixed 300 GiB unixnu layout')
     if installed:
         require(seed is not None and metadata is not None, 'inspection requires the Data seed and metadata')
-        check_existing_data(seed, metadata)
+        check_existing_data(seed, metadata, expected_seed=expected_seed)
     overlay = MACOS_FIRST + ROOT_BLOCKS
     after = overlay + METADATA_BLOCKS + DATA_PAGES
     require(after <= MACOS_LAST + 1, 'Data crosses the end of unixnu')

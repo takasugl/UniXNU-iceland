@@ -9,7 +9,7 @@ SOURCE = Path('arch/arm/mach-snapdragon/abl_boot_mode.c')
 ORIGINAL = 'd1b9722f0437a6a630f686c7eb3b6277c82486eeee687004080c89caf8d6d1ef'
 
 
-def patch(tree):
+def patch(tree, *, first_install=False):
     path = Path(tree) / SOURCE
     if hashlib.sha256(path.read_bytes()).hexdigest() != ORIGINAL:
         raise ValueError('unknown ABL mode reader')
@@ -35,6 +35,19 @@ def patch(tree):
             'abl_bm_bootconfig(rs, re, mem_ok, bm->bootconfig, &bm->config_slot);')
     marker = 'env_set("abl_boot_mode", abl_bm.mode);'
     replace(marker, marker + '\n\tenv_set("abl_slot_arg", ice_slot_arg(abl_bm.config_slot, abl_bm.cmdline_slot));')
+    if first_install:
+        replace('#include "abl_slot.h"', '#define ICELAND_FIRST_INSTALL 1\n#include "abl_slot.h"')
+        replace('char cmdline_slot;', 'char cmdline_slot;\n\tchar config_unlock;\n\tchar cmdline_unlock;')
+        replace('char *dst, char *slot)', 'char *dst, char *slot, char *unlock)')
+        replace('bm->config_slot = bm->cmdline_slot = 0;',
+                'bm->config_slot = bm->cmdline_slot = bm->config_unlock = bm->cmdline_unlock = 0;')
+        replace('bm->bootconfig, &bm->config_slot)', 'bm->bootconfig, &bm->config_slot, &bm->config_unlock)')
+        marker = 'ice_slots((const char *)hdr - size, size, 1, slot);'
+        replace(marker, marker + '\n\tice_unlock_fields((const char *)hdr - size, size, 1, unlock);')
+        marker = 'ice_slots(bootargs, len, 0, &bm->cmdline_slot);'
+        replace(marker, marker + '\n\t\t\tice_unlock_fields(bootargs, len, 0, &bm->cmdline_unlock);')
+        marker = 'env_set("abl_boot_mode", abl_bm.mode);'
+        replace(marker, marker + '\n\tenv_set("abl_unlock_arg", ice_unlock_arg(abl_bm.config_unlock, abl_bm.cmdline_unlock));')
     path.write_text(text)
     (path.parent / 'abl_slot.h').write_bytes((HERE / 'abl_slot.h').read_bytes())
 
@@ -43,4 +56,6 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('uboot_copy', type=Path, help='disposable OPD2513 U-Boot source copy')
-    patch(parser.parse_args().uboot_copy)
+    parser.add_argument('--first-install', action='store_true', help='also pass validated ABL unlock evidence')
+    args = parser.parse_args()
+    patch(args.uboot_copy, first_install=args.first_install)

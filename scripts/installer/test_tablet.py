@@ -159,6 +159,78 @@ class InterfaceTests(unittest.TestCase):
             getattr(self.store, op).assert_not_called()
         self.assertFalse(any(c.kwargs.get("write") for c in self.mount.call_args_list))
 
+    def stock_wizard(self, operator):
+        a = self.mock_mode(operator=operator)
+        a.live_inventory = True
+        a.checked = False
+        model = dict(fresh=True, slot="b", unlocked=True, mirror=True, boot_environment="uboot-ram")
+        self.mock(ui.first.fresh, "inspect", model)
+        self.mock(ui.first.fresh, "armed", operator)
+        backend = self.mock(
+            ui.first.fresh, "process", dict(identity="fixture", online=False, usb="disk", mirror=True, code="123456ABCD")
+        )
+        self.route("probe", "advance", "skip")
+        self.assertEqual(a.page, ui.VERSIONS)
+        self.assertEqual(a.choice, "local")
+        self.assertFalse(self.store.mock_calls)
+        self.assertNotIn("install", self.visible())
+        self.route("verify-stock")
+        self.assertEqual(a.page, ui.REVIEW)
+        self.assertNotIn("first", self.visible())
+        self.assertNotIn("confirm", backend.call_args.kwargs)
+        return a, backend
+
+    def test_first_install_consent_and_hold(self):
+        a, backend = self.stock_wizard(True)
+        self.route("erase-consent", "first")
+        self.assertIn("boot_a", a.confirm[2][1])
+        self.press("accept", held=1.99)
+        self.assertEqual(backend.call_count, 1)
+        self.route("dismiss", "back", "verify-stock")
+        self.assertFalse(a.erasure)
+        self.assertNotIn("first", self.visible())
+        self.route("erase-consent", "first")
+        self.press("accept", held=2.25)
+        self.drain()
+        self.assertEqual(a.page, ui.DONE)
+        self.assertEqual(backend.call_args.kwargs["confirm"]["identity"], "fixture")
+        self.assertEqual(backend.call_count, 3)
+        self.assert_no_writes()
+
+    def test_first_install_readonly_and_disjoint_routes(self):
+        a, backend = self.stock_wizard(False)
+        self.assertNotIn("erase-consent", self.visible())
+        for cmd in ui.WRITES | {"external", "offline", "online", "check"}:
+            with self.assertRaises(ValueError):
+                a.work(cmd)
+        self.route("finish")
+        self.assertEqual(a.page, ui.DONE)
+        self.assertEqual(backend.call_count, 1)
+        self.assert_no_writes()
+
+    def test_stock_failure_never_falls_back_to_formatting(self):
+        a = self.mock_mode()
+        a.live_inventory = True
+        a.checked = False
+        self.mock(ui.first.fresh, "inspect", None).side_effect = ValueError("unknown layout")
+        self.route("probe")
+        self.assertFalse(a.checked)
+        self.assertEqual(set(self.visible()), {"probe", "reboot"})
+        self.assertFalse(self.store.mock_calls)
+
+    def test_reopen_stock_origin_without_legacy_uninstall(self):
+        a = self.mock_mode(model=dict(self.installed, fresh_origin=True))
+        a.package = None
+        a.page = ui.VERSIONS
+        keys = set(self.visible())
+        self.assertIn("review", keys)
+        self.assertNotIn("external", keys)
+        self.assertNotIn("uninstall", keys)
+        self.assertNotIn("first", keys)
+        self.assertEqual(ui.version_label(a.model, 32), "首装版本")
+        self.route("review", "finish")
+        self.assert_no_writes()
+
     def test_preview_no_real_actions(self):
         self.route("advance", "scan", "skip", "pick-candidate", "review", "finish")
         self.assertEqual(self.app.page, ui.DONE)

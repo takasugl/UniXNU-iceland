@@ -38,6 +38,12 @@ if Path('/opt/iceland/tablet.py').exists():
         view.page = page
         canvas = view.draw()
         assert canvas.size == (width, height) and canvas.mode == 'RGB'
+    view.model = dict(fresh=True, unlocked=False)
+    view.rows = tablet.first.checklist(view.model)
+    for page in (tablet.HOME,tablet.WIFI,tablet.VERSIONS,tablet.REVIEW,tablet.DONE):
+        view.page = page
+        assert view.draw().size == (width,height)
+        assert not any(cmd in tablet.WRITES for _,cmd in view.hits)
     view.ssid = 'Test'
     canvas = view.draw()
     screen = iceland_screen.Screen.__new__(iceland_screen.Screen)

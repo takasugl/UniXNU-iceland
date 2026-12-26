@@ -80,7 +80,7 @@ ip link set lo up
 # Do not use a fixed /dev/sdX number or make a device writable here.
 n=0
 while [ "$n" -lt 30 ]; do
-    if [ -c /dev/fb0 ] && grep -qsx 'PARTNAME=unixnu' /sys/class/block/sd*/uevent &&
+    if [ -c /dev/fb0 ] && grep -qsx 'PARTNAME=userdata' /sys/class/block/sd*/uevent &&
        grep -qsx 'PARTNAME=boot_b' /sys/class/block/sd*/uevent; then
         break
     fi
