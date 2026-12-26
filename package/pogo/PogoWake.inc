@@ -14,6 +14,7 @@ static struct {
 } wakeStats; // boot core writes while quiesced; dock worker reads after resume
 static uintptr_t wakeRx;
 static uint32_t wakeOriginalMS, wakeState, wakeHeld, wakeResume;
+static uint64_t wakeTailDeadline;
 static uint64_t wakeLastInput[3]; // worker only, one timestamp per report family
 static struct {
     uintptr_t base;
@@ -30,6 +31,7 @@ enum : uint32_t {
     kWakeArmed=16u, kWakeBytes=32u, kWakeAccepted=64u, kWakeStray=128u,
     kWakeFifoError=256u, kWakeConfigError=512u, kWakeRetried=1024u,
     kWakeSpiError=2048u, kWakeBadRoute=4096u,
+    kWakeTailSeen=1u<<13, kWakeTailFault=1u<<14, // last wake tail, sticky duplicate/late
 };
 uint32_t pogoWakeStatus() {
     uint32_t state=__atomic_load_n(&wakeState,__ATOMIC_ACQUIRE);
@@ -44,10 +46,40 @@ void wakeMark(uint32_t flags) {
     __atomic_fetch_or(&wakeState,flags,__ATOMIC_RELEASE);
 }
 
-// Never dereference a possibly expired mapping from a runtime IRQ.
+// Use ArmCpu's architectural counter. No kernel clock, timers or UART MMIO
+// in the runtime IRQ. A zero frequency disallows the exception.
+static uint64_t wakeTailNow() {
+#ifdef KERNEL
+    uint64_t ticks;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+#else
+    return nowMs(); // host GENI model
+#endif
+}
+static uint64_t wakeTailWindow() {
+#ifdef KERNEL
+    uint64_t hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    return hz/4u;
+#else
+    return 250u;
+#endif
+}
+
+// ArmCpu accepted the pending 618 via HPPIR without IAR/EOI. Permit exactly
+// one delayed EOI after a verified pogo wake. A duplicate or expired token
+// quarantines the source until detach, even if the worker has a retry left.
 void strayRxIrq(void *) {
+    const uint64_t until=__atomic_exchange_n(&wakeTailDeadline,0ull,__ATOMIC_ACQ_REL);
+    const uint32_t state=pogoWakeStatus();
+    if (until && (state&kWakeReady) && wakeTailNow()<until) {
+        wakeMark(kWakeTailSeen);
+        return;
+    }
     if (armcpu_spi_mask) (void)armcpu_spi_mask(kPogoWakeIntid,true);
-    wakeMark(kWakeFault|kWakeStray);
+    const bool invalid=until || (state&kWakeTailSeen);
+    wakeMark(kWakeFault|kWakeStray|(invalid ? kWakeTailFault : 0u));
 }
 
 bool wakeUartReady(uintptr_t base) {
@@ -108,6 +140,7 @@ void publishRxForSleep(uintptr_t base) {
 }
 
 void unpublishRxForSleep() {
+    __atomic_store_n(&wakeTailDeadline,0ull,__ATOMIC_RELEASE);
     const uintptr_t base=__atomic_exchange_n(&wakeRx,uintptr_t(0),__ATOMIC_ACQ_REL);
     if (base) {
         if (armcpu_spi_mask(kPogoWakeIntid,true)) wakeMark(kWakeFault|kWakeSpiError);
@@ -122,7 +155,7 @@ void unpublishRxForSleep() {
 bool resumeWakeWorker() {
     const uint32_t state=__atomic_load_n(&wakeState,__ATOMIC_ACQUIRE);
     if ((state & (kWakeRegistered|kWakeFault|kWakeStray|kWakeRetried|kWakeFifoError|
-                  kWakeConfigError|kWakeSpiError)) == (kWakeRegistered|kWakeFault|kWakeStray)) {
+                  kWakeConfigError|kWakeSpiError|kWakeTailFault)) == (kWakeRegistered|kWakeFault|kWakeStray)) {
         const uintptr_t base=__atomic_load_n(&wakeRx,__ATOMIC_ACQUIRE);
         if (base && wakeUartReady(base) && !(rd32(base,kWakeGate)&kWakeMS)) {
             wakeMark(kWakeRetried);
@@ -203,7 +236,7 @@ bool consumeWakeRx(WakePhase phase=WakePhase::Interrupt) {
     return input;
 }
 
-void restoreWakeRx() {
+void restoreWakeRx(bool fromPogo=false) {
     const uintptr_t base=sleepingRx.base;
     if (!base) return;
     const bool closed=setWakeGate(base,0);
@@ -223,6 +256,14 @@ void restoreWakeRx() {
         wr32(base,kWakeSecondary,0);
         wr32(base,kWakeMaster,0);
     }
+    // Still on the boot core with interrupts masked. Never grant a tail for
+    // a rejected/lid-blocked report or input first seen during restoration.
+    constexpr uint32_t required=kWakeReady|kWakeArmed|kWakeAccepted;
+    if (fromPogo && closed && (pogoWakeStatus()&required)==required &&
+        wakeUartReady(base) && !(rd32(base,kWakeGate)&kWakeMS)) {
+        const uint64_t duration=wakeTailWindow();
+        if (duration) __atomic_store_n(&wakeTailDeadline,wakeTailNow()+duration,__ATOMIC_RELEASE);
+    }
     sleepingRx={};
     __atomic_store_n(&wakeResume,1u,__ATOMIC_RELEASE);
 }
@@ -230,7 +271,8 @@ void restoreWakeRx() {
 void prepareWakeRx() {
     if (sleepingRx.base) return;
     wakeStats={};
-    __atomic_fetch_and(&wakeState,~(kWakeArmed|kWakeBytes|kWakeAccepted),__ATOMIC_ACQ_REL);
+    __atomic_store_n(&wakeTailDeadline,0ull,__ATOMIC_RELEASE);
+    __atomic_fetch_and(&wakeState,~(kWakeArmed|kWakeBytes|kWakeAccepted|kWakeTailSeen),__ATOMIC_ACQ_REL);
     if (!(pogoWakeStatus()&kWakeReady)) return;
     const uintptr_t base=__atomic_load_n(&wakeRx,__ATOMIC_ACQUIRE);
     if (!base || !wakeUartReady(base) || (rd32(base,kWakeGate)&kWakeMS)) return;

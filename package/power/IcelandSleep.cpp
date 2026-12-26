@@ -63,7 +63,7 @@ extern volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak
 int armcpu_sleep_register(const struct armcpu_sleep_board *) __attribute__((weak_import));
 void iceland_pogo_sleep_prepare(void) __attribute__((weak_import));
 int iceland_pogo_sleep_check(void) __attribute__((weak_import));
-void iceland_pogo_sleep_restore(void) __attribute__((weak_import));
+void iceland_pogo_sleep_restore(bool fromPogo) __attribute__((weak_import));
 int iceland_buttons_sleep_check(void) __attribute__((weak_import));
 bool iceland_buttons_irq_ready(void) __attribute__((weak_import));
 void iceland_buttons_get_stats(uint32_t *irqs, uint32_t *foreign, uint32_t *spurious) __attribute__((weak_import));
@@ -196,7 +196,7 @@ void sleepRestore() {
     __atomic_store_n(&lidLastWake,record,__ATOMIC_RELEASE);
     lidDisarm();
     if (pogoWake) __atomic_store_n(&lidResume,1u,__ATOMIC_RELEASE);
-    if (pogoWake) iceland_pogo_sleep_restore();
+    if (pogoWake) iceland_pogo_sleep_restore(gWakeSource==WakePogo);
     if (gTlmmPass && gTlmmVa) {
         for (uint32_t i = 0; i < kTlmmPins; ++i) {
             if (pinUsable(i) && gAsleepCfg[i] != gSavedCfg[i]) {

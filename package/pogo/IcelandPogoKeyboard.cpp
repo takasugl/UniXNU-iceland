@@ -38,7 +38,7 @@ extern "C" int armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t 
 extern "C" int armcpu_spi_mask(uint32_t,bool) __attribute__((weak_import));
 extern "C" void iceland_pogo_sleep_prepare(void);
 extern "C" int iceland_pogo_sleep_check(void);
-extern "C" void iceland_pogo_sleep_restore(void);
+extern "C" void iceland_pogo_sleep_restore(bool fromPogo);
 extern "C" void iceland_power_log(const char *, ...) __attribute__((format(printf, 1, 2)));
 extern "C" int iceland_pogo_report(const uint8_t *keys);
 
@@ -1174,7 +1174,7 @@ extern "C" void iceland_pogo_power_sleep(bool sleep) {
 }
 
 extern "C" uint32_t iceland_pogo_power_status(void) {
-    return (pogoWakeStatus() & 0xfffu) |
+    return (pogoWakeStatus() & (0xfffu|kWakeTailSeen|kWakeTailFault)) |
            (__atomic_load_n(&lampOnline, __ATOMIC_ACQUIRE) << 12) |
            (__atomic_load_n(&lampLast, __ATOMIC_ACQUIRE) << 16) |
            ((__atomic_load_n(&lampTimeouts, __ATOMIC_RELAXED) & 255u) << 24);
@@ -1182,7 +1182,7 @@ extern "C" uint32_t iceland_pogo_power_status(void) {
 
 extern "C" void iceland_pogo_sleep_prepare(void) { prepareWakeRx(); }
 extern "C" int iceland_pogo_sleep_check(void) { return consumeWakeRx() ? 1 : 0; }
-extern "C" void iceland_pogo_sleep_restore(void) { restoreWakeRx(); }
+extern "C" void iceland_pogo_sleep_restore(bool fromPogo) { restoreWakeRx(fromPogo); }
 
 extern "C" void iceland_pogo_probe(void) {
     unsigned mode = 0;

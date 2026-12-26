@@ -25,7 +25,21 @@ int psci=0;
 uint32_t route=3;
 bool pinUsable(unsigned i) { return i<kTlmmPins && i!=36; }
 uint32_t *pinIntrCfg(unsigned i) { assert(pinUsable(i)); return regs+1024*i+2; }
-void barrier(){}
+// Emulate TLMM level re-latch even when only summary forwarding is off.
+// RAW_STATUS_EN and the selected level alone suffice to latch INTR_STATUS.
+unsigned relatches=0, restoreGlitch=0;
+void barrier(){
+    const unsigned cfg=*pinIntrCfg(L::pin);
+    unsigned *pin=regs+1024*L::pin;
+    if (restoreGlitch && cfg==gSavedCfg[L::pin]) {
+        --restoreGlitch;
+        pin[3]|=1;
+    }
+    if ((cfg&0x1cu)==0x10u && !!(pin[1]&1)==!!(cfg&2u) && !(pin[3]&1)) {
+        ++relatches;
+        pin[3]|=1;
+    }
+}
 int armcpu_sleep_psci_control(int,int) { return psci; }
 int armcpu_spi_attach(unsigned id,bool edge,void (*)(void *),void *,uint32_t *flags,uint64_t *) {
     assert(id==240 && !edge); *flags=route; return reject?-1:0;
@@ -87,6 +101,7 @@ void openedAfterSleep(bool tail) {
     gWakeSource=WakeLid;
     lidLastWake=(++lidEntries<<8)|19u;
     lidDisarm();
+    assert(lidRestoreStatus==3 && !*lidReg(12));
     lidResume=1;
     if (tail) lidUnexpected(nullptr);
     assert(!masked && lidHealthy());
@@ -98,6 +113,28 @@ void resetBoard() {
     lidEntries=1; lidLastWake=273;
     nowMs=lidState=lidFault=lidSuspending=lidResume=lidReject=lidTail=lidTailCount=0;
     *lidReg(4)=1; *lidReg(8)=gSavedCfg[L::pin]; *lidReg(12)=0;
+}
+void delayedIRQTest(bool late) {
+    resetBoard();
+    unsigned stage=0;
+    uint64_t opened=0;
+    onPoll=[&]{
+        if (!stage && lidState==L::Open) {
+            *lidReg(4)=0; stage=1;
+        } else if (stage==1 && pm.closed) {
+            beginLidSuspend(&pm); openedAfterSleep(false);
+            opened=nowMs; stage=2;
+        } else if (stage==2 && nowMs-opened >= (late ? 500u : 100u)) {
+            assert(bool(lidTail)==!late);
+            lidUnexpected(nullptr);
+            assert(lidHealthy()==!late && masked==late);
+            assert(lidTailCount==unsigned(!late));
+            assert(lidUnexpectedFlags==(late ? 14u : 15u));
+            throw Done{};
+        }
+    };
+    try { lidWorker(); assert(false); } catch (Done&) {}
+    onPoll=nullptr;
 }
 void workerTest(bool early, bool cancelled, bool block, bool external, bool tail, bool immediate) {
     resetBoard();
@@ -130,7 +167,7 @@ void workerTest(bool early, bool cancelled, bool block, bool external, bool tail
             resumed=nowMs;
             phase=3;
         } else if (phase==3 && nowMs-resumed>(immediate ? 100u : 7000u)) {
-            assert(!lidTail && pm.enables==1 && pm.flags==117);
+            assert((immediate || !lidTail) && pm.enables==1 && pm.flags==117);
             if (!immediate) assert(pm.sleep==(!block && !external));
             assert(pm.samples==((!immediate && (!cancelled || block || external))?2u:1u));
             assert(pm.tickles==1u+unsigned(early && !cancelled) && pm.active==pm.tickles);
@@ -209,6 +246,8 @@ int main() {
         lidArm(); assert(lidWasClosed); // reopened during the suspend handoff
         *lidReg(12)=1; assert(lidWakeEdge()); lidDisarm();
     }
+    assert(relatches>=1000);
+    puts("PASS active-high TLMM re-latch model and raw status masking");
     lidUnexpected(nullptr); assert(masked && !lidHealthy()); lidArm(); assert(!lidArmed);
     for (bool tail:{false,true}) for (bool early:{false,true})
     for (bool cancelled:{false,true}) for (bool block:{false,true}) for (bool external:{false,true}) {
@@ -237,6 +276,21 @@ int main() {
     beginLidSuspend(&pm); openedAfterSleep(true); // opened before SystemWillSleep callback
     pm.reason.title="Software Sleep"; beginLidSuspend(&pm); lidArm();
     assert(lidArmed && !lidWasClosed && !lidTail); // manual sleep must not wake with an open lid
+    delayedIRQTest(false); delayedIRQTest(true);
+    for (unsigned glitch:{1u,2u}) {
+        resetBoard();
+        lidState=L::Closed; *lidReg(4)=0; beginLidSuspend(&pm);
+        lidArm(); assert(lidArmed);
+        *lidReg(4)=1; *lidReg(12)=1;
+        assert(lidWakeEdge()); gWakeSource=WakeLid;
+        restoreGlitch=glitch;
+        lidDisarm();
+        assert(!restoreGlitch && *lidReg(8)==old);
+        assert(lidRestoreStatus==(glitch==1u ? 11u : 27u));
+        lidUnexpected(nullptr);
+        assert(masked==(glitch==2u) && lidHealthy()==(glitch==1u));
+    }
+    puts("PASS delayed and expired IRQ, one restore re-latch, stuck-source isolation");
     puts("PASS 1000 single pending IRQs, 48 worker tests incl. rapid reopen, immediate/delayed second close, vetoes, manual sleep and fault containment.");
     for(unsigned saved:{0,25,50,75,100}) {
         PogoLamp lamp;

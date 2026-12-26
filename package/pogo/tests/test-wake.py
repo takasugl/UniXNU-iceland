@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Exercise the plus36 sleep-only pogo code against a host-side GENI/GIC model."""
+"""Exercise the plus37 sleep-only pogo code against a host-side GENI/GIC model."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -29,11 +29,11 @@ struct Model {
     void (*handler)(void*)=nullptr;
     void (*afterLastPop)()=nullptr;
     unsigned attachCalls=0, maskCalls=0, writes=0, openings=0, request=1;
-    bool enabled=false, reject=false, unmaskFail=false;
+    bool enabled=false, reject=false, unmaskFail=false, inRuntimeIRQ=false;
 } hw;
 
 uint32_t rd32(uintptr_t base,uint32_t off) {
-    assert(base==uart);
+    assert(!hw.inRuntimeIRQ && base==uart);
     if (off==kGeniRxFifoSt) {
         if (hw.badFifo) return hw.badFifo;
         return uint32_t(hw.fifo.size()) | (hw.fifo.empty() ? 0 : 0x80000000u | (hw.tail<<28));
@@ -52,7 +52,7 @@ uint32_t rd32(uintptr_t base,uint32_t off) {
     return hw.regs[off/4];
 }
 void wr32(uintptr_t base,uint32_t off,uint32_t value) {
-    assert(base==uart);
+    assert(!hw.inRuntimeIRQ && base==uart);
     ++hw.writes;
     if (off==hw.blocked) return;
     if (off==kGeniSIrqClr) hw.regs[kGeniSIrqSt/4]&=~value;
@@ -98,6 +98,7 @@ auto armcpu_spi_mask=mask;
 void reset(uint32_t gate=bootGates) {
     hw=Model{};
     wakeRx=wakeOriginalMS=wakeState=wakeHeld=wakeResume=0;
+    wakeTailDeadline=0;
     sleepingRx={};
     hw.regs[kGeniStatus/4]=1u<<12;
     hw.regs[kWakeGate/4]=gate;
@@ -317,14 +318,78 @@ void wakesInBursts() {
            wakeStats.reports.heartbeat==1 && wakeStats.reports.presses==7);
     assert(!wakeHeld);
 }
+void fireTail() {
+    hw.inRuntimeIRQ=true;
+    hw.handler(nullptr);
+    hw.inRuntimeIRQ=false;
+}
+void tailTests() {
+    reset(); publishRxForSleep(uart);
+    for (unsigned i=0;i<1000u;++i) {
+        arm();
+        assert(!wakeTailDeadline && !(pogoWakeStatus()&kWakeTailSeen));
+        assert(!inject(heartbeat) && inject(join(keyDown,keyUp)));
+        restoreWakeRx(true);
+        assert(wakeTailDeadline==tick+250u);
+        if (i&1u) assert(resumeWakeWorker());
+        tick+=i%250u;
+        fireTail();
+        if (!(i&1u)) assert(resumeWakeWorker());
+        assert(!wakeTailDeadline && hw.enabled && !hw.maskCalls);
+        assert((pogoWakeStatus()&kWakeTailSeen) &&
+               !(pogoWakeStatus()&(kWakeRetried|kWakeStray|kWakeFault)));
+        polled();
+    }
+    fireTail(); // duplicate, not eligible for the generic worker retry
+    assert(!hw.enabled && (pogoWakeStatus()&kWakeTailFault));
+    assert(!resumeWakeWorker() && !hw.enabled);
+    prepareWakeRx(); polled();
+    unpublishRxForSleep(); publishRxForSleep(uart); arm();
+    assert(inject(keyDown)); restoreWakeRx(true); tick+=250;
+    fireTail(); assert(!hw.enabled && (pogoWakeStatus()&kWakeTailFault));
+    assert(resumeWakeWorker() && !hw.enabled);
+
+    // Power key or cover selected even though some pogo input was discarded.
+    reset(); publishRxForSleep(uart); arm();
+    assert(inject(keyDown)); restoreWakeRx(false);
+    assert(!wakeTailDeadline); fireTail();
+    assert(!hw.enabled && (pogoWakeStatus()&kWakeFault));
+    assert(resumeWakeWorker() && hw.enabled && (pogoWakeStatus()&kWakeRetried));
+    // A legitimate tail still has its own budget. It cannot erase a prior retry.
+    arm(); assert(inject(join(keyDown,keyUp))); restoreWakeRx(true); fireTail();
+    assert(resumeWakeWorker() && hw.enabled && (pogoWakeStatus()&kWakeRetried));
+    fireTail(); assert(!resumeWakeWorker() && !hw.enabled);
+
+    reset(); publishRxForSleep(uart); arm(); assert(!inject(heartbeat));
+    queue(keyDown); restoreWakeRx(true); // no accepted IRQ report
+    assert(!wakeTailDeadline && !(pogoWakeStatus()&kWakeAccepted));
+    fireTail(); assert(!hw.enabled);
+    reset(); publishRxForSleep(uart); arm(); assert(inject(keyDown));
+    hw.blocked=kWakeGate; restoreWakeRx(true); // no quiet readback
+    assert(!wakeTailDeadline && (pogoWakeStatus()&kWakeConfigError));
+    fireTail(); assert(!hw.enabled && resumeWakeWorker() && !hw.enabled);
+
+    reset(); publishRxForSleep(uart); arm(); assert(inject(keyDown));
+    restoreWakeRx(true); assert(wakeTailDeadline);
+    unpublishRxForSleep(); assert(!wakeTailDeadline); publishRxForSleep(uart);
+    fireTail(); assert(!hw.enabled && !(pogoWakeStatus()&kWakeTailSeen));
+
+    reset(); publishRxForSleep(uart); arm(); assert(inject(keyDown));
+    restoreWakeRx(true); assert(wakeTailDeadline); assert(resumeWakeWorker());
+    arm(); assert(!wakeTailDeadline); restoreWakeRx(false);
+    fireTail(); assert(!hw.enabled && !(pogoWakeStatus()&kWakeTailSeen));
+    puts("PASS 1000 confirmed 618 tails, zero UART I/O in IRQ, duplicate/expiry quarantine, "
+         "power and cover, stale packets, gate failure, detach, bounded generic retry");
+}
 int main() {
+    tailTests();
     wakesInBursts();
     ownership(); reports(); faults();
     puts("PASS pogo IRQ race, phase counts, WM and LAST, FIFO errors, Space, exclusive attach/rollback, GIC snapshot, 5000 heartbeats, split frames, "
          "CRC/address/tail, key/media/touch, held wake suppression, repeated sleep, FIFO/stray faults");
 }
 """
-with tempfile.TemporaryDirectory(prefix="plus36-pogo-") as directory:
+with tempfile.TemporaryDirectory(prefix="plus37-pogo-") as directory:
     binary = Path(directory) / "test-wake"
     subprocess.run(
         ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-const-variable",
