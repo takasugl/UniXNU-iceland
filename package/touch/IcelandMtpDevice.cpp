@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Built-in Apple multitouch trackpad IOHIDDevice (MTCompactV7 report 0x31) for 2+ finger gestures.
-// Matches AppleTopCaseDriverV2's "Mac MTP MT - TopCase - MTP" personality (Built-In, FIFO, VID/PID 0).
+// Matches the AppleTopCaseHIDEventDriver trackpad bridge (Built-In, FIFO, VID 1452, PID 2).
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"
 #pragma clang diagnostic ignored "-Wdocumentation"
@@ -40,17 +40,17 @@ constexpr uint8_t kMtpDescriptor[] = {
     0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
     0x85, 0x31, 0x09, 0x01, 0x95, 0x8f, 0x81, 0x02,  // Report ID 0x31: MTCompactV7 input
     0x85, 0xd1, 0x09, 0x01, 0x95, 0x01, 0xb1, 0x02,
-    0x85, 0xd3, 0x09, 0x01, 0x95, 0x0e, 0xb1, 0x02,
+    0x85, 0xd3, 0x09, 0x01, 0x95, 0x0c, 0xb1, 0x02,
     0x85, 0xd9, 0x09, 0x01, 0x95, 0x10, 0xb1, 0x02,
     0x85, 0xd0, 0x09, 0x01, 0x95, 0x0f, 0xb1, 0x02,
     0x85, 0xa1, 0x09, 0x01, 0x95, 0x06, 0xb1, 0x02,
-    0x85, 0x7f, 0x09, 0x01, 0x95, 0x02, 0xb1, 0x02,
+    0x85, 0x7f, 0x09, 0x01, 0x95, 0x04, 0xb1, 0x02,
     0xc0,
 };
 
 constexpr uint8_t kMtpFeatureD1[] = { 0xd1, 0x6e };
 constexpr uint8_t kMtpFeatureD3[] = {
-    0xd3, 0x01, 18, 26, 0x07, 0x95, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+    0xd3, 0x01, 0x12, 0x1a, 0x07, 0x60, 0x00, 0x10, 0x1a, 0x00, 0x10, 0x00, 0x00,
 };
 constexpr uint8_t kMtpFeatureD9[] = {
     0xd9,
@@ -67,7 +67,7 @@ constexpr uint8_t kMtpFeatureD0[] = {
     0xd0, 0x02, 0x01, 0x00, 0x10, 0x01, 0x00, 0x1a, 0x00, 0x02, 0x10, 0x02, 0x01, 0x0c, 0x02, 0x00,
 };
 constexpr uint8_t kMtpFeatureA1[] = { 0xa1, 0x00, 0x00, 0x04, 0x00, 0x00, 0x02 };
-constexpr uint8_t kMtpFeature7F[] = { 0x7f, 0x00, 0x00 };
+constexpr uint8_t kMtpFeature7F[] = { 0x7f, 0x00, 0x00, 0x00, 0x00 };
 
 struct MtpFrameArg {
     uint16_t mask;
@@ -115,8 +115,10 @@ public:
     OSString *newTransportString() const override { return OSString::withCString("FIFO"); }
     OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
     OSString *newProductString() const override { return OSString::withCString("Apple Internal Keyboard / Trackpad"); }
-    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0ULL, 32); }
-    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0ULL, 32); }
+    // Apple's "Trackpad HID Bridge - MT" personality in AppleTopCaseHIDEventDriver
+    // matches VID 0x05ac / PID 0x0002 and owns the MTCompactV7 report 0x31 parser.
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(1452ULL, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(2ULL, 32); }
     OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kMtpLocation, 32); }
     OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(1ULL, 32); }
     OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(2ULL, 32); }
@@ -182,6 +184,11 @@ bool IcelandMtpDevice::start(IOService *provider) {
     workLoop_ = IOWorkLoop::workLoop();
     if (!workLoop_) return false;
     setProperty("Built-In", true);
+    setProperty("VendorID", 1452ULL, 32);
+    setProperty("ProductID", 2ULL, 32);
+    setProperty("Transport", "FIFO");
+    setProperty("Manufacturer", "Apple Inc.");
+    setProperty("Product", "Apple Internal Keyboard / Trackpad");
     if (!IOHIDDevice::start(provider)) {
         OSSafeReleaseNULL(workLoop_);
         return false;
@@ -199,8 +206,9 @@ extern "C" IOService *iceland_mtp_allocate(void) {
     return OSTypeAlloc(IcelandMtpDevice);
 }
 
+extern "C" bool iceland_mtp_lease(void);
 extern "C" bool iceland_mtp_active(void) {
-    return __atomic_load_n(&gMtpDevice, __ATOMIC_ACQUIRE) != nullptr;
+    return __atomic_load_n(&gMtpDevice, __ATOMIC_ACQUIRE) != nullptr && iceland_mtp_lease();
 }
 
 extern "C" void iceland_mtp_feed(uint16_t mask, const uint16_t x[10], const uint16_t y[10]) {

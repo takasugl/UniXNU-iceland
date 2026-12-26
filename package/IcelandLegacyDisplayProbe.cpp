@@ -562,6 +562,7 @@ extern void iceland_usb_probe(void);
 extern void iceland_audio_probe(void);
 extern void iceland_wifi_probe(void);
 extern void iceland_bluetooth_probe(void);
+extern void iceland_pogo_probe(void);
 extern void iceland_power_probe(void);
 extern void iceland_video_probe(void);
 extern void iceland_camera_init(void);
@@ -803,6 +804,7 @@ void native_legacy_display_late_probe(void) {
     // 9. Native SM8850P PCIe0 Peach/WCN786x Wi-Fi & Bluetooth (wifi=<1..5>, bluetooth=<1..2>).
     iceland_wifi_probe();
     iceland_bluetooth_probe();
+    iceland_pogo_probe();
     // 10. Native SM8850P Power Subsystem (PSCI PE_halt_restart, SCMI cpufreq, SOCCP IOPMPowerSource battery, SPMI buttons).
     iceland_power_probe();
     // 11. Native SM8850P Iris VPU 4.0 Hardware Video Decode + AppleVideoToolboxParavirtualizationDriver (icevideo=1).

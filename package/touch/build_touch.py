@@ -68,7 +68,6 @@ def build_touch_objects(
     compile_c(geni_spi_dir / 'GeniSpi.c', geni_o, inc_flags)
     compile_c(touch_dir / 'IcelandNvtProtocol.c', nvt_o, inc_flags)
     compile_cpp(touch_dir / 'IcelandTouchProbe.cpp', probe_o, inc_flags)
-    compile_cpp(touch_dir / 'IcelandHidProbe.cpp', hid_probe_o, inc_flags)
 
     # 3. Compile NativeHidInput.cpp against pinned IOHIDFamily headers + bind against hid-device-26C5035r.json
     hid_abi_path = pkg / 'hid-device-26C5035r.json'
@@ -111,7 +110,24 @@ def build_touch_objects(
         '-Wno-deprecated-enum-enum-conversion',
     )
     hid_obj = touch_out / 'NativeHidInput.o'
-    compile_cpp(sheng_hid, hid_obj, hid_cflags)
+    # Extend our build copy only. Leave the shared Sheng input descriptor intact.
+    src = sheng_hid.read_text()
+    # Consume the four padding bits in existing report 2. Keep its size and
+    # existing Menu, Power and Volume bits unchanged.
+    old = ('0x09,0xea,0x15,0x00,0x25,0x01,\n'
+           '    0x75,0x01,0x95,0x04,0x81,0x02,\n'
+           '    0x75,0x04,0x95,0x01,0x81,0x03,0xc0')
+    if src.count(old) != 1:
+        raise ValueError("unexpected keyboard consumer descriptor")
+    src = src.replace(old, '0x09,0xea,0x09,0xe2,0x09,0xcd,0x09,0xb5,0x09,0xb6,'
+                      '0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,0xc0')
+    index = src.index("\n};", src.index("static const unsigned char descriptor[]={"))
+    generated = touch_out / "NativeHidInput.cpp"
+    generated.write_text(src[:index] + ',\n#include "PogoMouse.inc"' + src[index:])
+    compile_cpp(generated, hid_obj, hid_cflags + ('-I', str(sheng_hid.parent)))
+    mtp_obj = touch_out / 'IcelandMtpDevice.o'
+    compile_cpp(touch_dir / 'IcelandMtpDevice.cpp', mtp_obj, hid_cflags)
+    compile_cpp(touch_dir / 'IcelandHidProbe.cpp', hid_probe_o, inc_flags + hid_cflags)
 
     hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
     by_div = {}
@@ -120,7 +136,7 @@ def build_touch_objects(
     slot_of = {}
     all_vtables = []
     all_undef = set()
-    for obj_p in (hid_obj,):
+    for obj_p in (hid_obj, mtp_obj):
         raw = obj_p.read_bytes()
         found = object_symbols(raw)
         vtables = [n for n, _, k in found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
@@ -162,9 +178,11 @@ def build_touch_objects(
     assemble(touch_out / 'hid-addresses.S', touch_out / 'hid-addresses.o')
     hid_late = touch_out / 'NativeHidInput.late.o'
     make_late(objcopy, hid_obj, hid_late, 'NativeHidInput.cpp')
+    mtp_late = touch_out / 'IcelandMtpDevice.late.o'
+    make_late(objcopy, mtp_obj, mtp_late, 'IcelandMtpDevice.cpp')
 
     print(f'SUCCESS IcelandTouch+IOHIDDevice (26C5035r): {len(all_vtables)} HID vtables, {len(hid_bindings)} IOHIDDevice bindings, NT36536 FW {len(fw_data)} B')
     return [
         fw_o, geni_o, nvt_o, probe_o,
-        hid_late, touch_out / 'hid-bindings.o', touch_out / 'hid-addresses.o', hid_probe_o,
+        hid_late, mtp_late, touch_out / 'hid-bindings.o', touch_out / 'hid-addresses.o', hid_probe_o,
     ]

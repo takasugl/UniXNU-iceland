@@ -14,8 +14,14 @@ constexpr uint32_t kSurfaceW = 13676, kSurfaceH = 9676;           // 0.01 mm
 constexpr uint32_t kRawX = kSurfaceW / 2, kRawY = kSurfaceH / 2;  // 6838, 4838 (0.02 mm counts)
 constexpr uint32_t kReportMax = 144;
 
+// AppleMultitouchTrackpadHIDEventDriver forwards report 0x31 unchanged to
+// AppleMultitouchDevice's MTCompactV7 parser. The report begins with one
+// four-byte header (0x31 + 21-bit timestamp), followed immediately by the
+// nine-byte contact records.
+constexpr unsigned kFrameHeader = 4;
 constexpr unsigned kSlots = 15, kMaxFingers = 8, kJump = 1100;
 constexpr uint8_t kReportId = 0x31;  // Apple MTCompactV7
+static_assert(kFrameHeader + 9 * kSlots <= kReportMax, "MTCompactV7 report exceeds descriptor");
 
 struct Slot {
     uint8_t active = 0;
@@ -50,6 +56,10 @@ inline void packHeader(uint8_t out[4], uint32_t ts21) {
     out[1] = uint8_t(hdr & 0xffu);
     out[2] = uint8_t((hdr >> 8) & 0xffu);
     out[3] = uint8_t((hdr >> 16) & 0xffu);
+}
+
+inline void packFrameHeader(uint8_t out[kFrameHeader], uint32_t ts21) {
+    packHeader(out, ts21);
 }
 
 inline void packContact(uint8_t c[9], uint16_t x, uint16_t y, uint8_t cstate, uint8_t pressure, uint8_t slotId) {
@@ -128,7 +138,7 @@ inline unsigned frame(State &s, uint16_t mask, const uint16_t *x, const uint16_t
     uint16_t retiredMask = 0;
     for (unsigned slot = 0; slot < kSlots; slot++) {
         if (!retiredSlot[slot]) continue;
-        packContact(report + 4 + 9 * nrecords, s.slots[slot].x, s.slots[slot].y, 7u, 0u, uint8_t(slot + 1));
+        packContact(report + kFrameHeader + 9 * nrecords, s.slots[slot].x, s.slots[slot].y, 7u, 0u, uint8_t(slot + 1));
         nrecords++;
         hadRetired = true;
         retiredMask |= uint16_t(1u << slot);
@@ -136,7 +146,10 @@ inline unsigned frame(State &s, uint16_t mask, const uint16_t *x, const uint16_t
     }
     for (unsigned i = 0; i < nfingers; i++) {
         int slot = fingerSlot[i];
-        uint8_t cstate = 4u;
+        // MultitouchSupport forwards c[3] bits 5..7 directly as MTTouch.state.
+        // Its contact state machine uses 4 for a new contact and 5 while that
+        // contact remains down; 7 is the liftoff record emitted above.
+        uint8_t cstate = 5u;
         if (slot < 0) {
             for (unsigned pass = 0; pass < 2 && slot < 0; pass++) {
                 const uint16_t avoid = uint16_t(usedMask | (pass ? 0u : s.retiredLast));
@@ -149,13 +162,13 @@ inline unsigned frame(State &s, uint16_t mask, const uint16_t *x, const uint16_t
                 }
             }
             if (slot < 0) continue;
-            cstate = 3u;
+            cstate = 4u;
             s.slots[slot].active = 1;
             s.slots[slot].contactId = fingerId[i];
         }
         s.slots[slot].x = fx[i];
         s.slots[slot].y = fy[i];
-        packContact(report + 4 + 9 * nrecords, fx[i], fy[i], cstate, 10u, uint8_t(slot + 1));
+        packContact(report + kFrameHeader + 9 * nrecords, fx[i], fy[i], cstate, 10u, uint8_t(slot + 1));
         nrecords++;
     }
 
@@ -166,12 +179,12 @@ inline unsigned frame(State &s, uint16_t mask, const uint16_t *x, const uint16_t
     s.fingersDown = uint8_t(activeNow);
     if (!nrecords) return 0;
     s.retiredLast = retiredMask;
-    packHeader(report, nextTs21(s, nowMs));
-    len[0] = 4u + 9u * nrecords;
+    packFrameHeader(report, nextTs21(s, nowMs));
+    len[0] = kFrameHeader + 9u * nrecords;
 
     if (hadRetired && activeNow == 0) {
-        packHeader(out[1], nextTs21(s, s.lastTs21 + 1u));
-        len[1] = 4u;
+        packFrameHeader(out[1], nextTs21(s, s.lastTs21 + 1u));
+        len[1] = kFrameHeader;
         s.retiredLast = 0;
         return 2;
     }

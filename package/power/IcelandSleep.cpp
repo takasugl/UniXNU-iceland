@@ -27,6 +27,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
+#include "../pogo/PogoWake.h"
 
 // Exact ArmCpuSleep.h layout (verified against drivers/ArmCpu/ArmCpuSleep.h).
 struct armcpu_sleep_board {
@@ -51,6 +52,9 @@ extern unsigned int processor_avail_count;
 extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));
 extern volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
 int armcpu_sleep_register(const struct armcpu_sleep_board *) __attribute__((weak_import));
+void iceland_pogo_sleep_prepare(void) __attribute__((weak_import));
+int iceland_pogo_sleep_check(void) __attribute__((weak_import));
+void iceland_pogo_sleep_restore(void) __attribute__((weak_import));
 int iceland_buttons_sleep_check(void) __attribute__((weak_import));
 bool iceland_buttons_irq_ready(void) __attribute__((weak_import));
 void iceland_buttons_get_stats(uint32_t *irqs, uint32_t *foreign, uint32_t *spurious) __attribute__((weak_import));
@@ -87,7 +91,7 @@ constexpr uint32_t kReserved[][2] = { {36u, 8u}, {74u, 1u}, {119u, 2u}, {144u, 4
 constexpr uint32_t kPowerIntid      = 32u + 746u; // INTID 778 (SPMI bus 0 -> PDC pin 1)
 constexpr IOOptionBits kWakeSource  = 0x1u;       // kIOPMWakeEventSource
 
-enum WakeSource : int { WakeNone = 0, WakePower = 1 };
+enum WakeSource : int { WakeNone = 0, WakePower = 1, WakePogo = 2 };
 
 IOMemoryMap *gTlmmMap = nullptr;
 uintptr_t gTlmmVa = 0;
@@ -105,7 +109,8 @@ uint64_t sleepNowMs() {
     return ns / 1000000ULL;
 }
 
-const uint32_t kWakeSpis[] = { kPowerIntid };
+const uint32_t kWakeSpis[] = { kPowerIntid, kPogoWakeIntid };
+bool pogoWake = false;
 
 inline bool pinUsable(uint32_t pin) {
     if (pin >= kTlmmPins) return false;
@@ -128,6 +133,7 @@ uint64_t ticksToMs(uint64_t ticks) {
 }
 
 const char *reasonName(uint32_t reason, int src) {
+    if (src == WakePogo) return "pogo input";
     if (src == WakePower) return "power key";
     if (reason == 1u) return "wake source";
     if (reason == 2u) return "timer";
@@ -138,6 +144,7 @@ const char *reasonName(uint32_t reason, int src) {
 // Runs on the boot core alone with interrupts masked while all secondary cores are in PSCI CPU_OFF.
 void sleepPrepare() {
     gWakeSource = WakeNone;
+    if (pogoWake) iceland_pogo_sleep_prepare();
     if (gTlmmPass && gTlmmVa) {
         for (uint32_t i = 0; i < kTlmmPins; ++i) {
             if (!pinUsable(i)) continue;
@@ -153,6 +160,10 @@ void sleepPrepare() {
 }
 
 int sleepShouldWake(uint32_t intid) {
+    if (pogoWake && intid == kPogoWakeIntid && iceland_pogo_sleep_check()) {
+        gWakeSource = WakePogo;
+        return 1;
+    }
     if (intid == kPowerIntid && iceland_buttons_sleep_check && iceland_buttons_sleep_check()) {
         gWakeSource = WakePower;
         return 1;
@@ -161,6 +172,7 @@ int sleepShouldWake(uint32_t intid) {
 }
 
 void sleepRestore() {
+    if (pogoWake) iceland_pogo_sleep_restore();
     if (gTlmmPass && gTlmmVa) {
         for (uint32_t i = 0; i < kTlmmPins; ++i) {
             if (pinUsable(i) && gAsleepCfg[i] != gSavedCfg[i]) {
@@ -174,12 +186,12 @@ void sleepRestore() {
     }
 }
 
-const armcpu_sleep_board gBoard = {
+armcpu_sleep_board gBoard = {
     sleepPrepare,
     sleepShouldWake,
     sleepRestore,
     kWakeSpis,
-    (uint32_t)(sizeof(kWakeSpis) / sizeof(kWakeSpis[0])),
+    1u,
     nullptr,
     0u,
 };
@@ -229,8 +241,8 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         break;
     }
     case kIOMessageSystemWillPowerOn:
-        if (root && gWakeSource == WakePower) {
-            root->claimSystemWakeEvent(root, kWakeSource, "iceland power key");
+        if (root && (gWakeSource == WakePower || gWakeSource == WakePogo)) {
+            root->claimSystemWakeEvent(root, kWakeSource, gWakeSource == WakePogo ? "iceland pogo" : "iceland power key");
         }
         break;
     case kIOMessageSystemHasPoweredOn: {
@@ -251,8 +263,8 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                               st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase,
                               btnIrqs, btnForeign, btnSpurious);
         }
-        if (root && gWakeSource == WakePower) {
-            root->requestUserActive(root, "iceland power key");
+        if (root && (gWakeSource == WakePower || gWakeSource == WakePogo)) {
+            root->requestUserActive(root, gWakeSource == WakePogo ? "iceland pogo" : "iceland power key");
         }
         if (iceland_wifi_net_sleep) iceland_wifi_net_sleep(false);
         if (iceland_backlight_sleep) iceland_backlight_sleep(false);
@@ -299,6 +311,10 @@ void sleepInitThread(void *, wait_result_t) {
         return;
     }
 
+    unsigned pogoRequested = 0;
+    pogoWake = PE_parse_boot_argn("pogo-w",&pogoRequested,sizeof(pogoRequested)) && pogoRequested == 1u &&
+        iceland_pogo_sleep_prepare && iceland_pogo_sleep_check && iceland_pogo_sleep_restore;
+    gBoard.wake_spi_count = pogoWake ? 2u : 1u;
     int rc = -1;
     for (unsigned tries = 0; tries <= 240u; ++tries) {
         rc = armcpu_sleep_register(&gBoard);
@@ -362,7 +378,7 @@ extern "C" void iceland_sleep_exit_dark_charge(const char *reason) {
     if (iceland_backlight_clamshell_dark) iceland_backlight_clamshell_dark(false);
     if (iceland_touch_sleep) iceland_touch_sleep(false);
     if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
-        root->requestUserActive(root, "iceland power key");
+        root->requestUserActive(root, gWakeSource == WakePogo ? "iceland pogo" : "iceland power key");
     }
     iceland_power_log("[sleep] exited SuperVOOC screen-off standby (%s)\n", reason ? reason : "wake");
 }

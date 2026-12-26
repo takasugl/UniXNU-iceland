@@ -6,6 +6,9 @@
 // Built-In, DisplayIntegrated, PrimaryUsagePage=0x0d, PrimaryUsage=4, displayUUID, kUSBContainerID.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/hid/IOHIDDevice.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSNumber.h>
@@ -20,12 +23,39 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+extern "C" void iceland_mtp_static_init(void) __asm__("__GLOBAL__sub_I_IcelandMtpDevice.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *iceland_mtp_allocate(void);
+extern "C" bool iceland_mtp_active(void);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 namespace {
+IOHIDDevice *keyboardDevice = nullptr;
+
+IOReturn submitPogo(OSObject *owner, void *data, void *, void *, void *) {
+    auto *device = static_cast<IOHIDDevice *>(owner);
+    if (device->isInactive()) return kIOReturnOffline;
+    auto *buffer = IOBufferMemoryDescriptor::withBytes(data, static_cast<uint8_t *>(data)[0] == 2 ? 2 : 6, kIODirectionNone);
+    if (!buffer) return kIOReturnNoMemory;
+    const IOReturn result = device->handleReport(buffer, kIOHIDReportTypeInput, 0);
+    buffer->release();
+    return result;
+}
+
+IOReturn submitKeys(OSObject *owner, void *data, void *, void *, void *) {
+    auto *device = static_cast<IOHIDDevice *>(owner);
+    if (device->isInactive()) return kIOReturnOffline;
+    uint8_t report[9] = {1};
+    memcpy(report + 1, data, 8);
+    IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+    if (!buffer) return kIOReturnNoMemory;
+    const IOReturn result = device->handleReport(buffer, kIOHIDReportTypeInput, 0);
+    buffer->release();
+    return result;
+}
+
 static IORegistryEntry *findEventDriver(IORegistryEntry *parent, unsigned depth) {
     if (!parent || !depth) return nullptr;
     OSIterator *it = parent->getChildIterator(gIOServicePlane);
@@ -109,6 +139,25 @@ static void digitizerPairGuard(void *context, wait_result_t) {
 }  // namespace
 
 extern "C" {
+int iceland_pogo_pointer(const uint8_t *report) {
+    IOHIDDevice *device = __atomic_load_n(&keyboardDevice, __ATOMIC_ACQUIRE);
+    IOWorkLoop *loop = device ? device->getWorkLoop() : nullptr;
+    if (!loop) return kIOReturnNotReady;
+    return loop->runAction(submitPogo, device, const_cast<uint8_t *>(report));
+}
+
+int iceland_pogo_consumer(uint8_t bits) {
+    uint8_t report[2] = {2, bits};
+    return iceland_pogo_pointer(report);
+}
+
+int iceland_pogo_report(const uint8_t *keys) {
+    IOHIDDevice *device = __atomic_load_n(&keyboardDevice, __ATOMIC_ACQUIRE);
+    IOWorkLoop *loop = device ? device->getWorkLoop() : nullptr;
+    if (!loop) return kIOReturnNotReady;
+    return loop->runAction(submitKeys, device, const_cast<uint8_t *>(keys));
+}
+
 volatile uint32_t native_hid_stage = 0;
 volatile int native_hid_load_status = -1;
 volatile int native_hid_input_meta_status = -1;
@@ -142,12 +191,17 @@ void hidWorker(void *, wait_result_t) {
     native_hid_stage = 1;
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     int drvRc = -1;
+    int mtRc = -1, topRc = -1;
     if (native_hid_load_status == KERN_SUCCESS) {
         drvRc = (int)OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
                                                     true, false, kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
+        mtRc = (int)OSKext::loadKextWithIdentifier("com.apple.driver.AppleMultitouchDriver",
+                                                   true, false, kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
+        topRc = (int)OSKext::loadKextWithIdentifier("com.apple.driver.AppleTopCaseHIDEventDriver",
+                                                    true, false, kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
     }
-    iceland_power_log("iceland-hid: IOHIDFamily=0x%x IOHIDEventDriver=0x%x\n",
-                      (unsigned)native_hid_load_status, (unsigned)drvRc);
+    iceland_power_log("iceland-hid: IOHIDFamily=0x%x IOHIDEventDriver=0x%x AppleMultitouch=0x%x TopCase=0x%x\n",
+                      (unsigned)native_hid_load_status, (unsigned)drvRc, (unsigned)mtRc, (unsigned)topRc);
     if (native_hid_load_status != KERN_SUCCESS) {
         thread_terminate(current_thread());
         return;
@@ -159,6 +213,10 @@ void hidWorker(void *, wait_result_t) {
         return;
     }
     native_hid_static_init();
+    // Like NativeHidInput, IcelandMtpDevice is a late IOHIDDevice subclass:
+    // its static initializer was removed from __mod_init_func and must run
+    // here after IOHIDFamily is loaded so its meta class and vtable are ready.
+    iceland_mtp_static_init();
     native_hid_input_meta_status = OSMetaClass::postModLoad(handle);
     if (native_hid_input_meta_status != 0) {
         iceland_power_log("iceland-hid: postModLoad failed status=0x%x\n", (unsigned)native_hid_input_meta_status);
@@ -186,6 +244,7 @@ void hidWorker(void *, wait_result_t) {
         started = device->init() && device->attach(parent) && device->start(parent);
         if (started) {
             device->registerService();
+            __atomic_store_n(&keyboardDevice, static_cast<IOHIDDevice *>(device), __ATOMIC_RELEASE);
             thread_t guard = nullptr;
             if (kernel_thread_start(digitizerPairGuard, device, &guard) == KERN_SUCCESS) {
                 thread_deallocate(guard);
@@ -197,6 +256,27 @@ void hidWorker(void *, wait_result_t) {
     }
     iceland_power_log("iceland-hid: NativeHidInput(combined) started=%u parent=%s\n",
                       started ? 1u : 0u, resource ? "IOHIDResource" : "IOResources");
+
+    // The Apple HID bridge on 26C5035r can register successfully but
+    // leave both surface bounds at zero. Do not suppress the wheel path
+    // based on registration alone. Retain native MT for opt-in testing.
+    unsigned useNative = 1;
+    PE_parse_boot_argn("pogo-native-mt", &useNative, sizeof useNative);
+    bool mtpStarted = false;
+    if (started && useNative == 1u) {
+        IOService *mtp = iceland_mtp_allocate();
+        if (mtp) {
+            mtpStarted = mtp->init() && mtp->attach(parent) && mtp->start(parent);
+            if (mtpStarted) {
+                mtp->registerService();
+            } else {
+                mtp->detach(parent);
+                OSSafeReleaseNULL(mtp);
+            }
+        }
+    }
+    iceland_power_log("iceland-hid: IcelandMtpDevice(MTCompactV7 trackpad) started=%u active=%u\n",
+                      mtpStarted ? 1u : 0u, iceland_mtp_active() ? 1u : 0u);
 
     unsigned split = 0, touchHid = 0;
     PE_parse_boot_argn("touch-split", &split, sizeof split);
