@@ -27,3 +27,20 @@ struct PogoLamp {
         due = now + (blank ? 24 : 400);
     }
 };
+
+// Awake handoff is a bounded, worker-only handshake. An old ACK cannot
+// disarm a new attempt. Never hold up input or power-cycle a dock on timeout.
+struct PogoResume {
+    uint64_t due=0, until=0;
+    unsigned sent=0, baseline=0;
+    bool waiting=false;
+    void start(uint64_t now) {
+        due=now+15; until=now+550; sent=0; waiting=true;
+    }
+    bool request(uint64_t now, unsigned acks, bool blocked, bool idle) {
+        if (blocked || now>=until || (sent && acks!=baseline)) waiting=false;
+        if (!waiting || sent>=3 || now<due || !idle) return false;
+        baseline=acks; ++sent; due=now+150;
+        return true;
+    }
+};

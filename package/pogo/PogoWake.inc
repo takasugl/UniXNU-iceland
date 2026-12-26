@@ -4,6 +4,14 @@
 // during polling, with M/S gated at the UART. Touch neither DMA gate.
 constexpr uint32_t kWakeMaster=0x614, kWakeSecondary=0x644, kWakeGate=0xe1c;
 constexpr uint32_t kWakeMS=12u, kWakeLast=1u<<27, kWakeSecondaryFlag=1u<<31;
+// Linux qcom_geni_serial_start_rx_fifo: service both long bursts and short tails.
+// The attached UART already sets RX_WATERMARK=2 words. Never retune the port.
+constexpr uint32_t kWakeRxIrqs=kWakeLast|(1u<<26);
+enum class WakePhase { Before, Interrupt, Restore };
+static struct {
+    uint32_t before, irqs, bytes, status, errors, late;
+    PogoWakeFilter::Reports reports;
+} wakeStats; // boot core writes while quiesced; dock worker reads after resume
 static uintptr_t wakeRx;
 static uint32_t wakeOriginalMS, wakeState, wakeHeld, wakeResume;
 static uint64_t wakeLastInput[3]; // worker only, one timestamp per report family
@@ -152,10 +160,15 @@ bool suppressWakeReport(unsigned cmd, const uint8_t *payload, unsigned length) {
 
 // Boot core only, interrupts masked. A bounded drain also serves to drop
 // pre-sleep input and absorb any release coalesced with the waking report.
-bool consumeWakeRx() {
+bool consumeWakeRx(WakePhase phase=WakePhase::Interrupt) {
     const uintptr_t base=sleepingRx.base;
     if (!base || (pogoWakeStatus()&kWakeFault)) return false;
     const uint32_t irq=rd32(base,kGeniSIrqSt);
+    // Acknowledge the snapshot before FIFO reads. A second LAST that arrives
+    // while draining must stay pending, even if it uses the very same bit.
+    if (irq) wr32(base,kGeniSIrqClr,irq);
+    wr32(base,kGeniMIrqClr,kWakeSecondaryFlag);
+    if (phase==WakePhase::Interrupt) { ++wakeStats.irqs; wakeStats.status |= irq; }
     const uint32_t fifo=rd32(base,kGeniRxFifoSt);
     unsigned words=fifo&0x01ffffffu;
     const uint32_t tail=(fifo&(1u<<31)) ? ((fifo>>28)&7u) : 0;
@@ -164,9 +177,19 @@ bool consumeWakeRx() {
         wakeMark(kWakeFault|kWakeFifoError);
         return false;
     }
-    const bool corrupt=(irq & ((15u<<9)|(3u<<24)))!=0;
+    // Include line/overflow errors raised between the IRQ and FIFO snapshots.
+    const uint32_t errors=(irq | rd32(base,kGeniSIrqSt)) & ((15u<<9)|(3u<<24));
+    const bool corrupt=errors!=0;
     if (corrupt) sleepingRx.filter.sync=sleepingRx.filter.used=0;
-    if (words) wakeMark(kWakeBytes);
+    const uint32_t bytes=words*4u-(words && tail ? 4u-tail : 0u);
+    if (phase==WakePhase::Before) wakeStats.before+=bytes;
+    else if (phase==WakePhase::Restore) wakeStats.late+=bytes;
+    else {
+        if (words) wakeMark(kWakeBytes);
+        wakeStats.bytes+=bytes;
+        wakeStats.errors+=corrupt;
+        wakeStats.status|=errors;
+    }
     bool input=false;
     while (words) {
         --words;
@@ -176,9 +199,7 @@ bool consumeWakeRx() {
         for (unsigned i=0;i<count;++i)
             if (sleepingRx.filter.byte(uint8_t(word>>(8*i)),crc16)) input=true;
     }
-    if (irq) wr32(base,kGeniSIrqClr,irq);
-    wr32(base,kGeniMIrqClr,kWakeSecondaryFlag);
-    if (input) wakeMark(kWakeAccepted);
+    if (input && phase==WakePhase::Interrupt) wakeMark(kWakeAccepted);
     return input;
 }
 
@@ -187,7 +208,9 @@ void restoreWakeRx() {
     if (!base) return;
     const bool closed=setWakeGate(base,0);
     if (pogoWakeStatus()&kWakeArmed) {
-        if (closed) (void)consumeWakeRx();
+        // Preserve the in-sleep report counts before swallowing a late release.
+        wakeStats.reports=sleepingRx.filter.reports;
+        if (closed) (void)consumeWakeRx(WakePhase::Restore);
         __atomic_store_n(&wakeHeld,sleepingRx.filter.held,__ATOMIC_RELEASE);
     }
     if (closed) {
@@ -206,6 +229,7 @@ void restoreWakeRx() {
 
 void prepareWakeRx() {
     if (sleepingRx.base) return;
+    wakeStats={};
     __atomic_fetch_and(&wakeState,~(kWakeArmed|kWakeBytes|kWakeAccepted),__ATOMIC_ACQ_REL);
     if (!(pogoWakeStatus()&kWakeReady)) return;
     const uintptr_t base=__atomic_load_n(&wakeRx,__ATOMIC_ACQUIRE);
@@ -213,7 +237,7 @@ void prepareWakeRx() {
     sleepingRx.base=base;
     sleepingRx.master=rd32(base,kWakeMaster);
     sleepingRx.secondary=rd32(base,kWakeSecondary);
-    (void)consumeWakeRx();
+    (void)consumeWakeRx(WakePhase::Before);
     __atomic_fetch_and(&wakeState,~(kWakeBytes|kWakeAccepted),__ATOMIC_ACQ_REL);
     sleepingRx.filter={};
     if (pogoWakeStatus()&kWakeFault) {
@@ -222,8 +246,8 @@ void prepareWakeRx() {
     }
     sleepingRx.filter.held=__atomic_load_n(&wakeHeld,__ATOMIC_ACQUIRE);
     wr32(base,kWakeMaster,kWakeSecondaryFlag);
-    wr32(base,kWakeSecondary,kWakeLast);
-    if (rd32(base,kWakeMaster)!=kWakeSecondaryFlag || rd32(base,kWakeSecondary)!=kWakeLast ||
+    wr32(base,kWakeSecondary,kWakeRxIrqs);
+    if (rd32(base,kWakeMaster)!=kWakeSecondaryFlag || rd32(base,kWakeSecondary)!=kWakeRxIrqs ||
         !setWakeGate(base,kWakeMS)) {
         wakeMark(kWakeFault|kWakeConfigError);
         restoreWakeRx();

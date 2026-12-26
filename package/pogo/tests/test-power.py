@@ -5,10 +5,14 @@ import subprocess, tempfile
 from pathlib import Path
 script=Path(__file__).resolve()
 pkg=script.parents[2]
+lamp=pkg
+assert 'beginLidSuspend(root);' in (pkg/'power/IcelandSleep.cpp').read_text()
 src=r'''
 #include <cassert>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <initializer_list>
 #include "power/IcelandLid.h"
 #include "pogo/PogoLamp.h"
@@ -28,11 +32,135 @@ int armcpu_spi_attach(unsigned id,bool edge,void (*)(void *),void *,uint32_t *fl
 }
 int armcpu_spi_mask(unsigned id,bool disable) { assert(id==240); masked=disable; return 0; }
 bool iceland_lid_closed();
+enum { WakeNone=0, WakePower=1, WakePogo=2, WakeLid=3 };
+int gWakeSource=WakeNone;
+constexpr auto kAppleClamshellCausesSleepKey="AppleClamshellCausesSleep";
+constexpr auto kRootDomainSleepReasonKey="Last Sleep Reason";
+constexpr auto kIOPMClamshellSleepKey="Clamshell Sleep";
+constexpr unsigned kIOPMClamshellOpened=1024, kIOPMClamshellClosed=16, kIOPMEnableClamshell=128;
+constexpr bool kOSBooleanFalse=false;
+struct OSString {
+    const char *title;
+    bool isEqualTo(const char *s) { return !strcmp(s,title); }
+};
+using OSObject=OSString;
+#define OSDynamicCast(T,o) static_cast<T *>(o)
+#define OSSafeReleaseNULL(o) do { (o)=nullptr; } while(0)
+uint64_t nowMs;
+uint64_t sleepNowMs() { return nowMs; }
+bool iceland_buttons_irq_ready() { return true; }
+void iceland_sleep_exit_dark_charge(const char *) {}
+unsigned iceland_pogo_power_status() { return 0; }
+struct IOPMrootDomain {
+    unsigned closed=0, requests=0, enables=0, active=0, tickles=0, samples=0, flags=0;
+    bool powerd=false, external=false, sleep=true;
+    OSString reason{"Software Sleep"};
+    OSObject *copyProperty(const char *s) { assert(!strcmp(s,kRootDomainSleepReasonKey)); return &reason; }
+    bool getProperty(const char *s) { assert(!strcmp(s,kAppleClamshellCausesSleepKey)); return sleep; }
+    void setProperty(const char *s,unsigned v,unsigned) { if (!strcmp(s,"OPDLidStatus")) flags=v; }
+    void requestUserActive(IOPMrootDomain *, const char *) { ++active; }
+    void receivePowerNotification(unsigned msg) {
+        if (msg==kIOPMEnableClamshell) ++enables;
+        else if (msg==kIOPMClamshellOpened) ++samples;
+        else if (msg==(kIOPMClamshellOpened|65536u)) ++tickles;
+        else { assert(msg==kIOPMClamshellClosed); ++closed; if (!powerd && !external) ++requests; }
+        sleep=!powerd && !external;
+    }
+} pm;
+struct IOService { static IOPMrootDomain *getPMRootDomain(){return &pm;} };
+struct Done {};
+std::function<void()> onPoll;
+void IOSleep(unsigned ms) {
+    nowMs+=ms;
+    assert(nowMs<120000);
+    onPoll();
+}
 '''
-src+=(pkg/'power/IcelandLid.inc').read_text().split('// Normal kernel thread only.')[0]
+src+=(pkg/'power/IcelandLid.inc').read_text()
 src+=r'''
 bool iceland_lid_closed() { return lidState==L::Closed; }
+void openedAfterSleep(bool tail) {
+    lidArm();
+    assert(lidArmed && lidWasClosed);
+    *lidReg(4)=1; *lidReg(12)=1;
+    assert(lidWakeEdge());
+    gWakeSource=WakeLid;
+    lidLastWake=(++lidEntries<<8)|19u;
+    lidDisarm();
+    lidResume=1;
+    if (tail) lidUnexpected(nullptr);
+    assert(!masked && lidHealthy());
+    processBoardResume(&pm);
+    lidSuspending=0;
+}
+void resetBoard() {
+    pm={}; masked=false; gWakeSource=WakeNone;
+    lidEntries=1; lidLastWake=273;
+    nowMs=lidState=lidFault=lidSuspending=lidResume=lidReject=lidTail=lidTailCount=0;
+    *lidReg(4)=1; *lidReg(8)=gSavedCfg[L::pin]; *lidReg(12)=0;
+}
+void workerTest(bool early, bool cancelled, bool block, bool external, bool tail, bool immediate) {
+    resetBoard();
+    int phase=0;
+    uint64_t resumed=0;
+    onPoll=[&]{
+        if (!phase && lidState==L::Open) {
+            assert(pm.enables==1 && pm.samples==1 && !pm.tickles);
+            *lidReg(4)=0; phase=1;
+        } else if (phase==1 && pm.closed) {
+            assert(pm.requests==1 && lidState==L::Closed);
+            pm.reason.title=kIOPMClamshellSleepKey;
+            beginLidSuspend(&pm);
+            if (early) *lidReg(4)=1;
+            phase=2;
+        } else if (phase==2) {
+            if (early && lidState!=L::Open) return;
+            if (early) assert(pm.tickles==1 && pm.active==1 && nowMs<1000);
+            if (!early && nowMs<30000) return;
+            if (cancelled) {
+                assert(early); lidSuspending=0;
+            } else {
+                pm.powerd=true;
+                openedAfterSleep(tail);
+                assert(lidLastWake==531 && lidTailCount==unsigned(tail));
+                assert(!pm.sleep && !iceland_lid_closed());
+            }
+            pm.powerd=block; pm.external=external;
+            if (block || external) pm.sleep=false;
+            resumed=nowMs;
+            phase=3;
+        } else if (phase==3 && nowMs-resumed>(immediate ? 100u : 7000u)) {
+            assert(!lidTail && pm.enables==1 && pm.flags==117);
+            if (!immediate) assert(pm.sleep==(!block && !external));
+            assert(pm.samples==((!immediate && (!cancelled || block || external))?2u:1u));
+            assert(pm.tickles==1u+unsigned(early && !cancelled) && pm.active==pm.tickles);
+            *lidReg(4)=0; phase=4;
+        } else if (phase==4 && pm.closed==2) {
+            assert(pm.flags==122 && iceland_lid_closed());
+            assert(pm.requests==((block || external)?1u:2u));
+            if (!block && !external) {
+                beginLidSuspend(&pm); openedAfterSleep(true);
+                assert(!iceland_lid_closed() && !masked);
+            }
+            throw Done{};
+        }
+    };
+    try { lidWorker(); assert(false); } catch (Done&) {}
+    onPoll=nullptr;
+}
 int main() {
+    PogoResume hello;
+    hello.start(10);
+    assert(!hello.request(24,1,false,true) && !hello.request(25,1,false,false));
+    assert(hello.request(26,2,false,true));
+    assert(!hello.request(176,3,false,true) && !hello.waiting);
+    hello.start(200);
+    for(unsigned i=0;i<3;i++) assert(hello.request(215+150*i,3,false,true));
+    assert(!hello.request(700,3,false,true) && !hello.request(760,3,false,true));
+    hello.start(800);
+    assert(!hello.request(900,3,true,true) && !hello.request(920,3,false,true));
+    puts("PASS dock resume, reply, retry budget, busy bus and interrupted handshake");
+
     assert(L::input(0) && L::input(0x1800) && !L::input(0x800));
     assert(!L::input(0x200) && !L::input(4) && !L::input(~0u));
     for (unsigned i=0;i<65536;i++) {
@@ -82,6 +210,34 @@ int main() {
         *lidReg(12)=1; assert(lidWakeEdge()); lidDisarm();
     }
     lidUnexpected(nullptr); assert(masked && !lidHealthy()); lidArm(); assert(!lidArmed);
+    for (bool tail:{false,true}) for (bool early:{false,true})
+    for (bool cancelled:{false,true}) for (bool block:{false,true}) for (bool external:{false,true}) {
+        if (cancelled && !early) continue;
+        for (bool immediate:{false,true}) workerTest(early,cancelled,block,external,tail,immediate);
+    }
+    resetBoard();
+    for(unsigned i=0;i<1000;++i) {
+        lidState=L::Closed; *lidReg(4)=0; beginLidSuspend(&pm);
+        openedAfterSleep(true);
+        assert(lidState==L::Open && !lidTail && lidTailCount==i+1 && !masked);
+    }
+    lidUnexpected(nullptr); assert(masked && lidFault==1);
+    for(unsigned i=0;i<4;++i) {
+        resetBoard(); lidState=L::Closed; beginLidSuspend(&pm); openedAfterSleep(false);
+        assert(lidTail);
+        if (i==0) *lidReg(12)=1;          // still asserted
+        if (i==1) *lidReg(8)=old|1;       // GPIO IRQ enabled
+        if (i==2) lidFault=2;             // restore fault
+        if (i==3) { gWakeSource=WakePower; lidArm(); assert(!lidTail); lidDisarm(); assert(!lidTail); }
+        lidUnexpected(nullptr);
+        assert(masked && !lidHealthy() && lidFault==(i==2 ? 2u : 1u));
+    }
+    resetBoard();
+    lidState=L::Open; pm.reason.title=kIOPMClamshellSleepKey;
+    beginLidSuspend(&pm); openedAfterSleep(true); // opened before SystemWillSleep callback
+    pm.reason.title="Software Sleep"; beginLidSuspend(&pm); lidArm();
+    assert(lidArmed && !lidWasClosed && !lidTail); // manual sleep must not wake with an open lid
+    puts("PASS 1000 single pending IRQs, 48 worker tests incl. rapid reopen, immediate/delayed second close, vetoes, manual sleep and fault containment.");
     for(unsigned saved:{0,25,50,75,100}) {
         PogoLamp lamp;
         lamp.update(1,0,false,saved,0,0,0);
@@ -105,5 +261,5 @@ with tempfile.TemporaryDirectory() as d:
     exe=Path(d)/'policy'
     subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-pointer-bool-conversion',
       '-Wno-unused-variable','-fsanitize=address,undefined','-fno-sanitize-recover=all','-O1',
-      '-I',pkg,'-x','c++','-','-o',exe],input=src,text=True,check=True)
+      '-I',pkg,'-I',lamp,'-x','c++','-','-o',exe],input=src,text=True,check=True)
     subprocess.run([exe],check=True)

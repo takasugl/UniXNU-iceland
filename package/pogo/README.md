@@ -17,6 +17,14 @@ platform-sleep=1 buttons=1 backlight=1 pogo-kbd=4 pogo-w=1
 - BU52053NVX 霍尔信号使用低有效 GPIO98。检测到稳定开盖、电源键可用且 TLMM 汇总中断 INTID 240 可独占后，才将合盖事件提交给 macOS 电源管理。保持系统的锁屏与供电策略。开盖时先更新盖子状态，再请求用户唤醒。不会绕过登录验证。
 - 不改引脚复用、稳压器或 PDC。若检测到冲突或回读失败，会停止启用自动合盖。请保留机身电源键唤醒。
 
+## plus36 唤醒与重连
+
+plus35 实机已观察到合盖休眠、开盖唤醒和睡眠时键盘灭灯。首次开盖后曾出现盖子中断被隔离、触控板须重新吸附，以及菜单休眠后按键无法唤醒。仅凭旧计数无法区分键盘没有发送与中断未送达。
+
+- 串口同时启用 RX WATERMARK 和 LAST，在读取 FIFO 前确认当前中断，避免漏掉读取过程中到来的下一包。先前积压和恢复时读到的字节分开计数。
+- 开盖唤醒后只容许一次符合 GPIO98 恢复条件的尾中断。来源不符、引脚状态异常或再次触发仍隔离此路径。若系统仍在准备休眠，保持对开盖的检测。唤醒后按需重新上报开盖状态一次。
+- 恢复时释放旧按键及触点，保留用户选择的触控板开关。串口工作线程只在输入空闲时重发唤醒通知，收到确认或超过 550 毫秒即停止，最多尝试三次。诊断不记录键值和坐标。
+
 ## 主机测试与实机验收
 
 在仓库根目录使用 Python 3 和支持 AddressSanitizer、UndefinedBehaviorSanitizer 的 clang++ 执行。
@@ -29,7 +37,7 @@ python3 package/pogo/tests/test-wake.py
 模拟覆盖开合、防抖、恢复、亮度档位、串口中断、无效包和唤醒键过滤。尚需在真机检查电气状态、休眠功耗、锁屏和连续唤醒。先确认开盖时状态正常，再测试菜单休眠、按键唤醒、合盖与开盖，至少两轮。开盖后检查键盘亮度、首键有无误输入以及触控板滚动。
 
 ```sh
-ioreg -r -n IOPMrootDomain -d 1 -l | grep -E 'OPDLid|OPDPogoPower|OPDLastWake|AppleClamshell'
+ioreg -r -n IOPMrootDomain -d 1 -l | grep -E 'OPDLid|OPDPogo|OPDLastWake|AppleClamshell'
 ```
 
 | 字段 | 含义 |
@@ -39,3 +47,8 @@ ioreg -r -n IOPMrootDomain -d 1 -l | grep -E 'OPDLid|OPDPogoPower|OPDLastWake|Ap
 | OPDLidReject | 0 无拒绝，1 平台或引脚不可用，2 已占用或锁存，3 路由回读失败，4 中断注册失败，5 GIC 回读失败。0x100 加引脚号表示其他 AP 中断占用 |
 | OPDPogoPower | 位 0 唤醒可用，1 故障，4 上次已布防，5 有收包，6 有有效输入，12 线程在线。位 16–22 为最近发送的亮度，23 表示发送完成，高字节为超时次数 |
 | OPDLastWake | 低四位为来源，1 电源键，2 键盘或触控板，3 开盖。位 4 表示上轮盖子唤醒已布防。右移 8 位为平台休眠恢复次数 |
+| OPDLidTailCount | 符合条件的开盖尾中断累计次数 |
+| OPDPogoBeforeBytes / IRQBytes / RestoreBytes | 休眠布防前、休眠中断内、恢复阶段各自接收的字节数 |
+| OPDPogoIRQs / IRQMask / ErrorBatches | 串口唤醒中断次数、观察到的状态位和错误批次 |
+| OPDPogoValid / Invalid / Heartbeats / Presses | 休眠期间的有效帧、无效帧、心跳和有效输入统计 |
+| OPDPogoResume | 高 16 位为恢复握手轮数，位 8–15 为本轮成功发送次数。位 0–4 依次表示收到确认、收到心跳、收到触控帧、指针已接受输入、用户禁用触控板 |

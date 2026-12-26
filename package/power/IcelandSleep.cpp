@@ -23,6 +23,8 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSString.h>
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
@@ -250,7 +252,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
     }
     case kIOMessageSystemWillSleep: {
         gWakeSource = WakeNone;
-        __atomic_store_n(&lidSuspending,1u,__ATOMIC_RELEASE);
+        beginLidSuspend(root);
         if (iceland_pogo_power_sleep) iceland_pogo_power_sleep(true);
         iceland_sleep_stats[6] = iceland_sleep_stats[6] + 1;
         const bool pwrArmed = iceland_buttons_irq_ready && iceland_buttons_irq_ready();

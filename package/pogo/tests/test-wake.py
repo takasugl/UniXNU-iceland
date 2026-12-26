@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Exercise the plus35 sleep-only pogo code against a host-side GENI/GIC model."""
+"""Exercise the plus36 sleep-only pogo code against a host-side GENI/GIC model."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -27,6 +27,7 @@ struct Model {
     uint32_t regs[1024]={}, tail=0, flags=0xa003, blocked=0, badFifo=0;
     std::deque<uint32_t> fifo;
     void (*handler)(void*)=nullptr;
+    void (*afterLastPop)()=nullptr;
     unsigned attachCalls=0, maskCalls=0, writes=0, openings=0, request=1;
     bool enabled=false, reject=false, unmaskFail=false;
 } hw;
@@ -41,6 +42,11 @@ uint32_t rd32(uintptr_t base,uint32_t off) {
         assert(!hw.fifo.empty());
         auto word=hw.fifo.front();
         hw.fifo.pop_front();
+        if (hw.fifo.empty() && hw.afterLastPop) {
+            auto fn=hw.afterLastPop;
+            hw.afterLastPop=nullptr;
+            fn();
+        }
         return word;
     }
     return hw.regs[off/4];
@@ -54,7 +60,7 @@ void wr32(uintptr_t base,uint32_t off,uint32_t value) {
     if (off==0xe1c) {
         assert((value&~12u)==(hw.regs[off/4]&~12u));
         if ((value&12u) && hw.enabled) {
-            assert(rd32(base,0x614)==(1u<<31) && rd32(base,0x644)==(1u<<27));
+            assert(rd32(base,0x614)==(1u<<31) && rd32(base,0x644)==((1u<<27)|(1u<<26)));
             ++hw.openings;
         }
     }
@@ -266,13 +272,59 @@ void faults() {
     unpublishRxForSleep(); publishRxForSleep(uart); arm(); restoreWakeRx();
     assert(hw.attachCalls==1);
 }
+void wakesInBursts() {
+    const auto space=packet(1,{0,0,0x2c,0,0,0,0,0});
+    reset(); publishRxForSleep(uart);
+    queue(space); arm(); // a stale key cannot wake and never enters the IRQ counters
+    assert(wakeStats.before==space.size() && !wakeStats.irqs && !wakeStats.bytes);
+    assert(!inject(heartbeat));
+    // A second LAST asserted as the first frame was being drained.
+    queue(heartbeat);
+    hw.afterLastPop=[](){queue(keyDown);};
+    assert(!consumeWakeRx());
+    assert((rd32(uart,kGeniSIrqSt)&kWakeLast) && (rd32(uart,kGeniMIrqSt)&kWakeSecondaryFlag));
+    assert(consumeWakeRx());
+    queue(keyUp); restoreWakeRx();
+    assert(wakeStats.bytes==heartbeat.size()*2+keyDown.size() && wakeStats.irqs==3);
+    assert(wakeStats.reports.valid==3 && wakeStats.reports.heartbeat==2 &&
+           wakeStats.reports.presses==1 && !wakeStats.reports.invalid);
+    assert(wakeStats.late==keyUp.size() && !wakeHeld);
+    polled(); arm();
+    // A power-button wake only: late bytes cannot be reported as IRQ input.
+    queue(join(space,keyUp)); restoreWakeRx();
+    assert(!(pogoWakeStatus()&0x60) && !wakeStats.irqs && !wakeStats.bytes &&
+           !wakeStats.reports.valid && wakeStats.late==space.size()+keyUp.size());
+    polled(); arm();
+    // Several watermark-only interrupts followed by an RX_LAST tail.
+    for (unsigned cut=4;cut<space.size();cut+=4) {
+        queue(Bytes(space.begin(),space.begin()+cut));
+        hw.regs[kGeniSIrqSt/4]=1u<<26;
+        assert((rd32(uart,kWakeSecondary)&(1u<<26)) && !consumeWakeRx());
+        assert(inject(Bytes(space.begin()+cut,space.end())));
+        assert(!inject(keyUp));
+    }
+    assert(!inject(heartbeat));
+    auto bad=space; bad[10]^=1;
+    assert(!inject(bad));
+    for (unsigned bit:{9u,10u,11u,12u,24u,25u}) {
+        hw.regs[kGeniSIrqSt/4]=1u<<bit;
+        assert(!inject(space));
+    }
+    assert(inject(space));
+    queue(keyUp); restoreWakeRx();
+    assert(wakeStats.status&1u<<26);
+    assert(wakeStats.errors==6 && wakeStats.reports.invalid==1 &&
+           wakeStats.reports.heartbeat==1 && wakeStats.reports.presses==7);
+    assert(!wakeHeld);
+}
 int main() {
+    wakesInBursts();
     ownership(); reports(); faults();
-    puts("PASS plus35 pogo: exclusive attach/rollback, GIC snapshot, 5000 heartbeats, split frames, "
+    puts("PASS pogo IRQ race, phase counts, WM and LAST, FIFO errors, Space, exclusive attach/rollback, GIC snapshot, 5000 heartbeats, split frames, "
          "CRC/address/tail, key/media/touch, held wake suppression, repeated sleep, FIFO/stray faults");
 }
 """
-with tempfile.TemporaryDirectory(prefix="plus35-pogo-") as directory:
+with tempfile.TemporaryDirectory(prefix="plus36-pogo-") as directory:
     binary = Path(directory) / "test-wake"
     subprocess.run(
         ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-const-variable",

@@ -11,6 +11,8 @@ struct PogoWakeFilter {
     unsigned sync, used, size;
     // Track report families only, never forward or cache a wake keystroke.
     unsigned held;
+    // Counts only. Do not publish payloads, modifiers, key codes or coordinates.
+    struct Reports { uint32_t invalid, valid, heartbeat, presses; } reports;
     enum State { Ignore, Released, Pressed };
     static State classify(const uint8_t *p, unsigned n, unsigned cmd) {
         // The awake parser also accepts a report with an extension.
@@ -50,17 +52,23 @@ struct PogoWakeFilter {
         data[used++]=v;
         if (used==5) {
             size=10u+v;
-            if (size>sizeof(data)) { used=0; return false; }
+            if (size>sizeof(data)) { ++reports.invalid; used=0; return false; }
         }
         if (!size || used<size) return false;
         used=0;
         if (data[1]!=0xa1 || data[2]!=0xa2 || data[size-3]!=0xfe ||
             data[size-2]!=0xaa || data[size-1]!=0xaa ||
-            checksum(data,size-5)!=((uint16_t(data[size-5])<<8) | data[size-4])) return false;
+            checksum(data,size-5)!=((uint16_t(data[size-5])<<8) | data[size-4])) {
+            ++reports.invalid;
+            return false;
+        }
+        ++reports.valid;
+        if (data[3]==0x2fu && data[4]>=10u && data[5]==5u && data[6]==2u) ++reports.heartbeat;
         const State state=classify(data+5,data[4],data[3]);
         if (state==Ignore) return false;
         const unsigned mask=1u<<data[3]; // classify accepts only commands 1,2,3
         if (state==Released) { held &= ~mask; return false; }
+        ++reports.presses;
         held |= mask;
         return true;
     }

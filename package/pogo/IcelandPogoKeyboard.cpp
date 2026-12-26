@@ -15,6 +15,7 @@
 //   4 = additionally notify the attached keyboard that the host is awake.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -822,6 +823,23 @@ bool waitForRxIdle(PogoContext &ctx) {
 
 #include "PogoWake.inc"
 
+// Called only on the normal worker after RX was restored. Counts belong to
+// the last WFI interval, not queued input from either side of that interval.
+void publishPogoWakeStats() {
+    auto *root=IOService::getPMRootDomain();
+    if (!root) return;
+    root->setProperty("OPDPogoBeforeBytes",wakeStats.before,32);
+    root->setProperty("OPDPogoIRQs",wakeStats.irqs,32);
+    root->setProperty("OPDPogoIRQBytes",wakeStats.bytes,32);
+    root->setProperty("OPDPogoIRQMask",wakeStats.status,32);
+    root->setProperty("OPDPogoErrorBatches",wakeStats.errors,32);
+    root->setProperty("OPDPogoInvalid",wakeStats.reports.invalid,32);
+    root->setProperty("OPDPogoValid",wakeStats.reports.valid,32);
+    root->setProperty("OPDPogoHeartbeats",wakeStats.reports.heartbeat,32);
+    root->setProperty("OPDPogoPresses",wakeStats.reports.presses,32);
+    root->setProperty("OPDPogoRestoreBytes",wakeStats.late,32);
+}
+
 bool receiveKeyboard(PogoContext &ctx);
 
 void runKeyboard(uint32_t mode) {
@@ -977,6 +995,9 @@ bool receiveKeyboard(PogoContext &ctx) {
     uint32_t handledPlugs = 0;
     unsigned wakeAttempts = 0;
     PogoLamp lamp;
+    PogoResume resume;
+    uint32_t reopenCount=0, resumedTx=0, resumedState=~0u;
+    uint32_t touchAtResume=0, acceptedAtResume=0, ackAtResume=0, syncAtResume=0;
     bool blocked = false;
     if (mode == 4u) __atomic_store_n(&lampOnline, 1u, __ATOMIC_RELEASE);
     for (;;) {
@@ -993,8 +1014,19 @@ bool receiveKeyboard(PogoContext &ctx) {
                 sendKeys(p, up);
             }
         }
+        if (mode==4u && !inhibit && (blocked || resumed)) {
+            // Re-establish the same awake handshake used at physical
+            // attachment. Drop contact history but retain the user's toggle.
+            p.pointer.release();
+            p.pointer=PogoPointer{};
+            resume.start(nowMs());
+            ++reopenCount; resumedTx=0;
+            touchAtResume=p.touchFrames; acceptedAtResume=p.pointer.accepted;
+            ackAtResume=p.wakeAcks; syncAtResume=p.heartbeats;
+        }
         blocked = inhibit;
         if (resumed) {
+            publishPogoWakeStats();
             p.inFrame = false;
             p.length = p.expected = p.syncCount = 0;
             if (p.lastRx) p.lastRx = nowMs();
@@ -1004,7 +1036,23 @@ bool receiveKeyboard(PogoContext &ctx) {
         const uint64_t elapsed = now - start;
         if (mode == 4u && !ctx.parser.lastRx && elapsed >= 1000u && elapsed < 5000u)
             sampleRxTiming(ctx);
-        if (mode == 4u && !(__atomic_load_n(&lampRequest, __ATOMIC_ACQUIRE) & 1u) &&
+        if (mode==4u && reopenCount) {
+            const bool idle=!p.inFrame && now-p.lastRx>=3 && !p.held && !p.pointer.fingers;
+            if (resume.request(now,p.wakeAcks,blockPogoInput(),idle)) {
+                if (notifyAwake(ctx)) ++resumedTx;
+                continue;
+            }
+            // Publish changes, never key codes, coordinates or a stream of events.
+            const uint32_t flags=(reopenCount<<16) | (resumedTx<<8) |
+                (p.wakeAcks!=ackAtResume ? 1u:0u) | (p.heartbeats!=syncAtResume ? 2u:0u) |
+                (p.touchFrames!=touchAtResume ? 4u:0u) |
+                (p.pointer.accepted!=acceptedAtResume ? 8u:0u) | (p.pointerOff ? 16u:0u);
+            if (flags!=resumedState) {
+                if (auto *root=IOService::getPMRootDomain()) root->setProperty("OPDPogoResume",flags,32);
+                resumedState=flags;
+            }
+        }
+        if (mode == 4u && !blockPogoInput() &&
             ctx.parser.plugFrames > handledPlugs &&
             !ctx.parser.wakeAcks && !ctx.parser.heartbeats && wakeAttempts < 3u && now >= nextWake) {
             handledPlugs = ctx.parser.plugFrames;
