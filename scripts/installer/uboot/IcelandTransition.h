@@ -47,6 +47,27 @@ inline bool bound(const Snapshot &s, const uint8_t *nx) {
     }
     return true;
 }
+
+inline bool volumeBound(const Snapshot &s, unsigned index, const uint8_t *p) {
+    using namespace checkpoint;
+    const auto &v = s.slots[index];
+    if (!object(p, v.oid, v.xid, 13) || memcmp(p+32, "APSB", 4) || u32(p+36) != index ||
+        u64(p+40) != (index < 2 ? 18u : 2u) || u64(p+48) || u64(p+56) > 1 ||
+        u64(p+88) > blocks || u64(p+160) || u64(p+168) || u64(p+216) ||
+        memcmp(p+240, v.uuid, 16) || u64(p+264) != 1 || u16(p+964) != v.role ||
+        memcmp(p+1008, v.group, 16)) return false;
+    // The volume OMAP and extent-reference roots are physical. The file
+    // system root at +136 is virtual and must not be treated as a page.
+    for (unsigned pos = 128; pos <= 144; pos += 16) {
+        const uint64_t page = u64(p+pos);
+        if (!page) continue;
+        if (!ordinary(page) || page == u64(p+152) || page == u64(p+(pos == 128 ? 144 : 128)))
+            return false;
+        for (unsigned i = 0; i < 6; ++i)
+            if (mainPage+page == location(s, i)) return false;
+    }
+    return true;
+}
 } // namespace transition
 
 inline bool validAdvance(const Snapshot &before, const Snapshot &after) {
@@ -78,6 +99,33 @@ inline bool validAdvance(const Snapshot &before, const Snapshot &after) {
             (b.page == a.page && b.xid == before.xid+1)) return false;
     }
     return true;
+}
+
+// Read each APSB from the corresponding snapshot's slot.page. Validate
+// all four pairs before accepting a candidate. These checks do not walk
+// the volume's object trees or establish ownership of data extents.
+inline bool validVolumeAdvance(const Snapshot &before, const Snapshot &after, unsigned slot,
+                               const uint8_t *oldAP, const uint8_t *newAP, size_t bytes) {
+    using namespace checkpoint;
+    if (slot >= 4 || !oldAP || !newAP || bytes != 4096 || !validAdvance(before, after) ||
+        !transition::volumeBound(before, slot, oldAP) ||
+        !transition::volumeBound(after, slot, newAP)) return false;
+    // A reused address after multiple transactions need not mean identical
+    // content. Compare versions, never just addresses.
+    if (slot == 0 || slot == 2 || before.slots[slot].xid == after.slots[slot].xid)
+        return !memcmp(oldAP, newAP, 4096);
+    // Data/VM: retain feature words, reserve and quota, crypto state and
+    // tree types, virtual root, snapshot/revert fields, UUID, flags, format
+    // record, name, role, group and extensions. Modification records,
+    // timestamps, accounting and the two physical tree roots may change.
+    if (memcmp(oldAP+24, newAP+24, 40) || memcmp(oldAP+72, newAP+72, 16) ||
+        memcmp(oldAP+96, newAP+96, 32) || u64(oldAP+136) != u64(newAP+136) ||
+        memcmp(oldAP+152, newAP+152, 24) || memcmp(oldAP+264, newAP+264, 56) ||
+        memcmp(oldAP+704, newAP+704, 256) || memcmp(oldAP+964, newAP+964, 4096-964) ||
+        bool(u64(oldAP+128)) != bool(u64(newAP+128)) ||
+        bool(u64(oldAP+144)) != bool(u64(newAP+144))) return false;
+    return u64(newAP+176) >= u64(oldAP+176) && u64(newAP+224) >= u64(oldAP+224) &&
+           u64(newAP+232) >= u64(oldAP+232) && u32(newAP+960) >= u32(oldAP+960);
 }
 
 // Compare the two exact primary NXSBs from those frozen views as well.

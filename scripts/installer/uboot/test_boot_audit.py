@@ -30,19 +30,24 @@ def binary(folder):
 
 
 def invoke(test, installed, raw, pin, *, late=False, changes=None, fault=None):
+    with store._source(installed, store.STORE_BYTES) as (fd, _):
+        return invoke_open(test, fd, raw, pin, late=late, changes=changes, fault=fault)
+
+
+def invoke_open(test, fd, raw, pin, *, late=False, changes=None, fault=None):
     mode = 'late' if late else 'read'
     packet = struct.pack('<48sI', pin, len(raw)) + raw
     if changes is not None:
         if late or not 0 < len(changes) <= 8192 or any(len(p) != 4096 for p in changes.values()):
             raise ValueError('unsupported change set')
-        if fault not in (None, 'fail-payload', 'fail-bitmap', 'lost-data'):
+        if fault not in (None, 'fail-payload', 'fail-bitmap', 'lost-data', 'crash'):
             raise ValueError('unexpected simulated fault')
         mode = fault or 'replay'
         packet += struct.pack('<I', len(changes)) + b''.join(
             struct.pack('<Q', i) + changes[i] for i in sorted(changes))
-    with store._source(installed, store.STORE_BYTES) as (fd, _):
-        result = subprocess.run([test, str(fd), mode], pass_fds=(fd,), input=packet,
-                                stdout=subprocess.PIPE, timeout=360)
+    with tempfile.TemporaryDirectory() as work:
+        result = subprocess.run([Path(test).resolve(), str(fd), mode], pass_fds=(fd,), input=packet,
+                                cwd=work, stdout=subprocess.PIPE, timeout=600)
     return result.returncode, result.stdout.decode('ascii').strip()
 
 
@@ -84,7 +89,7 @@ class Audit(unittest.TestCase):
         changes = None if changes is None else {update.FIRST+p: data for p, data in changes.items()}
         self.assertEqual(invoke(self.test, installed, self.data, pin or self.pin, late=late,
                                 changes=changes, fault=fault),
-                         (int(expected != 'read-only audit complete'), expected))
+                         (int(expected not in ('read-only audit complete', 'local recovery complete')), expected))
 
     def test_hole_hides_physical_residue(self):
         self.audit('read-only audit complete', stale=True)
@@ -110,13 +115,51 @@ class Audit(unittest.TestCase):
         self.pages.update(cp.fixture(xid=cp.XID+1, index=2))
         self.audit('read-only audit complete')
 
-    def test_reopen_valid_changed_data(self):
+    def new_data(self):
         new = cp.fixture(cp.XID+3, index=6)
         new[300] = new.pop(cp.VOLUMES[1])
         struct.pack_into('<Q', new[cp.LEAF], 4040-16+8, 300)
         cp.seal(new[cp.LEAF])
-        self.audit('read-only audit complete', changes={
-            p: page for p, page in new.items() if self.pages.get(p) != page})
+        return {p: page for p, page in new.items() if self.pages.get(p) != page}
+
+    def test_reopen_valid_changed_data(self):
+        self.audit('read-only audit complete', changes=self.new_data())
+
+    def test_reject_same_version_vm_header_change(self):
+        changes = self.new_data()
+        vm = self.pages[cp.VOLUMES[3]].copy()
+        vm[320] ^= 1
+        changes[cp.VOLUMES[3]] = cp.seal(vm)
+        self.audit('volume', changes=changes)
+
+    def test_durable_crash_matrix(self):
+        changes = self.new_data()
+        changes[500] = b'x' * 4096
+        changes[33270] = b'y' * 4096
+        self.audit('local recovery complete', changes=changes, fault='crash')
+
+    def test_descriptor_wrap_without_allocations(self):
+        self.pages.update(cp.fixture(index=95))
+        new = cp.fixture(cp.XID+3, index=95)
+        changes = {p: page for p, page in new.items() if self.pages.get(p) != page}
+        self.audit('local recovery complete', changes=changes, fault='crash')
+
+    def test_reject_changed_input_before_child(self):
+        source = self.tmp / 'source'
+        with source.open('xb') as f:
+            f.truncate(store.STORE_BYTES)
+
+        def replace(*args):
+            source.rename(self.tmp / 'former')
+            with source.open('xb') as f:
+                f.truncate(store.STORE_BYTES)
+            return {}
+
+        with patch(__name__+'.checked_changes', side_effect=replace), \
+                patch(__name__+'.invoke_open') as child:
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                checked_trial(self.test, source, (None, None), None, None, self.data, self.pin.hex(), False)
+            child.assert_not_called()
 
     def test_replay_refuses_reused_transaction(self):
         self.audit('transition', changes={300: bytes([1])+bytes(4095)})
@@ -261,6 +304,16 @@ def checked_changes(original, updated, installed, reference, mapping, raw, pin):
         return difference(original, updated)
 
 
+def checked_trial(test, installed, compare, reference, mapping, raw, pin, crash):
+    with store._source(installed, store.STORE_BYTES) as (fd, original):
+        changes = None
+        if compare:
+            changes = checked_changes(*compare, installed, reference, mapping, raw, pin)
+        store._stable(fd, installed, original)
+        return invoke_open(test, fd, raw, bytes.fromhex(pin), changes=changes,
+                           fault='crash' if crash else None)
+
+
 def check_files():
     parser = argparse.ArgumentParser()
     parser.add_argument('--check', type=Path, required=True)
@@ -268,15 +321,16 @@ def check_files():
     parser.add_argument('--pin', required=True)
     parser.add_argument('--compare', nargs=2, type=Path, metavar=('ORIGINAL', 'UPDATED'))
     parser.add_argument('--reference', type=Path, help='rewalk file extents and free space for both endpoints')
+    parser.add_argument('--crash-test', action='store_true', help='interrupt and recover new private scratch files')
     args = parser.parse_args()
     if args.reference and not args.compare:
         parser.error('--reference requires --compare')
+    if args.crash_test and not (args.compare and args.reference):
+        parser.error('--crash-test requires both --reference and --compare')
     raw = build.read_map(args.mapping, args.pin)
     with tempfile.TemporaryDirectory() as tmp:
-        changes = None
-        if args.compare:
-            changes = checked_changes(*args.compare, args.check, args.reference, args.mapping, raw, args.pin)
-        code, stage = invoke(binary(tmp), args.check, raw, bytes.fromhex(args.pin), changes=changes)
+        code, stage = checked_trial(binary(tmp), args.check, args.compare, args.reference,
+                                    args.mapping, raw, args.pin, args.crash_test)
         print(stage)
         return code
 

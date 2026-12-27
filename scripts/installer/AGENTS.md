@@ -69,12 +69,17 @@ python3 -B uboot/test_volume_verifier.py
 python3 -B uboot/test_checkpoint.py
 python3 -B uboot/test_boot_audit.py
 python3 -B uboot/test_transition.py
+python3 -B uboot/test_write_batch.py
 python3 -B uboot/test_binding.py
 python3 -B uboot/test_media_scan.py
 python3 -B uboot/test_xnu_mounts.py
 # iceland_observed_apfs_role 仅核对设备归属。不得用它代替 iceland_verified_apfs_role。
 # 保持 begin 与 stop 串行。scan 必须在锁外进行，返回后检查是否已撤销。
 # 核对共享元数据的前后状态时，不得推断中间写入顺序或断电恢复结果。
+# Batch 的 begin、reserve、finish、seal 共用外部锁。任何写入失败均使本批失效。
+# seal 前重新读取原始事务号。逐卷执行 validVolumeAdvance 后才能进入恢复演练。
+# replay 必须使用独立的当前凭据。先预检所有目标，再依次同步内容、位图和主卷头。
+# 保留跨阶段回读和重开检查。中断测试只允许使用新建的私有副本。
 
 # 设备检查与状态转换
 # 从 App.automatic 追踪到 iceland_probe.py 和 iceland_layout.py。

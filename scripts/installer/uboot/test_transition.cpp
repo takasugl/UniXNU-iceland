@@ -133,8 +133,43 @@ static void identities() {
     }
 }
 
+static void volumeHeaders() {
+    Snapshot s = initial();
+    s.xid = 27;
+    for (auto &v : s.slots) {
+        uint8_t p[4096];
+        assert(fread(p, 1, sizeof(p), stdin) == sizeof(p));
+        v.oid = checkpoint::u64(p+8);
+        v.xid = checkpoint::u64(p+16);
+        memcpy(v.uuid, p+240, 16);
+        memcpy(v.group, p+1008, 16);
+    }
+    while (true) {
+        const int slot = getchar();
+        if (slot == EOF) break;
+        const int updated = getchar(), steps = getchar(), expected = getchar();
+        auto n = steps == 1 ? next(s) : s;
+        n.xid = s.xid+steps;
+        n.slots[1] = s.slots[1];
+        if (updated != 0) {
+            assert(updated == 1 || updated == 3);
+            n.slots[updated].xid = n.xid;
+            if (steps == 1) ++n.slots[updated].page;
+        }
+        uint8_t a[4096], b[4096];
+        assert(fread(a, 1, 4096, stdin) == 4096 && fread(b, 1, 4096, stdin) == 4096);
+        assert(!validVolumeAdvance(s, n, slot, a, b, 4095));
+        assert(!validVolumeAdvance(s, n, slot, a, b, 4097));
+        assert(!validVolumeAdvance(s, n, slot, nullptr, b, 4096));
+        assert(!validVolumeAdvance(s, n, slot, a, nullptr, 4096));
+        assert(!validVolumeAdvance(n, s, slot, b, a, 4096));
+        assert(validVolumeAdvance(s, n, slot, a, b, 4096) == bool(expected));
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (!strcmp(argv[1], "volume")) { volumeHeaders(); return 0; }
     if (!strcmp(argv[1], "container")) {
         const auto s = initial(), n = next(s);
         uint8_t one[4096], two[4096];

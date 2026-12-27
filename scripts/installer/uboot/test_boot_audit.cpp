@@ -17,6 +17,10 @@
 #include "test_sha384.h"
 #include "IcelandBootAudit.h"
 #include "IcelandBinding.h"
+#include "IcelandWriteBatch.h"
+#include "IcelandJournal.h"
+#include "test_crash.h"
+#include "test_journal.h"
 
 using namespace iceland_system;
 using iceland_audit::Result;
@@ -55,7 +59,7 @@ struct Reader {
                 return false;
             }
         } else {
-            if (!policy.permitsWrite(b-kPayload, 1)) return false;
+            if (b < kPayload+kMain || !policy.permitsWrite(b-kPayload, 1)) return false;
             if (++payloads == 2 && failPayload) {
                 stopped = true;
                 return false;
@@ -67,6 +71,36 @@ struct Reader {
     }
     bool sync() { abort(); }
 };
+
+struct Reopen {
+    const std::vector<uint8_t> &map;
+    const uint8_t (&pin)[48];
+    const iceland_volume::Snapshot &expected;
+
+    static void check(int fd, void *ctx) {
+        const auto &test = *static_cast<Reopen *>(ctx);
+        Reader fresh{};
+        fresh.fd = fd;
+        persist::Overlay overlay{};
+        Hash sha;
+        iceland_volume::Snapshot found{};
+        std::vector<uint8_t> scratch(iceland_audit::kScratch), bits((kPayload-1)*4096);
+        assert((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY &&
+               fresh.window.open(kFirst, kLast, kBlocks, kPages*4096, kIdentity) &&
+               overlay.open(fresh, kPages, kIdentity, false, bits.data()) == persist::Open::Resumed &&
+               fresh.window.resume(overlay, true, 2, 1, 1, fresh, scratch.data()) &&
+               iceland_audit::check(fresh.window, overlay, fresh, test.map.data(), test.map.size(),
+                                    test.pin, sha.stream(), scratch.data(), scratch.size(), &found)
+                   == Result::Complete && iceland_volume::sameSnapshot(test.expected, found));
+    }
+};
+
+static uint64_t number(size_t bytes) {
+    uint8_t data[8]{};
+    assert((bytes == 4 || bytes == 8) && fread(data, 1, bytes, stdin) == bytes);
+    return iceland_volume::checkpoint::u64(data);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     Reader io{};
@@ -79,8 +113,8 @@ int main(int argc, char **argv) {
     io.failBitmap = !strcmp(argv[2], "fail-bitmap");
     io.loseSecond = !strcmp(argv[2], "lost-data");
     uint8_t pin[48];
-    uint32_t size;
-    assert(fread(pin, 1, sizeof(pin), stdin) == sizeof(pin) && fread(&size, 4, 1, stdin) == 1);
+    assert(fread(pin, 1, sizeof(pin), stdin) == sizeof(pin));
+    const uint32_t size = uint32_t(number(4));
     assert(size >= 272 && size <= 240+(32u<<20));
     std::vector<uint8_t> map(size), scratch(iceland_audit::kScratch), bits((kPayload-1)*4096);
     assert(fread(map.data(), 1, size, stdin) == size);
@@ -96,27 +130,35 @@ int main(int argc, char **argv) {
     Result result = iceland_audit::check(io.window, overlay, io, map.data(), map.size(), pin,
                                         sha.stream(), scratch.data(), scratch.size(), &before);
     assert((result == Result::Complete) == (before.xid != 0));
-    if (!strcmp(argv[2], "replay") || io.failPayload || io.failBitmap || io.loseSecond) {
+    const bool crash = !strcmp(argv[2], "crash");
+    if (!strcmp(argv[2], "replay") || crash || io.failPayload || io.failBitmap || io.loseSecond) {
         if (result != Result::Complete) return 1;
         iceland_audit::Disk<Reader> view(overlay, io);
         Reader::Page oldNX, newNX;
         assert(view.single(&view, kMain, oldNX.data()));
+        Reader::Page oldAP[4], newAP;
+        for (unsigned i = 0; i < 4; ++i)
+            assert(view.single(&view, before.slots[i].page, oldAP[i].data()));
         const auto stream = sha.stream();
         iceland_audit::Pinned trusted{stream, pin};
         assert(io.policy.load(map.data(), map.size(), iceland_audit::Pinned::match, &trusted));
-        uint32_t steps;
-        assert(fread(&steps, 4, 1, stdin) == 1 && steps && steps <= 8192);
+        iceland_volume::Batch batch{};
+        assert(batch.begin(io.policy, before.xid));
+        const uint32_t steps = uint32_t(number(4));
+        assert(steps && steps <= 8192);
         uint64_t previous = 0;
         Reader::Page data;
         std::map<uint64_t, Reader::Page> expected;
         const auto initial = overlay.present;
         for (unsigned i = 0; i < steps; ++i) {
-            uint64_t page;
-            assert(fread(&page, 8, 1, stdin) == 1 && fread(data.data(), 1, 4096, stdin) == 4096);
+            const uint64_t page = number(8);
+            assert(fread(data.data(), 1, 4096, stdin) == 4096);
             if (io.failPayload || io.failBitmap) {
                 assert(view.single(&view, page, expected[page].data()));
             } else expected[page] = data;
-            if (page <= previous || !overlay.writePage(io, page, data.data())) {
+            iceland_volume::WriteTicket ticket{};
+            if (page <= previous || !batch.reserve(page, 1, ticket) ||
+                !batch.finish(ticket, overlay.writePage(io, page, data.data()))) {
                 if (io.stopped) {
                     // Only the private staging area is discarded. This test
                     // cannot roll back writes to actual persistent storage.
@@ -129,6 +171,16 @@ int main(int argc, char **argv) {
             }
             previous = page;
         }
+        // Bypass pending pages to compare the frozen base with the same
+        // inherited descriptor, not with the proposed new primary.
+        Reader::Page base;
+        if (!crash_lab::readAt(io.fd, base.data(), base.size(), (kPayload+kMain)*4096ULL) ||
+            base != oldNX) {
+            batch.reject();
+            puts("base changed");
+            return 1;
+        }
+        assert(batch.seal(iceland_volume::checkpoint::u64(base.data()+16)) == !io.stopped);
         // Drop the live presence state and reconstruct it from the original
         // file plus only those bitmap blocks actually published by commitRun.
         io.window = {};
@@ -156,9 +208,24 @@ int main(int argc, char **argv) {
                 puts("transition");
                 return 1;
             }
+            for (unsigned i = 0; i < 4; ++i) {
+                if (!view.single(&view, after.slots[i].page, newAP.data()) ||
+                    !iceland_volume::validVolumeAdvance(before, after, i, oldAP[i].data(),
+                                                       newAP.data(), newAP.size())) {
+                    puts("volume");
+                    return 1;
+                }
+            }
             fprintf(stderr, "checked transition %llu -> %llu\n",
                     (unsigned long long)before.xid, (unsigned long long)after.xid);
             fprintf(stderr, "memory-only replay pages=%u bitmap writes=%u\n", steps, io.bitmaps);
+            if (crash) {
+                assert(getchar() == EOF);
+                Reopen test{map, pin, after};
+                crash_lab::exercise(io, before, after, pin, Reopen::check, &test);
+                puts("local recovery complete");
+                return 0;
+            }
         }
     }
     assert(getchar() == EOF);
