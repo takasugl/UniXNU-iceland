@@ -208,6 +208,26 @@ python3 -B uboot/rehearse_live.py "${args[@]}" check --disk "$LOGICAL" --directo
 
 `append` 用同样的逻辑盘和私有目录，另需 `--role Data` 或 `--role VM`、`--trace` 和独立的 `--trace-sha256`。输入按顺序保存每次写入的 8 字节小端逻辑页号和 4096 字节页内容。首次实验只对全新空目录使用 `--new`，后续从标准输入读取外部保管的已确认记录。标准输出只返回候选，必须单独核验，再由调用方串行比对上一份确认值并持久提交。禁止覆盖唯一可信记录，禁止根据目录内容选择恢复点。
 
+## 首装临时区和中断复核
+
+以下代码只适用于已经独立授权并核验备份的新装事务。现有双系统、历史安装、只读向导、离线演练和旧版清除 Android 的入口都不能调用它。当前向导尚未签发统一盘写入权限。
+
+1. 在可信 Linux ARM64 构建机上运行 `uboot/build_verified_runtime.py`。它把验签和接收代码一起编译，校验来源、架构和依赖。运行时从受信启动记录取得独立摘要，只能选定一次。不得从下载目录或临时区取得期望值。
+2. `uboot/cache_target.stage_from_apple` 是本地工作进程的入口。先验证来源、授权、账户、签发者和工具，再独占新建的 300 GiB 分区。`iceland_volume_loop` 核对设备、分区表、B 槽、引导环境和隔离的挂载空间。临时区是相对于该分区起点的第 64 到 128 GiB，含起点、不含终点。格式化前读取全部 64 GiB，发现未知内容就停。不得使用旧安装路径的地址或末尾余量。
+3. 下载需单独允许。系统组装后核对检查点、盘身份和两份签名。完整物理索引不得与临时区相交。接收时先留空卷头，写完核验全部签名段。卸载并解除 loop 绑定后再验一次，才可清理已授权的空洞。最后写卷头、同步、回读。读缓存回收提示不能证明硬件断电后数据完整。
+4. 中断后一律停止自动重试。若最后一次同步结果不明，可用 `uboot/cache_inspect.check` 复核静止的普通文件副本。它需要独立保存的签发范围和物理索引摘要。无法确认时不能重写卷头或假定副本可以启动。
+
+在本目录执行以下合成测试，无需连接平板。
+
+```sh
+python3 -B -m unittest test_iceland_volume_loop test_iceland_volume_cache
+cd uboot
+python3 -B -m unittest test_verified_runtime test_cache_handoff test_cache_stage \
+    test_cache_native test_cache_target test_cache_install test_cache_inspect
+```
+
+匿名稀疏盘测试模拟挂载状态。仍需验证真实 Linux 挂载、首装授权、独立凭据保管、首次登录、持久存储与机身回退。不得把模拟结果或校验结果当作这些步骤的授权。
+
 ## 启动仍待接通
 
 内存试验只验证已知 Linux 写入顺序。尚未在真机确认 macOS APFS 的事务顺序、卷挂载和缓存行为。断电后内存变化会丢失。离线日志不能自动替代机身存储，还需独立的设备信任来源、跨重启防回退、共享元数据归属和实际断电恢复测试。不能使用未证明归属的尾部空间。保持 `boot_authorized=false` 和 `device_tested=false`。

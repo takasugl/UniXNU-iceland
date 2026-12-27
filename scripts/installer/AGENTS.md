@@ -65,6 +65,12 @@ python3 -B uboot/test_volume_map.py
 # 从 volume_binding.bind 追踪到 frozen_gate.verify_pair。使用独立期望值。
 # frozen_stage.rehearse 仅处理匿名模拟。保持诊断与实际操作入口隔离。
 python3 -B -m unittest test_iceland_volume_cache test_iceland_volume_esp
+# cache_target.stage_from_apple 经 cache_handoff.transfer 调用 cache_native.Receiver。
+# 从 iceland_volume_loop.workspace 到提交都必须独占目标。核对完整区间、备份和独立授权。
+# 先验证所有行，再解除挂载并复核。提交状态不明时只允许 cache_inspect.check，禁止重试写入。
+python3 -B -m unittest test_iceland_volume_loop
+(cd uboot && python3 -B -m unittest test_verified_runtime test_cache_handoff test_cache_stage \
+    test_cache_native test_cache_target test_cache_install test_cache_inspect)
 python3 -B linux/test_mac_launcher.py
 for name in volume_binding live_view frozen_stage frozen_gate ram_log link_frozen_ram
 do
