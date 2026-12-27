@@ -1,5 +1,7 @@
 # OPD2513 四项启动菜单
 
+[统一 APFS 开发验证](../VOLUMES.md)另有独立的内核存储补丁和范围校验器。仅用 `python3 -B uboot/test_system_disk.py` 和 `python3 -B uboot/test_volume_map.py` 从上级目录测试。不要与本页的 `storage-resume.patch` 叠加。它们尚不能用于新机启动或现机升级。
+
 本目录提供一加平板 3 Pro 的 U-Boot 菜单、维护中心启动模板与主机模拟测试。仅适用于 4096 字节扇区、300 GiB 的 `unixnu`、283 GiB 的 Data 和布局版本 2。其他分区布局需要独立适配。
 
 音量键循环选择 macOS、Android、Bootloader 和维护中心。电源键确认。无人操作时，首次显示后 5 秒启动 macOS。按键会取消倒计时。充电模式直接走 Android。

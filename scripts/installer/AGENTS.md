@@ -49,6 +49,17 @@ python3 -B -m unittest test_iceland_clean test_iceland_media test_iceland_firstb
 python3 -B -m unittest test_iceland_origin test_iceland_install
 python3 -B uboot/test_data_policy.py
 
+# 统一盘离线演练
+# iceland_volume_prepare.prepare 串联卷组构建、挂载检查与独占提交。
+# iceland_volume_map.inventory 生成范围表，verify_store 独立复算。不可用本地结果授予启动权限。
+# iceland_volume_update.rehearse 只允许演练。iceland_probe._reject_unified 保持旧流程隔离。
+# 覆盖保留区、异常中断、位图增长、旧布局拒绝、验证失败和重试。
+python3 -B -m unittest test_iceland_store test_iceland_volume test_iceland_volume_files
+python3 -B -m unittest test_iceland_volume_mount test_iceland_volume_prepare test_iceland_volume_map
+python3 -B -m unittest test_iceland_volume_update test_iceland_volume_transaction
+python3 -B uboot/test_system_disk.py
+python3 -B uboot/test_volume_map.py
+
 # 设备检查与状态转换
 # 从 App.automatic 追踪到 iceland_probe.py 和 iceland_layout.py。
 # iceland_center.py 的 Store.inspect 读取状态，Store._gate 独立检查操作前提。

@@ -32,6 +32,33 @@ LEGACY = "boot-uboot-ram08.img"
 LIMITS = {LOADER: 1 << 20, KIT: LIMIT, RAMDISK: LIMIT, LEGACY: 1 << 20}
 FIRST = "etc/iceland/first-install"
 ONLINE = "etc/iceland/online-tools"
+VOLUME = "etc/iceland/volume-tools"
+VOLUME_MODE = b"OPD2513-volume-offline-v1"
+VOLUME_MODULES = ("store", "volume", "volume_mount", "volume_files", "volume_update", "volume_prepare", "volume_map")
+# This verifier also runs in a standalone zip application without the checkout.
+# Keep these independent pins in sync with iceland_volume.sources and TOOLS.
+VOLUME_NOTICES = {
+    "image/packed_ramdisk.py.license": "b59cb0b32336a7c301455e0c850b1383d5a34f98530d2fee80261b832d2ad953",
+    "image/apfs-tools/ORIGIN.toml": "bbcd3ddb3d9e41b4315383e30b4739b7ecfddac5bb759fe366ea1d1f1956efb2",
+    **{f"image/apfs-tools/scripts/{name}.py.license":
+       "a6d53329e9df9c7055885726ac6afb8ff3d1acb5a4e1d308f66cef7ebc1e17df"
+       for name in ("apfs-add-volumes", "data_store", "grow-data-store")},
+}
+VOLUME_PINS = {
+    "opt/iceland/image/system_disk.py": "778080ad9d77c97beb18fa221d9da020ec1f240131d07e81af84cb46afaba2c3",
+    "opt/iceland/image/packed_ramdisk.py": "1ff29ca0e85eedf103b1ab870736b5bf0013588c26d0a410b02aa4c84c0a8d7e",
+    "opt/iceland/image/apfs-tools/scripts/apfs-add-volumes.py":
+        "fc2c1f0ad83ec7fdf72183edb6998c145342f9e2b4fe05efa3a61525dcc6642f",
+    "opt/iceland/image/apfs-tools/scripts/data_store.py":
+        "73f650001fb4f65605b73192e2e1b032711484c47b216754d0ac4b8c4e9577c7",
+    "opt/iceland/image/apfs-tools/scripts/grow-data-store.py":
+        "b7300159678c969794960c001fe3187cb7d84b3af8c9cf6e6d4da038f89c7323",
+    **{"opt/iceland/" + name: digest for name, digest in VOLUME_NOTICES.items()},
+    "opt/iceland/bin/apfsck": "861d6f63f6dc5d903e0a65e29cc82ca0a262cb03c9cb1f701c69cdd9cbb800ff",
+    "opt/iceland/bin/mkapfs": "374763ac89930643bbae600f709e29fc212de2be48d2ae1b829c231f128cc00a",
+    "lib/modules/apfs.ko": "879909791c2cd802a18ddee873ae3b446b17f41d9dd251060f10968e3d7e9723",
+    "usr/share/doc/apple_aea/GPL-2": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+}
 ONLINE_FILES = (
     "opt/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml",
     "opt/UniXNU/kits/XnuPrelink/fixtures/fileset-26C5035r-symbols.json",
@@ -294,6 +321,18 @@ def describe(files, *, resident, legacy=False):
     if ONLINE in entries:
         require(first and regular.get(ONLINE) == b"OPD2513-online-v1", "online tools require first install")
         required.update(ONLINE_FILES)
+    volumes = {f"opt/iceland/iceland_{name}.py" for name in VOLUME_MODULES}
+    reference = {k for k in entries if k.startswith("opt/iceland/image/") and not stat.S_ISDIR(entries[k][0])}
+    if VOLUME in entries or volumes.intersection(entries) or reference:
+        require(not legacy and ONLINE in entries and regular.get(VOLUME) == VOLUME_MODE,
+                "missing or invalid offline volume profile")
+        require(not any(k.startswith(("opt/iceland-private/", "opt/offline/", "opt/provision/")) for k in entries),
+                "offline volume rehearsal cannot include installation inputs")
+        require(reference == {k for k in VOLUME_PINS if k.startswith("opt/iceland/image/")},
+                "missing or unexpected volume reference files")
+        for name, digest in VOLUME_PINS.items():
+            require(regular.get(name) and sha(regular[name]) == digest, f"missing or changed volume dependency: {name}")
+        required.update(volumes)
     if legacy and not first and not operator and not resident:
         # The older diagnostic runtime does not import the online path.
         optional = {f"opt/iceland/iceland_{name}.py" for name in
@@ -390,6 +429,7 @@ def check(directory, expected=None, *, first_install=False):
         "first_install": first_install,
         "images": actual["sha256"],
         "loader_version": actual["loader_version"],
+        **({"volume_offline": True} if VOLUME in actual["sources"] else {}),
     }
 
 
@@ -468,6 +508,7 @@ def _transfer(target, path, digest):
 
 
 def _send(paths, report):
+    require(not report.get("volume_offline"), "offline volume rehearsal only, RAM transfer disabled")
     initial = _device()
     require(
         initial and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", initial[0]),

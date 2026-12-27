@@ -14,6 +14,11 @@ import sys
 import tempfile
 from urllib.parse import unquote
 
+if __package__:
+    from . import start
+else:
+    import start
+
 HERE = Path(__file__).resolve().parent
 MULTIARCH = 'aarch64-linux-gnu'
 FONT = 'usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc'
@@ -254,6 +259,10 @@ def verify(root):
 
 
 def check_mode(args):
+    if getattr(args, 'volume_tools', False):
+        check(args.first_install and args.operator and args.apfs_tools and
+              not any(getattr(args, k, None) for k in ('local_parts', 'offline', 'provision')),
+              'offline volume rehearsal requires APFS tools and no deployment inputs')
     check(not getattr(args, 'local_parts', None) or (args.operator and
           (args.resident or (args.first_install and args.apfs_tools))),
           'private parts are only for a local online installer or resident operator')
@@ -262,6 +271,24 @@ def check_mode(args):
           'supply --reference and --apfs-tools together for first install only')
     check(not args.first_install or (args.operator and not args.resident and not args.usb_host_public),
           'first install requires a non-resident operator image with USB diagnostics disabled')
+
+
+def volume_sources(root, reference):
+    """Stage only the five pinned reference modules, their notices and local tooling."""
+    import iceland_volume as volume
+    files = volume.sources(reference)
+    for name, digest in start.VOLUME_NOTICES.items():
+        files[name] = volume._checked(reference / name, digest, 65536)
+    for name, data in files.items():
+        target = root / 'opt/iceland' / name
+        check(start.VOLUME_PINS['opt/iceland/' + name] == start.sha(data), 'volume source pin mismatch')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open('xb') as stream:
+            stream.write(data)
+    for module in start.VOLUME_MODULES:
+        script = HERE.parent / ('iceland_' + module + '.py')
+        check(not script.is_symlink() and script.is_file(), 'missing volume module')
+        install(script, root / 'opt/iceland' / script.name)
 
 
 def scripts(root, args):
@@ -311,6 +338,13 @@ def scripts(root, args):
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_bytes(profile)
         install(args.unixnu / link.TOOLS / 'LICENSE', root / 'usr/share/doc/XnuPrelink/LICENSE')
+        if getattr(args, 'volume_tools', False):
+            volume_sources(root, args.reference)
+            for name, digest in start.VOLUME_PINS.items():
+                target = root / name
+                check(not target.is_symlink() and target.is_file() and start.sha(target.read_bytes()) == digest,
+                      f'missing or changed volume dependency: {name}')
+            (root / start.VOLUME).write_bytes(start.VOLUME_MODE)
         if args.local_parts:
             kind = 'first' if args.first_install else 'boot'
             keys = {p.name for p in args.local_parts.iterdir()}
@@ -376,6 +410,8 @@ def main():
     parser.add_argument('--operator', action='store_true', help='allow manual confirmation UI, no automatic install')
     parser.add_argument('--first-install', action='store_true', help='enable the OPD2513 stock installation UI')
     parser.add_argument('--apfs-tools', type=Path, help='output directory of apfs_tools.py')
+    parser.add_argument('--volume-tools', action='store_true',
+                        help='offline unified disk rehearsal only, no RAM transfer or installation inputs')
     parser.add_argument('--local-parts', type=Path, help='private local rebuild inputs, never for distribution')
     parser.add_argument('--reference', type=Path, help='local onepluspad-2pro-macos v0.16.0 checkout')
     parser.add_argument('--resident', action='store_true', help='staging a resident maintenance environment')

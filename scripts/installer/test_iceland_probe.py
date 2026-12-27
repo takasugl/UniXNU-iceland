@@ -11,8 +11,10 @@ import uuid
 import zlib
 
 import iceland_backup as backup
+import iceland_fresh as fresh
 import iceland_layout as layout
 import iceland_probe as ip
+import iceland_store as store
 from test_iceland_layout import fixture, manifest, metadata, seed
 
 
@@ -20,6 +22,17 @@ def profile(folder, **changes):
     fields = dict(model='OPD2513', disk_bytes=ip.DISK_BYTES, slot='b', boot_environment='uboot-ram')
     fields.update(changes)
     (folder / 'device.json').write_text(json.dumps(fields))
+
+
+def unified_headers():
+    """Header only. Do not build a disk, touch a device or consume private fixtures."""
+    good = store.store_header(store.PAGES, 11)
+    yield good
+    for damaged in ((0,), (60,), (64,), (72,), (124,), (0, 64)):
+        page = bytearray(good)
+        for offset in damaged:
+            page[offset] ^= 1
+        yield bytes(page)
 
 
 def history_fixture(dst, workspace):
@@ -147,6 +160,30 @@ class ProbeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'stale'):
             backup.restore_preflight(self.dest, sha, self.source, **params)
 
+    def test_unified_never_reads_legacy_metadata_or_writes_backup(self):
+        # Neither file is needed to reject the new layout, even with a torn header.
+        (self.source / 'metadata.bin').unlink()
+        (self.source / 'boot_b.img').unlink()
+        with patch.object(backup, '_write_new', side_effect=AssertionError('unexpected write')):
+            for header in unified_headers():
+                (self.source / 'root-header.bin').write_bytes(header)
+                with self.assertRaisesRegex(ValueError, '统一系统盘'):
+                    backup.create_backup(self.dest, self.source)
+                self.assertFalse(self.dest.exists())
+
+    def test_unified_snapshots_cannot_enter_old_layout_parser(self):
+        files = {key: (self.source / key).read_bytes() for key in ip.SNAPSHOT}
+        with patch.object(ip, 'inspect_boot', side_effect=AssertionError('unexpected boot decode')), \
+                patch.object(layout, 'preview', side_effect=AssertionError('unexpected legacy preview')):
+            for header in unified_headers():
+                files['root-header.bin'] = header
+                with self.assertRaisesRegex(ValueError, '统一系统盘'):
+                    ip.validate_snapshot(files)
+            files['root-header.bin'] = manifest()
+            files['metadata.bin'] = store.store_header(store.PAGES, 11) + files['metadata.bin'][layout.BLOCK:]
+            with self.assertRaisesRegex(ValueError, '统一系统盘'):
+                ip.validate_snapshot(files)
+
     def test_failed_backup_has_no_manifest(self):
         with patch.object(backup, 'probe', return_value={'changed': True}):
             with self.assertRaisesRegex(ValueError, 'source changed'):
@@ -223,7 +260,7 @@ class LinuxInventory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'device tree'):
             ip._identity()
 
-    def test_reordered_scsi_and_ambiguous_inventory(self):
+    def devices(self):
         for name, number, labels in [('sdb', 16, ('userdata', 'unixnu')),
                                      ('sdf', 80, ('boot_a', 'boot_b'))]:
             disk = self.base / 'sys/devices/platform/1d84000.ufs/block' / name
@@ -237,15 +274,42 @@ class LinuxInventory(unittest.TestCase):
                 self.put(part / 'partition', str(idx))
                 self.put(part / 'uevent', f'PARTNAME={label}\n')
                 self.put(part / 'dev', f'8:{number + idx}')
+                if label == 'unixnu':
+                    self.put(part / 'size', str(layout.MACOS_BYTES // 512))
+                    self.put(part / 'start', str(layout.MACOS_FIRST * layout.BLOCK // 512))
                 (part / 'holders').mkdir()
                 (self.nodes / part.name).symlink_to(part)
-        self.assertEqual(ip._devices()['unixnu'].name, 'sdb2')
+
+    def test_reordered_scsi_and_ambiguous_inventory(self):
+        self.devices()
+        with patch.object(ip, '_block', return_value=manifest()):
+            self.assertEqual(ip._devices()['unixnu'].name, 'sdb2')
         self.put(self.proc / 'self/mountinfo', '7 2 8:82 / /mnt rw - ext4 /dev/sdf2 rw\n')
         with self.assertRaisesRegex(ValueError, 'mounted'):
             ip._devices()
         (self.nodes / 'alias').symlink_to(self.nodes / 'sdf2')
         with self.assertRaisesRegex(ValueError, 'ambiguous'):
             ip._devices()
+
+    def test_unified_stops_fresh_resume_and_maintenance_at_partition_header(self):
+        self.devices()
+        node = (self.nodes / 'sdb2').resolve()
+        identity = dict(slot='b', boot_environment='uboot-ram')
+        with patch.object(ip, '_identity', return_value=identity), \
+                patch.object(fresh.center, 'Path', lambda name: self.base / str(name).lstrip('/')), \
+                patch.object(os, 'pwrite', side_effect=AssertionError('unexpected write')), \
+                patch.object(fresh.tx, 'install', side_effect=AssertionError('unexpected install')):
+            for header in unified_headers():
+                for action in (fresh.inventory, ip._live, fresh.center.Store().inspect):
+                    with patch.object(ip, '_block', return_value=header) as read:
+                        with self.assertRaisesRegex(ValueError, '统一系统盘'):
+                            action()
+                        read.assert_called_once_with(node, 0, layout.BLOCK)
+
+    def test_stock_discovery_never_probes_userdata_for_a_volume_header(self):
+        self.devices()
+        (self.nodes / 'sdb2').unlink()
+        self.assertNotIn('unixnu', ip._devices(allow_stock=True))
 
 
 @unittest.skipUnless(os.getenv('ICELAND_HISTORY_WORKSPACE'), 'set ICELAND_HISTORY_WORKSPACE for private fixtures')

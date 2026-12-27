@@ -127,10 +127,31 @@ def _disk(primary, backup):
     return gpt
 
 
+def _reject_unified(page, *, metadata=False):
+    """A damaged system-store header must never fall through to stock or legacy.
+
+    Legacy SHNGDATA is valid only at the old overlay offset, with no extension.
+    Do not require either CRC to match for this *negative* identification.
+    Even if both magic strings were damaged, the 299 GiB count and flags=5
+    identify the unified layout. No bitmap or payload read is necessary.
+    """
+    if ((not metadata and page[:8] == b'SHNGDATA') or page[64:72] == b'SHNGEXT1' or
+            (page[16:24] == struct.pack('<Q', (299 << 30) // BLOCK) and page[72:76] == struct.pack('<I', 5))):
+        raise ValueError('检测到统一系统盘或受损的统一盘卷头。旧版向导已停止，请使用支持统一系统盘的新版向导。')
+
+
+def _legacy_root(page):
+    _reject_unified(page)
+    layout.check_root(page)
+    return page
+
+
 def validate_snapshot(files):
     """Recheck backup contents without consulting the host or any block device."""
     require(set(files) == set(SNAPSHOT) and all(len(files[k]) == n for k, n in SNAPSHOT.items()),
             'incomplete snapshot')
+    _reject_unified(files['root-header.bin'])
+    _reject_unified(files['metadata.bin'], metadata=True)
     gpt = _disk(files['gpt-primary.img'], files['gpt-backup.img'])
     version, seed = inspect_boot(files['boot_b.img'])
     metadata = files['metadata.bin']
@@ -217,6 +238,14 @@ def _devices(*, allow_stock=False):
     for node in (*parts.values(), lun, boot):
         require((node / 'dev').read_text().strip() not in mounted and not any((node / 'holders').iterdir()),
                 f'mounted or held block device: {node.name}')
+    if 'unixnu' in parts:
+        # First-install resume and maintenance both consult this inventory
+        # before reading their legacy records, including the reserved tail.
+        node = parts['unixnu']
+        require(_capacity(node) == layout.MACOS_BYTES and
+                int((node / 'start').read_text()) * 512 == layout.MACOS_FIRST * BLOCK,
+                'unixnu 分区位置或容量不匹配，已停止检查')
+        _reject_unified(_block(node, 0, BLOCK))
     return parts
 
 
@@ -264,6 +293,7 @@ def _live():
     require(_capacity(parts['unixnu']) == layout.MACOS_BYTES and
             layout.partition(gpt, 'unixnu')['start'] == layout.MACOS_FIRST,
             'wrong unixnu partition')
+    root = _legacy_root(_block(parts['unixnu'], 0, BLOCK))
     boot_bytes = _capacity(boot)
     require(boot_bytes % BLOCK == 0, 'unaligned boot LUN')
     # This LUN has its own table geometry. Bound both reads via the verified
@@ -280,7 +310,7 @@ def _live():
     files = {
         'gpt-primary.img': primary, 'gpt-backup.img': secondary,
         'boot_b.img': _block(parts['boot_b'], 0, BOOT_BYTES),
-        'root-header.bin': _block(parts['unixnu'], 0, BLOCK),
+        'root-header.bin': root,
         'metadata.bin': _block(parts['unixnu'], layout.ROOT_BLOCKS * BLOCK, SNAPSHOT['metadata.bin']),
     }
     require(_devices() == parts, 'block inventory changed during inspection')
@@ -293,9 +323,11 @@ def _simulation(folder):
     config = json.loads(regular(folder / 'device.json', 4096, exact=False))
     require(isinstance(config, dict) and set(config) == {'model', 'slot', 'disk_bytes', 'boot_environment'},
             'invalid simulation profile')
+    files = {'root-header.bin': _legacy_root(regular(folder / 'root-header.bin', BLOCK, exact=False))}
     config.update(mode='simulation', boot_session=None, boot_gpt_sha256=None, boot_partitions=[],
                   boot_a_sha256=digest(regular(folder / 'boot_a.img', BOOT_BYTES)))
-    return config, {key: regular(folder / key, size) for key, size in SNAPSHOT.items()}
+    files.update({key: regular(folder / key, size) for key, size in SNAPSHOT.items() if key not in files})
+    return config, files
 
 
 def capture(simulate=None):

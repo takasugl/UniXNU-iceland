@@ -4,6 +4,7 @@
 import gzip
 import io
 import json
+import os
 import stat
 import struct
 import subprocess
@@ -312,6 +313,77 @@ class StartTests(unittest.TestCase):
                 self.raw = cpio({k: v for k, v in self.archive.items() if k != path})
                 with self.assertRaisesRegex(ValueError, "missing"):
                     start.describe(self.files, resident=False)
+        self.runner.assert_not_called()
+
+    def test_volume_runtime_is_optional_complete_and_isolated(self):
+        self.archive[start.ONLINE] = b"OPD2513-online-v1"
+        self.archive.update({path: b'fixture' for path in start.ONLINE_FILES})
+        self.build(first=True)
+        self.assertNotIn(start.VOLUME, self.manifest['sources'])
+        self.archive[start.VOLUME] = start.VOLUME_MODE
+        modules = {f'opt/iceland/iceland_{name}.py': b'example' for name in start.VOLUME_MODULES}
+        pinned = {path: b'fixture' for path in start.VOLUME_PINS}
+        self.archive.update(modules | pinned)
+        with self.assertRaises(ValueError):
+            self.build(first=True)
+        fixture = {name: start.sha(data) for name, data in pinned.items()}
+        with patch.object(start, 'VOLUME_PINS', fixture):
+            self.build(first=True)
+            self.assertIn(start.VOLUME, self.manifest['sources'])
+            _, result = start.check(self.root, first_install=True)
+            self.assertTrue(result['volume_offline'])
+            with self.assertRaisesRegex(ValueError, 'offline'):
+                start._send({}, result)
+            from linux import portable
+            with tempfile.TemporaryDirectory() as output, redirect_stdout(io.StringIO()) as messages:
+                app = Path(output) / 'Offline.command'
+                portable.build(self.root, self.pin, app)
+                info = portable.inspect_app(app)
+                self.assertTrue(info['volume_offline'])
+                with patch('builtins.input', side_effect=AssertionError), \
+                        patch.object(start, '_send', side_effect=AssertionError):
+                    portable.launch(app, info, check_only=True)
+                    portable.launch(app, info)
+                self.assertIn('离线演练', messages.getvalue())
+                self.assertNotIn('现在临时启动', messages.getvalue())
+            for path in [*modules, *pinned, start.VOLUME, start.ONLINE]:
+                with self.subTest(missing=path):
+                    self.raw = cpio({k: v for k, v in self.archive.items() if k != path})
+                    with self.assertRaises(ValueError):
+                        start.describe(self.files, resident=False)
+            for path in [*pinned, start.VOLUME, 'opt/iceland/image/extra.py',
+                         'opt/iceland-private/first/KernelCache', 'opt/provision/manifest.sig', 'opt/offline/boot.img']:
+                with self.subTest(changed=path):
+                    self.raw = cpio(self.archive | {path: b'changed'})
+                    with self.assertRaises(ValueError):
+                        start.describe(self.files, resident=False)
+        self.runner.assert_not_called()
+
+    def test_volume_tools_pins_and_modes(self):
+        import iceland_volume as volume
+        self.assertEqual({f'opt/iceland/{k}': v for k, v in volume.PINS.items()},
+                         {k: v for k, v in start.VOLUME_PINS.items() if k.endswith('.py')})
+        for name, expected in volume.TOOLS.items():
+            self.assertEqual(start.VOLUME_PINS['opt/iceland/bin/' + name], expected)
+        opts = dict(first_install=True, operator=True, resident=False, usb_host_public=None,
+                    apfs_tools='tools', reference='reference', volume_tools=True)
+        make_rootfs.check_mode(SimpleNamespace(**opts))
+        for change in (dict(apfs_tools=None, reference=None), dict(offline='release'), dict(local_parts='parts'),
+                       dict(provision='deployment'), dict(resident=True), dict(usb_host_public='diag')):
+            with self.subTest(**change), self.assertRaises(RuntimeError):
+                make_rootfs.check_mode(SimpleNamespace(**(opts | change)))
+
+    @unittest.skipUnless(os.environ.get('ICE_VOLUME_REFERENCE'), 'optional local fixed reference')
+    def test_volume_source_and_license_staging(self):
+        import iceland_volume as volume
+        source = Path(os.environ['ICE_VOLUME_REFERENCE'])
+        make_rootfs.volume_sources(self.root, source)
+        self.assertEqual(volume.sources(source), volume.sources(self.root / 'opt/iceland'))
+        for path, pin in start.VOLUME_PINS.items():
+            if path.startswith('opt/iceland/image/'):
+                self.assertEqual(start.sha((self.root / path).read_bytes()), pin)
+        for name in start.VOLUME_MODULES:
+            self.assertTrue((self.root / f'opt/iceland/iceland_{name}.py').is_file())
         self.runner.assert_not_called()
 
     def test_refuse_marker_conflicts_and_mislabeled_archives(self):

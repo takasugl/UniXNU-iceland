@@ -35,6 +35,7 @@ def inspect_app(path):
 def launch(path, expected, *, check_only=False):
     record = inspect_app(path)
     start.require(record == expected, "启动助手版本不一致")
+    offline = record.get("volume_offline", False)
     with tempfile.TemporaryDirectory(prefix="iceland-") as temp:
         paths = {}
         with zipfile.ZipFile(path) as z:
@@ -44,12 +45,16 @@ def launch(path, expected, *, check_only=False):
                               "启动文件长度错误")
                 data = z.read(obj)
                 start.require(start.sha(data) == record["images"][name], "启动文件已损坏")
-                if not check_only:
+                if not check_only and not offline:
                     paths[name] = Path(temp).resolve() / name
                     with paths[name].open("xb") as f:
                         f.write(data)
                     paths[name].chmod(0o400)
         print("一加平板 3 Pro  ·  两段内存启动文件校验通过")
+        if offline:
+            print("统一系统盘开发版仅供离线演练。此助手只校验文件，不连接或写入平板。")
+            print("含本地固件，仅供设备所有者自用，请勿上传或分发。")
+            return
         print("已包含联网组装工具" if record["online_tools"] else "开发测试版，缺少联网组装工具，不能直接联网安装")
         if record["online_tools"] and not record.get("local_parts"):
             print("开发测试版，缺少本机专用组件，联网首装已停用")

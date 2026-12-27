@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 import iceland_clean as clean
@@ -289,6 +290,17 @@ def preflight(*, workspace=False):
     require('apfs' in Path('/proc/filesystems').read_text().split(), 'APFS 模块未就绪')
 
 
+def _await_release(device):
+    # AUTOCLEAR may finish on a deferred close, e.g. after a udev probe.
+    # Never detach here. A busy node may already belong to another caller.
+    binding = local.SYS / device.name / 'loop'
+    for _ in range(150):
+        if not binding.exists():
+            return
+        time.sleep(0.02)
+    require(not binding.exists(), 'APFS loop still in use')
+
+
 @contextmanager
 def _loop(path, offset, size, *, readonly):
     # Unlike the outer ext4 cache, only a regular file can back these two
@@ -317,7 +329,7 @@ def _loop(path, offset, size, *, readonly):
             yield device
         finally:
             os.close(fd)
-        require(not (local.SYS / device.name / 'loop').exists(), 'APFS loop still in use')
+        _await_release(device)
     finally:
         os.close(source_fd)
 

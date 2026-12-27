@@ -1,5 +1,7 @@
 # OPD2513 首装与维护环境
 
+新布局的开发流程见[统一 APFS 离线演练](../VOLUMES.md)。只有开发构建使用 `make_rootfs.py --volume-tools`，要求同时启用 `--operator --first-install --apfs-tools DIR --reference DIR`，不得携带私有安装输入、更新或接管包。生成的标记为 `OPD2513-volume-offline-v1`。主机助手和 `start.py` 会阻止发送到设备。下面的原厂安装与维护说明仍对应独立 Data 布局。
+
 **原厂 Android 首装仍处于开发验证阶段。** 目标是国行一加平板 3 Pro（OPD2513 / SM8850P，16 GB 内存、512 GB 存储）和 macOS 27.3（26C5035r）。源码包含构建、核验和交互流程。完整的首装内核、配套引导、签名组件和实机验收仍是前提。只有源码或两个 RAM 镜像时，可先做相应的离线检查。
 
 **确认首装会清除 Android 的应用、账户和个人文件。** 方案保留 Android 系统和当前 B 槽，重建约 169 GB 的 Android 用户分区，划出 300 GiB 的 `unixnu` 分区，其中 283 GiB 约合 304 GB 用于 macOS Data。请先自行把个人文件和账户恢复资料备份到另一份可靠存储，并验证能恢复。向导写到安装盘的原厂引导和分区表备份不能恢复个人数据。已有 macOS、Linux 或自定义分区的机器不适用原厂首装流程。

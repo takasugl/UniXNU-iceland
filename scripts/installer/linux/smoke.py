@@ -42,6 +42,37 @@ if Path('/opt/iceland/tablet.py').exists():
         if iceland_online.tools():
             iceland_account.check_tools()
             iceland_apple.preflight()
+            marker = Path('/etc/iceland/volume-tools')
+            if marker.exists():
+                import iceland_store as store
+                import iceland_volume as volume
+                import iceland_volume_files
+                import iceland_volume_map
+                import iceland_volume_mount
+                import iceland_volume_prepare
+                import iceland_volume_update
+                assert marker.read_bytes() == b'OPD2513-volume-offline-v1'
+                assert not iceland_online.available()
+                assert callable(iceland_volume_files.verify_preboot)
+                assert iceland_volume_map.HEADER[:8] == b'ICEMAP01'
+                assert iceland_volume_mount.options('main', 0, write=False) == 'ro,vol=0,nodev,nosuid,noexec'
+                for tool in volume.TOOLS:
+                    volume.check_tool(Path('/opt/iceland/bin') / tool, tool)
+                with volume.reference(Path('/opt/iceland')) as sd:
+                    assert sd.store_header(store.PAGES, 0) == store.store_header(store.PAGES, 0)
+                    assert sd.StoreUpdate.STEPS == iceland_volume_update.STEPS
+                    assert sd.volume_tools().ROLES['D'] == 64
+                    with tempfile.TemporaryDirectory(dir='/tmp') as folder:
+                        disk, seed = Path(folder) / 'disk', Path(folder) / 'seed'
+                        with disk.open('xb') as stream:
+                            stream.truncate(volume.DISK)
+                            for pos, data in sd.gpt(volume.DISK):
+                                stream.seek(pos)
+                                stream.write(data)
+                        volume.verify_gpt(sd, disk)
+                        sd.empty_seed(seed, volume.DISK)
+                        assert seed.read_bytes() == iceland_volume_prepare.SEED
+                print('PASS offline volume modules, APFS tools and pinned store/update interfaces')
             # A synthetic uncompressed LZFSE block exercises the actual loader
             # and C ABI. No network, system archive or account is needed here.
             sample = b'Iceland OPD2513'

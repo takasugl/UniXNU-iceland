@@ -1,0 +1,474 @@
+diff --git a/package/IcelandSourceStorage.cpp b/package/IcelandSourceStorage.cpp
+--- a/package/IcelandSourceStorage.cpp
++++ b/package/IcelandSourceStorage.cpp
+@@ -1,9 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// OnePlus Pad 3 Pro (OPD2513 / iceland) macOS 27.3 Source Storage & Persistent Overlay Controller.
+-// Matches IOPlatformExpertDevice via KernelConfigTables (IOClass = NativeUfs, IOMatchCategory = NativeUfsRoot),
+-// parses SHNGROOT from GPT partition "unixnu" (sda16), late-registers IOBlockStorageDevice/IcelandUfsWindow/
+-// NativeRamBlock under Apple's prelinked IOStorageFamily, publishes OS/SystemOS/App/Data, provides persistent
+-// Data overlay hooks into the upper ~283 GiB of unixnu, and runs periodic Core-5 Guardian heartbeat + log flush.
++// OPD2513: one installed APFS system disk. Never publish separate disk
++// windows or authorize a writable APFS volume as a verified read-only image.
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOBSD.h>
+ #include <IOKit/IOPlatformExpert.h>
+@@ -22,24 +19,7 @@
+ #include <string.h>
+ #include "IcelandUfsApi.h"
+
+-#ifndef ICELAND_OS_VOLUME_UUID
+-#define ICELAND_OS_VOLUME_UUID "84581E99-85BE-4957-AC53-2947E887B3E4"
+-#endif
+-#ifndef ICELAND_OS_IMAGE_SHA256
+-#define ICELAND_OS_IMAGE_SHA256 "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70"
+-#endif
+-#ifndef ICELAND_SYSTEMOS_VOLUME_UUID
+-#define ICELAND_SYSTEMOS_VOLUME_UUID "6678E466-2F88-4C56-9408-DC7361BAA0BA"
+-#endif
+-#ifndef ICELAND_SYSTEMOS_IMAGE_SHA256
+-#define ICELAND_SYSTEMOS_IMAGE_SHA256 "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3"
+-#endif
+-#ifndef ICELAND_APP_VOLUME_UUID
+-#define ICELAND_APP_VOLUME_UUID "F2AEA010-C8EB-4AF8-92A9-4B90781CD668"
+-#endif
+-#ifndef ICELAND_APP_IMAGE_SHA256
+-#define ICELAND_APP_IMAGE_SHA256 "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1"
+-#endif
++#include "IcelandSystemDisk.h"
+
+ extern "C" {
+ extern void __GLOBAL__sub_I_IOBlockStorageDevice_cpp(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
+@@ -48,6 +28,8 @@
+
+ /* Expected sizeof(IOBlockStorageDevice) compiled with TARGET_OS_OSX=1 (generated header) */
+ extern const uint32_t iceland_expected_ioblockstoragedevice_size;
++extern volatile uint64_t native_ram_block_bytes;
++extern uint8_t native_ram_block_seed_sha256[32];
+ }
+
+ namespace {
+@@ -57,43 +39,11 @@
+ static bool g_storage_started = false;
+ static uint64_t g_unixnu_first_lba = 0;
+ static uint64_t g_unixnu_last_lba = 0;
+-static uint64_t g_unixnu_total_sectors = 0;
+-static uint64_t g_data_store_rel_lba = 0;
+-static uint64_t g_data_store_sectors = 0;
+-static bool g_data_store_open = false;
++static iceland_system::Window g_system = {};
+
+ static thread_call_t g_hb_call = nullptr;
+ static uint32_t g_hb_ticks = 0;
+ static uint32_t g_auto_reboot_secs = 0;
+-
+-static bool parse_hex32(const char *hex, uint8_t out[32])
+-{
+-    if (!hex || strlen(hex) != 64) {
+-        return false;
+-    }
+-    for (unsigned i = 0; i < 32; ++i) {
+-        auto nib = [](char c) -> int {
+-            if (c >= '0' && c <= '9') return c - '0';
+-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+-            return -1;
+-        };
+-        int hi = nib(hex[2 * i]), lo = nib(hex[2 * i + 1]);
+-        if (hi < 0 || lo < 0) return false;
+-        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+-    }
+-    return true;
+-}
+-
+-static uint32_t rd_le32(const uint8_t *p)
+-{
+-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+-}
+-
+-static uint64_t rd_le64(const uint8_t *p)
+-{
+-    return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
+-}
+
+ static void heartbeat_tick(thread_call_param_t, thread_call_param_t)
+ {
+@@ -288,71 +238,78 @@
+     return 0;
+ }
+
+-/* --- Persistent Data overlay hooks consumed by NativeRamBlock.cpp (PersistOverlay) --- */
++/* --- Single, installed, self-contained system disk. --- */
+ unsigned native_ufs_store_mode(void)
+ {
+-    uint32_t persist_arg = 2;
+-    (void)PE_parse_boot_argn("data-persist", &persist_arg, sizeof(persist_arg));
+-    if (persist_arg == 0 || g_data_store_rel_lba == 0 || g_data_store_sectors == 0) {
++    uint32_t mode = 0, other = 0;
++    if (!PE_parse_boot_argn("data-persist", &mode, sizeof(mode)) || mode != 2 ||
++        PE_parse_boot_argn("data-reset", &other, sizeof(other)) ||
++        PE_parse_boot_argn("data-volatile-mib", &other, sizeof(other))) return 0;
++    return 2;
++}
++
++int native_ufs_store_open(uint64_t blocks, uint64_t *first_lba, const char **why)
++{
++    if (native_ufs_store_mode() != 2 ||
++        !g_system.open(g_unixnu_first_lba, g_unixnu_last_lba, blocks,
++                       native_ram_block_bytes, native_ram_block_seed_sha256)) {
++        if (why) *why = "OPD2513 system store seed or geometry mismatch";
+         return 0;
+     }
+-    return persist_arg == 1 ? 1U : 2U;
+-}
+-
+-int native_ufs_store_open(uint64_t blocks, uint64_t *first_lba, const char **why)
+-{
+-    if (!g_data_store_rel_lba || !g_data_store_sectors) {
+-        if (why) *why = "unixnu data window unavailable";
+-        return 0;
+-    }
+-    if (blocks == 0 || blocks > g_data_store_sectors) {
+-        if (why) *why = "requested Data overlay exceeds unixnu free space";
+-        return 0;
+-    }
+-    g_data_store_open = true;
+-    if (first_lba) *first_lba = g_unixnu_first_lba + g_data_store_rel_lba;
++    if (first_lba) *first_lba = g_unixnu_first_lba;
+     if (why) *why = "ok";
+-    IOLog("IcelandUfs: opened persistent Data store at unixnu rel_lba=%llu (%llu blocks = %llu MiB)\n",
+-          g_data_store_rel_lba, blocks, (blocks * 4096ULL) >> 20);
+     return 1;
+ }
+
+ int native_ufs_store_read(uint64_t block, uint32_t count, void *dst)
+ {
+-    if (!g_data_store_open || !dst || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
+-        return 0;
+-    }
+-    iceland_ufs_io_lock();
+-    int r = opd_ufs_unixnu_read(g_data_store_rel_lba + block, count, dst);
+-    iceland_ufs_io_unlock();
+-    return r == 0 ? 1 : 0;
++    if (!dst || !g_system.permits(block, count, false)) return 0;
++    iceland_ufs_io_lock();
++    int rc = opd_ufs_unixnu_read(block, count, dst);
++    iceland_ufs_io_unlock();
++    return !rc && (block || g_system.header(dst));
++}
++
++bool iceland_system_resume(const persist::Overlay &overlay, bool direct, unsigned state,
++                           unsigned before, unsigned after, uint8_t *scratch)
++{
++    struct Reader {
++        bool read(uint64_t block, uint32_t count, void *dst) {
++            return native_ufs_store_read(block, count, dst) != 0;
++        }
++    } io;
++    if (!g_system.resume(overlay, direct, state, before, after, io, scratch)) return false;
++    iceland_ufs_io_lock();
++    g_system.ready = opd_ufs_enable_system_store() == 1;
++    iceland_ufs_io_unlock();
++    if (!g_system.ready) return false;
++    IOLog("IcelandUfs: OPD2513 system v1 SHNGEXT1 pages=%llu present=%llu\n",
++          overlay.pages, overlay.present);
++    return true;
++}
++
++static int write_system(uint64_t block, uint32_t count, const void *src, int fua)
++{
++    if (!src || !g_system.permits(block, count, true)) return 0;
++    iceland_ufs_io_lock();
++    int rc = opd_ufs_unixnu_write(block, count, src, fua);
++    iceland_ufs_io_unlock();
++    return !rc;
+ }
+
+ int native_ufs_store_write(uint64_t block, uint32_t count, const void *src)
+ {
+-    if (!g_data_store_open || !src || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
+-        return 0;
+-    }
+-    iceland_ufs_io_lock();
+-    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 1);
+-    iceland_ufs_io_unlock();
+-    return r == 0 ? 1 : 0;
++    return write_system(block, count, src, 1);
+ }
+
+ int native_ufs_store_write_cached(uint64_t block, uint32_t count, const void *src)
+ {
+-    if (!g_data_store_open || !src || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
+-        return 0;
+-    }
+-    iceland_ufs_io_lock();
+-    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 0);
+-    iceland_ufs_io_unlock();
+-    return r == 0 ? 1 : 0;
++    return write_system(block, count, src, 0);
+ }
+
+ int native_ufs_store_sync(void)
+ {
+-    if (!g_data_store_open) return 0;
++    if (!g_system.ready) return 0;
+     iceland_ufs_io_lock();
+     int r = opd_ufs_unixnu_sync();
+     iceland_ufs_io_unlock();
+@@ -418,128 +375,10 @@
+
+     iceland_ufs_io_lock();
+     int ufs_rc = opd_ufs_unixnu_init(&g_unixnu_first_lba, &g_unixnu_last_lba);
+-    if (ufs_rc != 0 || g_unixnu_last_lba <= g_unixnu_first_lba) {
+-        iceland_ufs_io_unlock();
+-        IOLog("IcelandUfs: opd_ufs_unixnu_init failed rc=%d\n", ufs_rc);
+-        return false;
+-    }
+-    g_unixnu_total_sectors = g_unixnu_last_lba - g_unixnu_first_lba + 1ULL;
+-    IOLog("IcelandUfs: verified GPT unixnu LBA %llu..%llu (%llu sectors = %llu MiB)\n",
+-          g_unixnu_first_lba, g_unixnu_last_lba, g_unixnu_total_sectors, (g_unixnu_total_sectors * 4096ULL) >> 20);
+-
+-    uint8_t *hdr = static_cast<uint8_t *>(IOMalloc(4096));
+-    if (!hdr) {
+-        iceland_ufs_io_unlock();
+-        return false;
+-    }
+-    int rd_rc = opd_ufs_unixnu_read(0, 1, hdr);
+-    iceland_ufs_io_unlock();
+-
+-    if (rd_rc != 0) {
+-        IOFree(hdr, 4096);
+-        IOLog("IcelandUfs: failed to read SHNGROOT sector 0 rc=%d\n", rd_rc);
+-        return false;
+-    }
+-
+-    if (memcmp(hdr, "SHNGROOT", 8) != 0) {
+-        IOFree(hdr, 4096);
+-        IOLog("IcelandUfs: SHNGROOT magic missing at unixnu LBA 0\n");
+-        return false;
+-    }
+-
+-    uint8_t computed[32];
+-    SHA256_CTX sha;
+-    SHA256_Init(&sha);
+-    SHA256_Update(&sha, hdr, 4064);
+-    SHA256_Final(computed, &sha);
+-    if (memcmp(computed, hdr + 4064, 32) != 0) {
+-        IOFree(hdr, 4096);
+-        IOLog("IcelandUfs: SHNGROOT header SHA-256 mismatch!\n");
+-        return false;
+-    }
+-
+-    uint32_t version = rd_le32(hdr + 8);
+-    uint32_t count = rd_le32(hdr + 12);
+-    uint64_t image_bytes = rd_le64(hdr + 16);
+-    IOLog("IcelandUfs: SHNGROOT v%u count=%u image_bytes=%llu (%llu MiB) SHA-256 OK\n",
+-          version, count, image_bytes, image_bytes >> 20);
+-
+-    if ((version != 1 && version != 2) || count == 0 || count > 8 ||
+-        image_bytes < 0x100000ULL || image_bytes > g_unixnu_total_sectors * 4096ULL) {
+-        IOFree(hdr, 4096);
+-        IOLog("IcelandUfs: invalid SHNGROOT geometry\n");
+-        return false;
+-    }
+-
+-    /* Set hardware write protection floor strictly ABOVE SHNGROOT image (1 MiB aligned) */
+-    uint64_t data_start_bytes = (image_bytes + 0xFFFFFULL) & ~0xFFFFFULL;
+-    g_data_store_rel_lba = data_start_bytes / 4096ULL;
+-    g_data_store_sectors = (g_unixnu_total_sectors > g_data_store_rel_lba)
+-                               ? (g_unixnu_total_sectors - g_data_store_rel_lba)
+-                               : 0;
+-    iceland_ufs_io_lock();
+-    opd_ufs_unixnu_set_data_min_rel_lba(g_data_store_rel_lba);
+-    iceland_ufs_io_unlock();
+-    IOLog("IcelandUfs: Data store floor rel_lba=%llu, free=%llu MiB\n",
+-          g_data_store_rel_lba, (g_data_store_sectors * 4096ULL) >> 20);
+-
+-    /* Parse windows and match compile-time macOS 27.3 profile pins */
+-    struct Pin {
+-        const char *name;
+-        const char *uuid;
+-        const char *sha256_hex;
+-    };
+-    static const Pin kPins[] = {
+-        { "OS",       ICELAND_OS_VOLUME_UUID,       ICELAND_OS_IMAGE_SHA256 },
+-        { "SystemOS", ICELAND_SYSTEMOS_VOLUME_UUID, ICELAND_SYSTEMOS_IMAGE_SHA256 },
+-        { "App",      ICELAND_APP_VOLUME_UUID,      ICELAND_APP_IMAGE_SHA256 },
+-    };
+-
+-    IcelandWindowSpec specs[4];
+-    unsigned num_windows = 0;
+-    for (uint32_t i = 0; i < count && num_windows < 4; ++i) {
+-        const uint8_t *ent = hdr + 24 + i * 128;
+-        char wname[33];
+-        memcpy(wname, ent, 32);
+-        wname[32] = '\0';
+-        uint64_t woff = rd_le64(ent + 32);
+-        uint64_t wsize = rd_le64(ent + 40);
+-        uint32_t wblk = rd_le32(ent + 48);
+-        uint32_t wflags = rd_le32(ent + 52);
+-        const uint8_t *wsha = ent + 56;
+-        if (wflags != 1 || wblk != 512) {
+-            continue; /* Skip data objects (flags == 3) */
+-        }
+-        if (woff + wsize > image_bytes || (woff & 4095) || (wsize & 511)) {
+-            IOLog("IcelandUfs: skipping malformed window %s\n", wname);
+-            continue;
+-        }
+-        IcelandWindowSpec &sp = specs[num_windows];
+-        bzero(&sp, sizeof(sp));
+-        strlcpy(sp.name, wname, sizeof(sp.name));
+-        sp.offset_bytes = woff;
+-        sp.size_bytes = wsize;
+-        memcpy(sp.image_sha256, wsha, 32);
+-
+-        for (unsigned p = 0; p < sizeof(kPins) / sizeof(kPins[0]); ++p) {
+-            if (strcmp(wname, kPins[p].name) == 0) {
+-                uint8_t pinned[32];
+-                if (parse_hex32(kPins[p].sha256_hex, pinned) && memcmp(pinned, wsha, 32) == 0) {
+-                    strlcpy(sp.volume_uuid, kPins[p].uuid, sizeof(sp.volume_uuid));
+-                    IOLog("IcelandUfs: window %s offset=0x%llx size=%llu MiB PIN MATCH uuid=%s\n",
+-                          sp.name, sp.offset_bytes, sp.size_bytes >> 20, sp.volume_uuid);
+-                } else {
+-                    IOLog("IcelandUfs: WARNING window %s SHA-256 did not match compile pin!\n", sp.name);
+-                }
+-                break;
+-            }
+-        }
+-        num_windows++;
+-    }
+-    IOFree(hdr, 4096);
+-
+-    if (num_windows == 0) {
+-        IOLog("IcelandUfs: no valid block windows found in SHNGROOT\n");
++    iceland_ufs_io_unlock();
++    if (ufs_rc || g_unixnu_first_lba != iceland_system::kFirst ||
++        g_unixnu_last_lba != iceland_system::kLast || native_ufs_store_mode() != 2) {
++        IOLog("IcelandUfs: OPD2513 refuses foreign or nonpersistent system disk\n");
+         return false;
+     }
+
+@@ -578,31 +417,12 @@
+         return false;
+     }
+
+-    /* Publish OS, SystemOS, App read-only block devices */
+-    for (unsigned i = 0; i < num_windows; ++i) {
+-        IOService *win = iceland_create_ufs_window(&specs[i], this);
+-        IOLog("IcelandUfs: published window %s -> %p\n", specs[i].name, win);
+-    }
+-
+-    /* Publish NativeRamBlock (macOS Data seed + persistent UFS overlay) */
++    // NativeRamBlock reads and verifies the installed disk before it calls
++    // registerService(). Only this provider may create the system disk.
+     IOService *ram = iceland_create_ram_block(this);
+-    IOLog("IcelandUfs: published NativeRamBlock -> %p\n", ram);
+-
+-    /* Plan A: Expose remaining unused unixnu tail (> 128 GiB PersistOverlay + 64 MiB guard) as a
+-     * native 4K read-write persistent UFS disk ("Extra", ~155.6 GiB) without touching existing Data. */
+-    constexpr uint64_t kDataOverlayReserve = 33555457ULL + 16384ULL; // 128 GiB PersistOverlay + 64 MiB guard
+-    const uint64_t extra_rel_lba = (g_data_store_rel_lba + kDataOverlayReserve + 255ULL) & ~255ULL;
+-    if (g_unixnu_total_sectors > extra_rel_lba + 262144ULL) {
+-        const uint64_t extra_sectors = (g_unixnu_total_sectors - extra_rel_lba) & ~255ULL;
+-        IcelandWindowSpec extra = {};
+-        strlcpy(extra.name, "Extra", sizeof(extra.name));
+-        extra.offset_bytes = extra_rel_lba * 4096ULL;
+-        extra.size_bytes = extra_sectors * 4096ULL;
+-        extra.writable = 1u;
+-        extra.block_size = 4096u;
+-        IOService *extraWin = iceland_create_ufs_window(&extra, this);
+-        IOLog("IcelandUfs: published persistent RW Extra disk rel_lba=%llu (%llu MiB) -> %p\n",
+-              extra_rel_lba, extra.size_bytes >> 20, extraWin);
++    if (!ram || !g_system.ready) {
++        IOLog("IcelandUfs: refused system store, no fallback disk\n");
++        return false;
+     }
+
+     iceland_ufs_io_lock();
+diff --git a/package/IcelandUfsApi.h b/package/IcelandUfsApi.h
+--- a/package/IcelandUfsApi.h
++++ b/package/IcelandUfsApi.h
+@@ -11,7 +11,7 @@
+
+ /* Verified SM8850P UFS 4.1 low-level primitives provided by pexpert/arm/pe_kprintf.c */
+ int  opd_ufs_unixnu_init(uint64_t *out_first_lba, uint64_t *out_last_lba);
+-void opd_ufs_unixnu_set_data_min_rel_lba(uint64_t min_rel_lba);
++int  opd_ufs_enable_system_store(void);
+ int  opd_ufs_unixnu_read(uint64_t rel_lba, uint32_t sectors, void *dst);
+ int  opd_ufs_unixnu_write(uint64_t rel_lba, uint32_t sectors, const void *src, int fua);
+ int  opd_ufs_unixnu_sync(void);
+diff --git a/package/build-iceland-source-storage.py b/package/build-iceland-source-storage.py
+--- a/package/build-iceland-source-storage.py
++++ b/package/build-iceland-source-storage.py
+@@ -83,6 +83,45 @@
+     return module
+
+
++def stage_system_disk(source, out):
++    # Never edit the common RamBlock source used by other board profiles.
++    for name, expected in (
++        ('NativeRamBlock.cpp', '23d2872827fc20423b66f44c7748b316dc62c0a6e9255591e2860d3620545c4c'),
++        ('PersistOverlay.h', '090b8e97cfc056619ab8621d8f4b5e7e20025753d29f958a42a4cdaf0b832b2d'),
++        ('SeedDisk.h', '3911e66c4749575ba03cce3417ea4e352e08ef1ee8b3848d8f67e59e6295a89d'),
++        ('DirectDisk.h', 'c6c8b18abc2c9db7a247da8178f7d43d4c21e6333cdcb40086734f2419273ff2'),
++        ('SparseDisk.h', '5ab6516488b7daaef88e788fffef17195e7d2f74746da2206c6d9ed3a63c8c74'),
++    ):
++        if hashlib.sha256((source.parent / name).read_bytes()).hexdigest() != expected:
++            raise SystemExit(f'Unexpected system-disk input: {name}')
++    code = source.read_text()
++    for old, new in (
++        ('#include "PersistOverlay.h"', '#include "IcelandSystemDisk.h"'),
++        ('  uint64_t logical=bytes;', '''  if (!packedInput || !iceland_system::emptySeed(memory, bytes)) return false;
++  uint64_t logical=bytes;'''),
++        ('overlayBits, discardRequested())', 'overlayBits, false)'),
++        ('  online = true;', '''  if (!isBig || big.count || !&native_ufs_store_mode || native_ufs_store_mode() != 2 ||
++      discardRequested()) return false;
++  attachStore();
++  if (!iceland_system_resume(overlay, direct, native_data_persist_state, native_data_persist_gpt,
++                             native_data_persist_gpt_after, stage)) {
++    IOLog("NativeRamBlock: OPD2513 refused system disk state=%u header=%u gpt=%u/%u\\n",
++          native_data_persist_state, native_data_persist_header,
++          native_data_persist_gpt, native_data_persist_gpt_after);
++    return false;
++  }
++  online = true;'''),
++        ('Owned RAM block storage', 'OPD2513 APFS system disk'),
++        ('volatile storage; no persistent trust claim', 'SM8850P UFS 4.1 system disk'),
++    ):
++        if code.count(old) != 1:
++            raise SystemExit('Unexpected system-disk insertion point')
++        code = code.replace(old, new)
++    result = out / 'NativeRamBlock.cpp'
++    result.write_text(code)
++    return result
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('--tree', type=Path, default=Path.cwd())
+@@ -147,13 +186,15 @@
+     if not ramblock_cpp.is_file():
+         ramblock_cpp = unixnu / 'drivers/RamBlock/NativeRamBlock.cpp'
+
++    ramblock_dir = ramblock_cpp.parent
++    ramblock_cpp = stage_system_disk(ramblock_cpp, out)
+     includes = [
+         '-I', str(headers_inc),
+         '-I', str(pkg),
+-        '-I', str(ramblock_cpp.parent),
++        '-I', str(ramblock_dir),
+         '-I', str(tree / '.cache/xnu-work/osfmk'),
+     ]
+-    flags = ['-include', str(osx_hdr), '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global']
++    flags = ['-include', str(osx_hdr), '-Wno-missing-designated-field-initializers', '-Wno-unknown-warning-option']
+     for env_key, def_name in (
+         ('UNIXNU_ROOT_OS_UUID', 'ICELAND_OS_VOLUME_UUID'),
+         ('UNIXNU_ROOT_OS_SHA256', 'ICELAND_OS_IMAGE_SHA256'),
+diff --git a/patches/xnu-12377/series b/patches/xnu-12377/series
+--- a/patches/xnu-12377/series
++++ b/patches/xnu-12377/series
+@@ -13,3 +13,4 @@
+ iceland-bootb-switch.patch
+ iceland-pm-lowpowermode.patch
+ iceland-shutdown-watchdog.patch
++iceland-system-ufs.patch

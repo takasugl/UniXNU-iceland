@@ -231,6 +231,16 @@ class AccountTests(unittest.TestCase):
         self.assertIn('ro,', ' '.join(map(str, run.call_args.args)))
         self.assertEqual(sorted(row.args[0] for row in close.call_args_list), [431, 432])
 
+    def test_wait_for_autoclear_without_detaching(self):
+        node = Path('/dev/loop13')
+        with patch.object(Path, 'exists', side_effect=[True, True, False]), \
+                patch.object(account.time, 'sleep') as pause:
+            account._await_release(node)
+            self.assertEqual(pause.call_count, 2)
+        with patch.object(Path, 'exists', return_value=True), patch.object(account.time, 'sleep'), \
+                self.assertRaisesRegex(ValueError, 'still in use'):
+            account._await_release(node)
+
     def test_non_loop_device_never_configured(self):
         source = self.work / 'file'
         source.write_bytes(bytes(4096))
