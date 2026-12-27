@@ -46,6 +46,31 @@ class Pair(unittest.TestCase):
                          ICELAND_FIRST_SEED_OFFSET=str(esp.index(adt.RANDOM)+36),
                          ICELAND_SHIM_BOOT_BYTES=str(len(esp)), ICELAND_SHIM_BOOT_CRC32=f'{zlib.crc32(esp):#010x}')
 
+    def test_screen_log_requires_explicit_pairing(self):
+        kw = self.kw
+        v = volume.esp
+        cfg = kw['files'][v.CONFIG]
+        quiet = v._volatile_config(cfg)
+        text = v._volatile_config(cfg, screen_log=True)
+        self.assertEqual(text, quiet.replace(b'apfs-boot-shim=0', b'apfs-boot-shim=0 vc-text=1'))
+        for arg in (b' vc-text=0', b' vc-text=1', b' vc-text', b' ' + b'x'*1010):
+            with self.subTest(arg=arg[:20]), self.assertRaises(ValueError):
+                v._volatile_config(cfg.replace(b'data-persist=2', b'data-persist=2'+arg), screen_log=True)
+        with self.assertRaises(ValueError):
+            v._volatile_config(cfg, screen_log=1)
+        disk, _, report = v.assemble_volatile(
+            kw['files'], kw['proof'], kw['pins'], native=kw['native'],
+            native_sha256=kw['native_pin'], screen_log=True)
+        self.assertEqual(trial.fb._payload_files(memoryview(disk), first=True)[0], text)
+        diag = dict(kw, esp=disk, esp_pin=digest(disk))
+        with self.assertRaisesRegex(ValueError, 'unmatched'):
+            trial.verify(**diag)
+        flags, page = trial.verify(**diag, screen_log=True)
+        self.assertEqual(page, adt.IMAGE)
+        self.assertEqual(flags['ICELAND_SHIM_BOOT_CRC32'], f"0x{report['esp_crc32']:08x}")
+        self.assertFalse(report['persistent_writes'])
+        self.assertFalse(report['boot_authorized'])
+
     def test_two_signed_tables_and_real_source_required(self):
         self.assertEqual(trial.verify(**self.kw), (self.flags, adt.IMAGE))
         proof = self.kw['proof']

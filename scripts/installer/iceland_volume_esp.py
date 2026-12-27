@@ -286,25 +286,28 @@ def assemble(files, proof, pins):
     return _generate(files, proof, pins, LAYOUT)
 
 
-def _volatile_config(source):
-    """Use the kernel's verified owner mounts, preserving the command-line length."""
+def _volatile_config(source, *, screen_log=False):
+    """Select verified owner mounts. Only explicit RAM diagnostics use the video console."""
     import tomllib
     legacy, owner = b'apfs-boot-shim=1', b'apfs-boot-shim=0'
     config = _config(source).replace(TITLE, VOLATILE_TITLE)
     require(config.count(legacy) == 1 and owner not in config, 'ambiguous APFS boot selector')
-    trial = config.replace(legacy, owner, 1)
+    require(type(screen_log) is bool, 'invalid screen log selection')
+    selector = owner + (b' vc-text=1' if screen_log else b'')
+    trial = config.replace(legacy, selector, 1)
     before, after = (tomllib.loads(b.decode())['entry'][0]['args'] for b in (config, trial))
     # native_owner_cache_prepare rejects a nonzero shim or dyld_flags bit 3.
     # Do not allow a second selector or a dyld override in this trial.
-    require(after == before.replace(legacy.decode(), owner.decode(), 1)
+    require(after == before.replace(legacy.decode(), selector.decode(), 1)
             and len(after.encode()) < 1024 and all(32 <= ord(c) <= 126 for c in after)
+            and not any(arg.partition('=')[0] == 'vc-text' for arg in before.split())
             and [arg for arg in after.split() if arg.partition('=')[0] in
                  ('apfs-boot-shim', 'dyld_flags')] == [owner.decode()],
             'incompatible verified Preboot arguments')
     return trial
 
 
-def assemble_volatile(files, proof, pins, *, native, native_sha256):
+def assemble_volatile(files, proof, pins, *, native, native_sha256, screen_log=False):
     """Offline FAT only. Supply the complete comparison and an independent native pin."""
     require(type(files) is dict, 'expected six independently pinned board inputs')
     files = files.copy()
@@ -312,7 +315,7 @@ def assemble_volatile(files, proof, pins, *, native, native_sha256):
     _volatile_report(proof.audit, files[KERNEL], files[SEED], native, native_sha256)
     _transport(files, proof)
     _volatile_readback(native, files[KERNEL], proof)
-    files[CONFIG] = _volatile_config(files[CONFIG])
+    files[CONFIG] = _volatile_config(files[CONFIG], screen_log=screen_log)
     require(files[CONFIG].count(VOLATILE_TITLE) == 1 and TITLE not in files[CONFIG] and
             len(files[CONFIG]) <= 65536, 'ambiguous volatile config')
     first._check_config(files[CONFIG])
