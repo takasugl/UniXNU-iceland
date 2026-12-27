@@ -60,6 +60,16 @@ python3 -B -m unittest test_iceland_volume_update test_iceland_volume_transactio
 python3 -B uboot/test_system_disk.py
 python3 -B uboot/test_volume_map.py
 
+# 统一盘的只读启动检查
+# 保持顺序为校验来源、检查当前卷位置、逐段核对、再查卷位置。
+# 校验过程中冻结视图，任何一步失败均不得靠旧状态继续。
+# 内存演练中检查位图增长、受保护范围、重开和重定向。禁止依据演练结果授权挂载。
+# 保留 iceland_verified_apfs_role 的强制依赖，禁止用常量或占位逻辑替代。
+python3 -B uboot/test_volume_verifier.py
+python3 -B uboot/test_checkpoint.py
+python3 -B uboot/test_boot_audit.py
+python3 -B uboot/test_xnu_mounts.py
+
 # 设备检查与状态转换
 # 从 App.automatic 追踪到 iceland_probe.py 和 iceland_layout.py。
 # iceland_center.py 的 Store.inspect 读取状态，Store._gate 独立检查操作前提。
