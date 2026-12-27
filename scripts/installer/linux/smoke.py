@@ -32,10 +32,14 @@ assert socket.AF_UNIX and socket.AF_NETLINK
 assert b'nl80211' in subprocess.run(['wpa_supplicant', '-h'], capture_output=True).stdout
 if Path('/opt/iceland/tablet.py').exists():
     import tablet
+    import iceland_rebuild
+    if Path('/opt/UniXNU/kits/XnuPrelink').exists():
+        iceland_rebuild.link.sources()
+        print('PASS pinned local kernel linker and profile')
     if Path('/etc/iceland/first-install').exists():
         import iceland_online, iceland_local, iceland_apple, iceland_account
         iceland_local.check_tools()
-        if iceland_online.available():
+        if iceland_online.tools():
             iceland_account.check_tools()
             iceland_apple.preflight()
             # A synthetic uncompressed LZFSE block exercises the actual loader

@@ -1,8 +1,10 @@
-# Iceland 安装与维护中心 v0.2 rc7
+# Iceland 安装与维护中心 v0.2 rc8
 
 适配国行一加平板 3 Pro（OPD2513 / SM8850P，16 GB + 512 GB）和 macOS 27.3（26C5035r）。参考 [2 Pro v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/v0.16.0) 的[电脑端准备](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/tools/installer/setup_server.py)与[触控向导](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/boot/installer/ui/ui.c)，使用 3 Pro 自己的 B 槽引导和固定存储布局。
 
 **目前是开发候选版，尚无可供普通用户直接下载并完成首装的发行包。** 程序可离线构建和演练。实机曾验证较早版本的只读界面、触控、USB 诊断和 Wi-Fi 扫描。首装写盘、U 盘主机模式、无线关联、首个管理员登录、Android 重置后启动和机身回退仍待验收。
+
+请先读[代码与分发边界](../../DISTRIBUTION.md)。联网版只接受经审核的独立组件和签名清单，由本机[重建内核集合和引导载荷](COMPONENTS.md)。目前需要设备所有者另行准备配套私有材料。缺少这些材料的开发助手会停用联网首装。
 
 ## 先确认你的设备属于哪一类
 
@@ -19,7 +21,7 @@
 
 ### 联网安装
 
-此路径需要完整的启动助手、可用的签名发行通道、Apple 下载服务和稳定的 WPA2 网络。**开发包若提示缺少联网组装工具，就无法运行此路径。** 仅编译本仓库不会得到完整的系统。普通用户无需从 Git 编译内核。
+此路径需要完整的启动助手、可用的签名发行通道、Apple 下载服务和稳定的 WPA2 网络。**开发包若提示缺少联网工具或本机专用组件，就无法运行此路径。** 仅编译本仓库不会得到完整的系统。当前没有经过发布审核的独立内核。
 
 1. **在电脑上临时启动一次**　先备份个人资料。用独立可信渠道核对启动助手的 SHA-256，再打开它。需要 Python 3.11+、可用的 Android platform-tools 和数据线。输入 Y 后，程序检查原厂 Fastboot 的机型、B 槽、解锁和启动状态，自动完成两段内存传输。看到「你好」才表示向导已启动。
 2. **在平板上检查并联网**　确认是原厂 Android，电量至少 50%。连接 Wi-Fi，核对时间。选择简体中文或美国英语，设置本地管理员及密码。若未出现联网安装入口，请检查助手是否包含完整工具。
@@ -63,7 +65,7 @@ python3 -B scripts/installer/linux/install.py "$SETUP" --sha256 "$RAM_PIN"
 - 接管需要至少 30% 电量和本次会话创建的外置引导备份。支持只有一个可用分区的 FAT32、exFAT 或 ext4 U 盘，至少 120 MiB 可用。备份含 boot_b、主备 GPT、系统头及 Data 元数据，不含个人文件。内存副本重启后丢失。
 - 已有入口可从 Wi-Fi 或 U 盘根目录的 `Iceland-Update` 获取匹配的内核与驱动，验证签名及摘要后写入非活动位置。回退位置独立于 Android A/B 槽。版本试用只有一次，重启后需回维护中心确认。未确认时后续正常启动回到已确认版本。若设备卡死可能需人工重启。
 - 已接管的 plus32 可在重新备份后移除入口。仅还原原始引导头，保留维护区，不重放旧分区表或 Data 元数据。新装设备可恢复内嵌首装版本，不提供还原 plus32 的选项。
-- 更新仓库固定为 `takasugl/UniXNU-iceland`。引导更新使用 `opd2513-boot-stable`，联网首装组件使用 `opd2513-first-stable`。没有相应签名发布时请选择本地来源。推送源码不会发布更新。
+- 更新仓库固定为 `takasugl/UniXNU-iceland`。引导更新使用 `opd2513-components-boot-stable`，联网首装组件使用 `opd2513-components-first-stable`。没有相应签名发布时请选择本地来源。推送源码不会发布更新。
 
 ### 维护区域
 

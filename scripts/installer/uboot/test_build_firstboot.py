@@ -110,6 +110,7 @@ class BuildTests(unittest.TestCase):
             args.packed.write_bytes(gzip.compress(fixtures.payload(kernel, seed), compresslevel=1, mtime=0))
             report = tool.build(args)
             template = (args.output / 'template.bin').read_bytes()
+            self.assertEqual(fb._streams(template)[0], (args.output / 'loader.gz').read_bytes())
             self.assertEqual(report['template_sha256'], fb.digest(template))
             self.assertEqual(report['seed_id'], sid)
             self.assertFalse(report['device_tested'])

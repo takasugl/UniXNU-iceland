@@ -26,7 +26,8 @@ MODULES = ('rfkill', 'qcom-rng', 'qcom_stats', 'pwrseq-qcom-wcn', 'pci-pwrctrl-p
 TOUCH = ('spi-geni-qcom', 'nt36536_ts')
 INSTALL_MODULES = ('iceland_fresh', 'iceland_stock_gpt', 'iceland_firstboot', 'iceland_clean',
                    'iceland_media', 'iceland_origin', 'iceland_transaction', 'iceland_install_ui',
-                   'iceland_online', 'iceland_apple', 'iceland_account', 'iceland_local', 'iceland_adt')
+                   'iceland_online', 'iceland_apple', 'iceland_account', 'iceland_local', 'iceland_adt',
+                   'iceland_link', 'iceland_rebuild', 'iceland_components', 'iceland_esp')
 # These are independent device probes, so ath12k's ELF dependencies do not
 # pull them in. In particular the WLAN firmware uses QRTR over MHI, not SMD.
 WLAN_ALIASES = {
@@ -253,6 +254,9 @@ def verify(root):
 
 
 def check_mode(args):
+    check(not getattr(args, 'local_parts', None) or (args.operator and
+          (args.resident or (args.first_install and args.apfs_tools))),
+          'private parts are only for a local online installer or resident operator')
     check(bool(getattr(args, 'reference', None)) == bool(getattr(args, 'apfs_tools', None))
           and (not getattr(args, 'reference', None) or args.first_install),
           'supply --reference and --apfs-tools together for first install only')
@@ -293,6 +297,30 @@ def scripts(root, args):
         (root / 'etc/iceland/usb-host.pub').write_bytes(raw)
     for name in ('scripts/dual_sys/gpt.py', 'drivers/DarwinBoot/Test/packed_ramdisk.py'):
         install(args.unixnu / name, root / 'opt/UniXNU' / name)
+    if args.operator and (args.resident or args.apfs_tools):
+        os.environ['UNIXNU_ROOT'] = str(args.unixnu.resolve())
+        sys.path.insert(0, str(HERE.parent))
+        import iceland_link as link
+        import iceland_rebuild as rb
+        files, profile = link.sources(args.unixnu)
+        for name, data in files.items():
+            target = root / 'opt/UniXNU' / link.TOOLS / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        config = root / 'opt/UniXNU' / link.PROFILE
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_bytes(profile)
+        install(args.unixnu / link.TOOLS / 'LICENSE', root / 'usr/share/doc/XnuPrelink/LICENSE')
+        if args.local_parts:
+            kind = 'first' if args.first_install else 'boot'
+            keys = {p.name for p in args.local_parts.iterdir()}
+            check(bool(rb.names(kind) - keys) and rb.names(kind) - keys <= rb.PUBLIC,
+                  'invalid local component selection')
+            dest = root / 'opt/iceland-private' / kind
+            dest.mkdir(mode=0o700, parents=True)
+            for name, data in rb.read_parts(args.local_parts, kind, subset=keys).items():
+                (dest / name).write_bytes(data)
+                (dest / name).chmod(0o600)
     for name in ('tablet', 'iceland_layout', 'iceland_probe', 'iceland_backup', 'iceland_center',
                  'iceland_screen', 'iceland_update', 'iceland_usb', 'iceland_wifi',
                  'iceland_diag', 'iceland_health', 'iceland_ncm', *INSTALL_MODULES):
@@ -348,6 +376,7 @@ def main():
     parser.add_argument('--operator', action='store_true', help='allow manual confirmation UI, no automatic install')
     parser.add_argument('--first-install', action='store_true', help='enable the OPD2513 stock installation UI')
     parser.add_argument('--apfs-tools', type=Path, help='output directory of apfs_tools.py')
+    parser.add_argument('--local-parts', type=Path, help='private local rebuild inputs, never for distribution')
     parser.add_argument('--reference', type=Path, help='local onepluspad-2pro-macos v0.16.0 checkout')
     parser.add_argument('--resident', action='store_true', help='staging a resident maintenance environment')
     parser.add_argument('--usb-host-public', type=Path, help='optional USB diagnostics host public key (read-only RAM only)')

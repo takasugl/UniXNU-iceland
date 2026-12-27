@@ -12,9 +12,14 @@ import iceland_wifi as wifi
 from iceland_layout import require
 
 
-def available():
+def tools():
     flag = Path("/etc/iceland/online-tools")
     return flag.is_file() and not flag.is_symlink() and flag.read_bytes() == b"OPD2513-online-v1"
+
+
+def available():
+    from iceland_rebuild import LOCAL
+    return tools() and (LOCAL / 'first').is_dir()
 
 
 def _inputs(model, key, progress, expected):
@@ -25,7 +30,7 @@ def _inputs(model, key, progress, expected):
     require(model.get("fresh") and model.get("unlocked") and fresh.armed(), "仅支持已解锁的原厂设备")
     require(not model.get("resume") or model.get("local_resume"), "请使用原来的安装 U 盘续装")
     require(fresh.inspect() == model, "设备状态已变化，请重新检查")
-    require(available(), "当前启动助手未包含联网安装工具，请使用完整版")
+    require(available(), "请使用包含本机专用组件的完整版，不能从网上下载整包")
     progress("正在确认平板安装环境…")
     local.preflight()
     account.preflight()
@@ -33,7 +38,7 @@ def _inputs(model, key, progress, expected):
     require(wifi.status(), "请先连接 Wi-Fi")
     prior = local.inspect(model)
     require(bool(prior) == bool(model.get("local_resume")), "续装记录不一致")
-    progress("正在从 GitHub 获取并验证板级组件…")
+    progress("正在验证独立组件并在本机重建启动环境…")
     raw, sig, files = media.board(None, key, online=True, pinned=prior["source_id"] if prior else None)
     identity = probe.digest(raw)
     require(not prior or prior["source_id"] == identity, "请使用与中断前相同的签名组件")

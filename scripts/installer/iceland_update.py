@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """OPD2513 signed release reader. No device access, extraction or activation.
 
-A release consists of exactly three inputs: manifest.json, manifest.sig (a
-raw Ed25519 signature over the exact JSON bytes), and one complete image.
+Private offline media consist of manifest.json, manifest.sig and a local image.
+Online mode only retrieves authenticated recipes and reviewed components.
 The caller pins the repo and public key separately, and supplies a trusted
 monotonic version floor. check() authenticates only metadata. stage() copies
 into a private new directory and publishes it atomically after all checks.
@@ -171,8 +171,11 @@ def _source(repo, kind, offline, name, limit, exact=None):
         with _regular(folder / name, limit, exact) as src:
             yield src
         return
-    tag = kind if re.fullmatch(r'first-[0-9a-f]{64}', kind) else kind + '-stable'
-    url = f'https://github.com/{repo}/releases/download/opd2513-{tag}/{name}'
+    import iceland_rebuild as rb
+    _require(repo == REPO and re.fullmatch(r'(first(-[0-9a-f]{64})?|boot)', kind)
+             and name in rb.PUBLIC | rb.DESCRIPTORS, 'network input is not an approved component')
+    tag = kind if kind.startswith('first-') else kind + '-stable'
+    url = f'https://github.com/{repo}/releases/download/opd2513-components-{tag}/{name}'
     request = urllib.request.Request(url, headers={'User-Agent': 'IcelandUpdater/0.2',
                                                    'Accept-Encoding': 'identity'})
     try:
@@ -300,6 +303,10 @@ def _get(current, public_key, kind, repo, offline, dest, expected_sha256):
                     size=None, sha256=None, file=None)
     if expected_sha256 is not None:
         _require(meta['sha256'] == expected_sha256, 'release changed since check')
+    recipe = None
+    if offline is None and meta['version'] > current:
+        import iceland_rebuild as rb
+        recipe = rb.get_recipe(kind, kind, raw, public_key)
     if meta['version'] == current or dest is None:
         return dict(meta, status='current' if meta['version'] == current else 'available')
     base = Path(dest).absolute()
@@ -309,7 +316,13 @@ def _get(current, public_key, kind, repo, offline, dest, expected_sha256):
              not info.st_mode & 0o022, 'unsafe staging directory')
     tmp = Path(tempfile.mkdtemp(prefix='.partial-', dir=base))
     try:
-        with _source(repo, kind, offline, meta['file'], meta['size'], meta['size']) as src:
+        if offline is None:
+            import io
+            local = rb.rebuild(kind, kind, raw, public_key, recipe=recipe)
+            source = io.BytesIO(local[meta['file']])
+        else:
+            source = _source(repo, kind, offline, meta['file'], meta['size'], meta['size'])
+        with source as src:
             with (tmp / meta['file']).open('x+b') as out:
                 _require(_digest(src, meta['size'], out) == meta['sha256'], 'image sha256 mismatch')
                 _sync(out)

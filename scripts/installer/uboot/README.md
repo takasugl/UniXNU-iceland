@@ -28,6 +28,8 @@ shasum -a 256 "$OUT/BASE.dbr" "$OUT/art/menu.bmp"
 
 ### 2. 配套编译 XNU 和 BootShim
 
+使用组件流程时先按[本地重建](../COMPONENTS.md)生成可重复的 ESP。首装版只在符合 [uefi_flags.py](uefi_flags.py) 头部摘要的私有 UEFI 副本中应用 [ADT 补丁](iceland-uefi-adt.patch)。运行 `python3 -B uefi_flags.py "$OUT/ESP.img"`，用输出的五项定义替换原先两项再编译。每次改变 ESP 或布局都要重新生成参数、构建并验收配套的 UEFI。已有旧版不适用。
+
 `DEVICE_COPY` 指向用户 fork 在 `2cddb4c3` 的全新独立构建副本。下面的命令检查基线并仅在副本中修改存储驱动和构建脚本。不要在正在开发的工作树上应用补丁。把上一步的 `BASE.dbr` 放到当前主机的 `OUT` 下，先核对其摘要。
 
 ```sh
@@ -112,9 +114,11 @@ python3 -B build_firstboot.py \
 
 驻留版必须带操作确认标记，不带首装标记、USB 诊断公钥、旧部署包或离线更新包。首装向导另行构建，使用 `make_rootfs.py --operator --first-install`，两个构建阶段均不加 `--resident`。两个环境需要同一发布公钥。驻留版只取第二阶段 `linux-efi-kit.img`，上限 192 MiB。
 
-`build_firstboot.py` 在临时 U-Boot 副本中生成四菜单，核对 Android 引导源码、板级配置、Linux 内核、handoff DTB 和菜单环境的固定摘要。其他版本需重新验收。输出包含 `template.bin`、`build.json` 和 `SHA256SUMS`。此时没有签名，报告中的 `device_tested` 为假。
+`build_firstboot.py` 在临时 U-Boot 副本中生成四菜单，核对 Android 引导源码、板级配置、Linux 内核、handoff DTB 和菜单环境的固定摘要。其他版本需重新验收。输出包含供[本地重建](../COMPONENTS.md)使用的私有 `loader.gz`、`template.bin`、`build.json` 和 `SHA256SUMS`。此时没有签名，报告中的 `device_tested` 为假。
 
 ### 4. 在独立签名主机离线签名和复核
+
+以下输出仅供个人离线使用。不要将签名目录、`iceland_sign.py` 输出或校验过的整包上传为附件。网络通道请使用[独立组件流程](../COMPONENTS.md)。
 
 准备 OpenSSL 3、`lz4`、Python 3.11 或更高版本及配套源码。`OWNER_KEY` 指向由当前用户独占的 Ed25519 私钥文件，权限建议为 `0600`。私钥应位于仓库、两个输入目录和输出目录之外，不能使用符号链接或额外的硬链接。签名前先核对构建来源、种子摘要和驻留包摘要。以下复核使用独立取得的公钥。
 

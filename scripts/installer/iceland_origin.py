@@ -100,6 +100,11 @@ def validate_update(payload: bytes, seed_id: str) -> None:
 def validate_legacy_update(payload: bytes) -> None:
     """Legacy plus32 uses a different, fixed Data image from first installations."""
     kernel, seed = _update_files(payload, first=False)
+    validate_legacy_files(kernel, seed)
+
+
+def validate_legacy_files(kernel: bytes, seed: bytes) -> None:
+    """Check the same fixed Data binding at packaging time and at update time."""
     require(len(seed) == probe.SEED_BYTES and digest(seed) == probe.SEED_SHA256,
             '更新包与当前双系统的 Data 基础映像不匹配')
     logical, regions = layout.packed.regions(seed)

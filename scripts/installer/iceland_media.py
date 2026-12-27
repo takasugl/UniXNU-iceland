@@ -115,6 +115,11 @@ def board(folder, key, *, online=False, pinned=None):
             and re.fullmatch("[0-9a-f]{64}", pair[1]),
             "组件索引无效",
         )
+    if online:
+        import iceland_rebuild
+        return raw, sig, iceland_rebuild.rebuild(channel, "first", raw, key)
+    for name, limit in BOARD.items():
+        pair = doc["files"][name]
         data = fetch(name, limit, pair[0])
         require(probe.digest(data) == pair[1], "组件校验失败")
         result[name] = data

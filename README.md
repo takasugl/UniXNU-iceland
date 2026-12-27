@@ -10,7 +10,8 @@
 
 **一加平板 3 Pro（OnePlus Pad 3 Pro，`OPD2513` / `OP6547L1`）** 的纯源码 UniXNU Format 2 设备仓库，硬件平台为高通 **SM8850P（第五代骁龙 8 至尊版 / Snapdragon 8 Elite Gen 5）**、16 GB 内存（macOS 可用 `13.50 GiB`）、13.2 英寸 3392×2400 **120 / 144 Hz** 双 DSI 屏幕、UFS 4.1 与 Adreno 840 GPU，目标系统为 **macOS 27.3（`26C5035r`，`arm64e`）**。
 
-> **严格零二进制规范**：本仓库**仅包含源码、设备树、内核补丁、ABI 元数据 JSON、构建脚本与纯文本启动日志**。任何闭源固件（`.bin`/`.fw`/`.mbn`/`.tlv`/`.img`）、IPSW/DMG/AEA 镜像、kernelcache、Mach-O/ELF 二进制或编译产物均**不会**进入 Git 工作区或提交历史。
+> **[安装与维护中心 v0.2](scripts/installer/README.md) · [代码与分发边界](DISTRIBUTION.md)**
+> 本分支只接收经审核的源码、构建描述、文档与测试。AI 和人工提交均须先[启用上传检查](DISTRIBUTION.md#每次提交和推送)。独立组件单独审核，内核集合和启动载荷在本地重建。固件、安装产物和设备日志禁止上传。当前处于开发验证阶段。
 
 ### 硬件基线（`OPD2513` / `OP6547L1`）
 
@@ -120,7 +121,8 @@
 
 Source-only UniXNU Format 2 device repository for **OnePlus Pad 3 Pro** (`OPD2513` / `OP6547L1`, Qualcomm **SM8850P / Snapdragon 8 Elite Gen 5**, 16 GB RAM with `13.50 GiB` usable in macOS, 3392×2400 **120 / 144 Hz** dual-DSI panel, UFS 4.1, Adreno 840), targeting **macOS 27.3 (`26C5035r`, `arm64e`)**.
 
-> **Zero-Binaries Policy**: This repository contains **source code, device trees, kernel patches, ABI metadata JSON, build scripts, and plain-text logs only**. No proprietary firmware blobs (`.bin`/`.fw`/`.mbn`/`.tlv`/`.img`), IPSW/DMG/AEA files, kernelcaches, Mach-O/ELF binaries, or compiled archives are stored in Git or Git history.
+> **[Installer and maintenance](scripts/installer/README.md) · [Distribution policy](DISTRIBUTION.md)**
+> Only reviewed source, build metadata, documentation and tests belong in Git. Enable pre-commit and pre-push checks for both human and AI changes. Review independent components separately and assemble locally. Keep firmware, completed builds and device logs private. Development version.
 
 ### Hardware Baseline (`OPD2513` / `OP6547L1`)
 

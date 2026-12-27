@@ -27,12 +27,12 @@ def wireless(app, wrong_time):
     elif app.model.get("local_resume"):
         if not app.busy:
             app.button((296, 968, 569, 1066), "上一步", "back")
-            message = "请使用包含联网安装工具的启动助手" if app.ip else "请连接 Wi-Fi 继续上次安装"
+            message = "请使用包含原本机组件的启动助手" if app.ip else "请连接 Wi-Fi 继续上次安装"
             app.text(848, 1017, message, 28, GRAY, "mm")
     else:
         app.footer("使用安装 U 盘", "skip")
         if app.ip and app.operator and app.networks and not app.busy and not app.message:
-            app.text(848, 1128, "当前开发版未包含联网安装工具，仍可使用已制作的安装 U 盘。", 25, GRAY, "mm")
+            app.text(848, 1128, "缺少联网工具或本机组件，仍可使用已制作的安装 U 盘。", 25, GRAY, "mm")
 
 
 def account(app):
@@ -45,7 +45,7 @@ def account(app):
             value = "•" * len(value)
         hint = "以小写字母开头" if key == "name" else "点此输入"
         app.option(495 + i * 114, title, value or hint, "field-" + key, height=98)
-    app.text(848, 881, "将从 Apple 获取系统，从 GitHub 获取签名驱动。预计下载约 14 GB。", 25, GRAY, "mm")
+    app.text(848, 881, "从 GitHub 获取独立组件，从 Apple 获取系统，在本机组装。预计下载约 14 GB。", 25, GRAY, "mm")
     app.footer("检查安装条件", "verify-direct")
 
 

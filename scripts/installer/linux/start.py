@@ -33,6 +33,12 @@ LIMITS = {LOADER: 1 << 20, KIT: LIMIT, RAMDISK: LIMIT, LEGACY: 1 << 20}
 FIRST = "etc/iceland/first-install"
 ONLINE = "etc/iceland/online-tools"
 ONLINE_FILES = (
+    "opt/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml",
+    "opt/UniXNU/kits/XnuPrelink/fixtures/fileset-26C5035r-symbols.json",
+    "usr/share/doc/XnuPrelink/LICENSE",
+    *(f"opt/UniXNU/kits/XnuPrelink/{tool}.py" for tool in
+      ("emit_prelink", "fileset_emit", "fileset_layout", "fileset_match", "fileset_names",
+       "fileset_segmented", "fileset_shape", "kc_image", "native_prelink")),
     "opt/iceland/apple_aea.py", "lib/liblzfse.so.1", "lib/modules/apfs.ko",
     "opt/iceland/bin/apfsck", "opt/iceland/bin/mkapfs", "usr/bin/unshare",
     "usr/sbin/mke2fs", "usr/sbin/e2fsck", "etc/mke2fs.conf",
@@ -70,6 +76,10 @@ INSTALL_MODULES = (
     "account",
     "local",
     "adt",
+    "components",
+    "esp",
+    "link",
+    "rebuild",
 )
 NATIVE = {
     "product": "canoe",
@@ -286,7 +296,8 @@ def describe(files, *, resident, legacy=False):
         required.update(ONLINE_FILES)
     if legacy and not first and not operator and not resident:
         # The older diagnostic runtime does not import the online path.
-        optional = {f"opt/iceland/iceland_{name}.py" for name in ("online", "apple", "account", "local", "adt")}
+        optional = {f"opt/iceland/iceland_{name}.py" for name in
+                    ("online", "apple", "account", "local", "adt", "components", "esp", "link", "rebuild")}
         if not optional.intersection(entries):
             extended -= optional
     if not legacy or first or operator or resident or extended.intersection(entries):

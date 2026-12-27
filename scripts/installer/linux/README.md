@@ -10,7 +10,7 @@
 
 完整版联网安装的用户操作见[首装流程](../README.md)。一个助手包含经过构建端核对的 U-Boot 和 Linux。对用户只有一次启动操作，内部仍有两次 Fastboot RAM 传输，无需制作 U 盘或在宿主机新建账户。电脑需要 Python 3.11+ 和可执行的 `fastboot`。不需要 Git、编译器或 lz4。使用前核对整个助手的独立可信 SHA-256，内置校验不能认证可执行代码本身。
 
-开发包提示缺少联网工具时，平板不会显示联网创建账户入口。签名组件未发布或 Apple 下载预检失败时不能确认清除。任何版本的助手都不能当作 `fastboot flash` 的输入。
+开发包提示缺少联网工具或本机专用组件时，平板不会显示联网创建账户入口。签名组件未发布或 Apple 下载预检失败时不能确认清除。任何版本的助手都不能当作 `fastboot flash` 的输入。
 
 ## 在 Mac 上核对 U 盘首装包
 
@@ -204,7 +204,7 @@ python3 -B "$L/start.py" "$OUT/ram"
 
 ## 分别生成首装与驻留包
 
-继续使用上面的两个函数。`SETUP` 是仓库外新的发布目录。这里的 `make_ram.py` 从 initramfs 识别首装模式，只有 `make_rootfs.py` 和 `start.py` 接收 `--first-install`。驻留第二段有 192 MiB 上限，首装包不能充当驻留包。以下命令没有设备操作。
+继续使用上面的两个函数。`SETUP` 是仓库外新的私人构建目录。这里的 `make_ram.py` 从 initramfs 识别首装模式，只有 `make_rootfs.py` 和 `start.py` 接收 `--first-install`。驻留第二段有 192 MiB 上限，首装包不能充当驻留包。以下命令没有设备操作。
 
 ```sh
 SETUP="$OUT/setup"
@@ -222,7 +222,9 @@ python3 -B "$L/start.py" "$SETUP/ram" --first-install
 
 构建者应把首装清单的 SHA-256 独立交付给验证者。未指定摘要的 `start.py` 只能核对本地内部一致性，不允许传送。`start.py` 不接受驻留构建作为临时启动包。驻留镜像的格式、内核、设备树、权限和公钥由模板构建器及签名工具检查。
 
-## 打包完整联网工具
+## 打包联网工具
+
+以下命令只构建工具测试版。配套的 UniXNU 树还需包含固定版 XnuPrelink、随附许可、符号映射及系统配置。缺少本机专用材料时，联网安装停用。私有完整构建另需给首装的 `build_iceland_rootfs` 传入 `--local-parts "$LOCAL_FIRST"`，驻留构建则传入 `--local-parts "$LOCAL_BOOT"`。具体目录见[组件与本地重建](../COMPONENTS.md)。禁止上传生成的助手或驻留环境。
 
 在上述 ARM64 构建环境中，使用相同的两个构建函数。联网启动助手还需要 Linux 7.3 对应内核构建树、`CONFIG_NAMESPACES=y`、内置 ext4、至少三个空闲 loop 设备，以及 e2fsprogs、util-linux、python3-cryptography、python3-cffi-backend、OpenSSL 3 和 Mozilla 根证书。参考工程使用 [v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83)，其路径由 `ERHAI` 指定。`APFS_SOURCES` 是按 [apfs_tools.py](apfs_tools.py) 和该工程 `pins/image-tools.lock.toml` 准备的本地目录，包含 `linux-apfs-rw-03187127.tar.gz` 和 `apfsprogs-1bd1c1c2.tar.gz`。内核工具和四个补丁都要通过摘要检查。不要挪用其他平板的内核或模组。
 
@@ -259,7 +261,7 @@ python3 -B "$OUT/Iceland.command" --check
 
 `ONLINE_PIN` 取自可信构建记录。`--check` 只离线校验，不枚举 USB。助手也可封装前一节的 U 盘版，缺少在线工具时会明确提示。联网版引入参考工程的 GPL-2.0-only 组件 `tools/apple_aea.py`，另有内核、字体、第三方库和固件等独立许可。这里的构建仅供本地验证，禁止上传私有固件、个人平台数据及本地镜像。任何分发安排都要单独审查授权和对应源码义务。
 
-平板在清除前验证工具和设备、下载并核实用户 fork 的 `opd2513-first-stable`，通过 Apple 的固定 BuildManifest 字节范围核对系统版本。签名索引的原始 SHA-256 用于绑定本次安装。续装优先使用 `opd2513-first-<清单摘要>`，缺少该标签时仅接受内容相同的稳定版本。发布流程若变更稳定通道，须保留可用的旧版本及其签名。代码本身不会创建 Release。
+平板在清除前验证工具和设备、下载并核实用户 fork 的 `opd2513-components-first-stable`，通过 Apple 的固定 BuildManifest 字节范围核对系统版本。签名索引的原始 SHA-256 用于绑定本次安装。续装优先使用 `opd2513-components-first-<清单摘要>`，缺少该标签时仅接受内容相同的稳定版本。发布流程若变更稳定通道，须保留可用的旧版本及其签名。代码本身不会创建 Release。
 
 只有用户明确同意清除后，才允许在旧 Android 用户区内创建机身引导备份。固定位置处于新布局 Data 之后、维护区之前，离维护区起点 200 MiB。联网首装只允许固定布局，64 GiB ext4 缓存受 loop 的起点和长度限制。中断后重新核对原始 A/B、GPT、来源和安装步骤，验证缓存内容再继续。账户信息不参与下载和续装索引。Apple 正式服务、目录模板、APFS 读写、系统首次登录和实际掉电恢复均须实机验收。
 

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Run only the reviewed bytes. Do not forward the remote URL to Python.
+exec python3 -I -B -c '
+from hashlib import sha256
+from pathlib import Path
+import sys
+p = Path("tools/source_guard.py")
+try:
+    source = p.read_bytes() if p.is_file() and not p.is_symlink() else b""
+except OSError:
+    source = b""
+if sha256(source).hexdigest() != "ecbadfa23354aea3177982143f0ad09b52e87e999d88b19425416ff8ab922bc1":
+    sys.exit("tools/source_guard.py — 门禁程序缺失或已改变，请先核对版本")
+exec(compile(source, str(p), "exec"))
+' --pre-push

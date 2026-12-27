@@ -213,7 +213,7 @@ class SignedUpdateTests(unittest.TestCase):
 
     @mock.patch('urllib.request.build_opener')
     def test_only_direct_404_is_unpublished(self, opener):
-        address = f'https://github.com/{up.REPO}/releases/download/opd2513-boot-stable/manifest.json'
+        address = f'https://github.com/{up.REPO}/releases/download/opd2513-components-boot-stable/manifest.json'
         def error(code, url=address):
             return urllib.error.HTTPError(url, code, 'HTTP failure', {}, None)
         call = opener.return_value.open
@@ -234,12 +234,14 @@ class SignedUpdateTests(unittest.TestCase):
             call.side_effect = [Reply(self.manifest.read_bytes()), Reply(self.sig.read_bytes(), 64), bad]
             with self.assertRaises(up.UpdateError):
                 up.stage(self.cache, current=36, public_key=self.pub)
-            self.assertEqual(list(self.cache.iterdir()), [])
+            self.assertFalse(self.cache.exists() and list(self.cache.iterdir()))
+        # A legacy server returning a complete image in place of the recipe
+        # is rejected, even when the old image and signature are valid.
         call.side_effect = [Reply(self.manifest.read_bytes()), Reply(self.sig.read_bytes()),
-                            Reply(data, len(data))]
-        result = up.stage(self.cache, current=36, public_key=self.pub)
-        self.assertEqual(result['status'], 'staged')
-        self.assertEqual(Path(result['path']).read_bytes(), data)
+                            Reply(data, len(data)), Reply(self.sig.read_bytes())]
+        with self.assertRaises(up.UpdateError):
+            up.stage(self.cache, current=36, public_key=self.pub)
+        self.assertFalse(any('boot.img' in args[0][0].full_url for args in call.call_args_list))
 
     def test_signer_refuses_overwrite_or_exposed_private_key(self):
         with self.assertRaisesRegex(up.UpdateError, 'already exists'):

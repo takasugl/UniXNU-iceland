@@ -20,6 +20,9 @@ import iceland_firstboot as boot
 import iceland_media as media
 import iceland_probe as probe
 import iceland_sign
+import iceland_rebuild as rebuild
+import components_export
+from test_iceland_rebuild import synthetic_parts, split
 from iceland_layout import BLOCK
 import test_iceland_origin as origin
 from test_iceland_clean import seed
@@ -93,7 +96,24 @@ class Installation(unittest.TestCase):
         f.t = boot.export_template(gzip.compress(binary, mtime=0), packed, **fixture.pins)
         f.template.write_bytes(f.t)
         f.sign()
-        if not direct:
+        if direct:
+            # This scaled 2 MiB fixture cannot hold a production FAT. Its signed
+            # streams still go through the original board and disk verification.
+            parts = synthetic_parts()
+            parts.update({'loader.gz': gzip.compress(binary, mtime=0), 'resident.img': f.kit,
+                          'kernel.macho': fixture.kernel, 'scratch-data.img': base})
+            args = split(f.root, 'first', parts)
+            self.enterContext(patch.object(rebuild, 'LOCAL', f.root / 'private'))
+            self.enterContext(patch.object(rebuild.link, 'prelink', return_value=fixture.kernel))
+            self.enterContext(patch.object(rebuild.esp, 'pack', return_value=packed))
+            components_export.export(**args, key=f.key)
+            self.assertEqual({p.name for p in args['out'].iterdir()}, rebuild.DESCRIPTORS | {'unixnu.toml'})
+            private = f.root / 'reconstructed'
+            components_export.reconstruct(kind='first', key=f.pub, source=args['out'],
+                                          local=args['local'], out=private)
+            self.assertEqual((private / 'template.bin').read_bytes(), f.t)
+            self.assertEqual((private / 'resident.img').read_bytes(), f.kit)
+        else:
             self.verify_on_mac(f)
         changes, present, profile = clean.build(base, clean.root_header(), seed(2))
         if not direct:
@@ -233,9 +253,9 @@ class Installation(unittest.TestCase):
                 return read(repo, kind, directory, name, limit, exact)
             self.assertIsNone(directory)
             self.assertEqual(repo, media.update.REPO)
-            self.assertIn(name, {"manifest.json", "manifest.sig", *media.BOARD})
+            self.assertIn(name, rebuild.DESCRIPTORS | {'unixnu.toml'})
             calls.append((kind, name))
-            return read(repo, kind, f.out, name, limit, exact)
+            return read(repo, kind, f.root / 'candidate', name, limit, exact)
 
         fake(media.update, "_source", None).side_effect = fetch
         def attempt(confirm=None):

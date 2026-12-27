@@ -51,6 +51,9 @@ def launch(path, expected, *, check_only=False):
                     paths[name].chmod(0o400)
         print("一加平板 3 Pro  ·  两段内存启动文件校验通过")
         print("已包含联网组装工具" if record["online_tools"] else "开发测试版，缺少联网组装工具，不能直接联网安装")
+        if record["online_tools"] and not record.get("local_parts"):
+            print("开发测试版，缺少本机专用组件，联网首装已停用")
+        print("含本地固件，仅供设备所有者自用，请勿上传或分发。")
         if check_only:
             return
         print("请先备份个人文件。仅接入一台已解锁的 OPD2513，停在原厂 Fastboot。")
@@ -68,6 +71,7 @@ def build(directory, digest, output):
     files, report = start.check(directory, digest, first_install=True)
     embedded = start._members(start._inflate(start._segments(files[start.KIT])[1]))
     report["online_tools"] = start.ONLINE in embedded
+    report["local_parts"] = "opt/iceland-private/first/KernelCache" in embedded
     code = Path(__file__).read_text()
     code = code.replace("\nSEALED = None\n", "\nSEALED = " + repr(report) + "\n")
     start.require("\nSEALED = {" in code, "助手未封装")

@@ -184,13 +184,15 @@ def build(args):
         stage.mkdir(mode=0o700)
         path = stage / 'template.bin'
         path.write_bytes(template)
+        (stage / 'loader.gz').write_bytes(loader)
         report = fb.verify_template(regular(path, len(template)), template_sha256=digest(template),
                                     kit_size=size, kit_sha256=sha)
         report.update(model='OPD2513', default='macos', loader_bytes=len(loader),
                       device_tested=False, signed=False)
         metadata = (json.dumps(report, indent=2, sort_keys=True) + '\n').encode()
         (stage / 'build.json').write_bytes(metadata)
-        (stage / 'SHA256SUMS').write_text(f'{digest(template)}  template.bin\n{digest(metadata)}  build.json\n')
+        (stage / 'SHA256SUMS').write_text(f'{digest(template)}  template.bin\n{digest(metadata)}  build.json\n'
+                                          f'{digest(loader)}  loader.gz\n')
         require(not os.path.lexists(dest), 'destination appeared during build')
         stage.rename(dest)
     return report

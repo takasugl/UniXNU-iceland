@@ -1,0 +1,162 @@
+diff --git a/Platforms/OnePlus/icelandPkg/Drivers/IcelandBootMemoryDxe/IcelandBootMemoryDxe.c b/Platforms/OnePlus/icelandPkg/Drivers/IcelandBootMemoryDxe/IcelandBootMemoryDxe.c
+--- a/Platforms/OnePlus/icelandPkg/Drivers/IcelandBootMemoryDxe/IcelandBootMemoryDxe.c
++++ b/Platforms/OnePlus/icelandPkg/Drivers/IcelandBootMemoryDxe/IcelandBootMemoryDxe.c
+@@ -523,69 +523,141 @@
+ #define SHIM_LARGE_PAYLOAD_BASE  0xAB800000ULL
+ #define SHIM_LARGE_PAYLOAD_SIZE  0x0C800000U
+
+ #if defined (ICELAND_INITRD_PROBE) || defined (ICELAND_SHIM_PAYLOAD_PROBE) || defined (ICELAND_SHIM_BOOT_BYTES)
+ STATIC
+ EFI_STATUS
+ CheckPayloadMapping (
+   IN CONST RANGE  *Payload
+   )
+ {
+   EFI_STATUS                       Status;
+   EFI_GCD_MEMORY_SPACE_DESCRIPTOR  Region;
+
+   Status = gDS->GetMemorySpaceDescriptor (Payload->Base, &Region);
+   if (EFI_ERROR (Status) ||
+       (Region.GcdMemoryType != EfiGcdMemoryTypeSystemMemory) ||
+       ((Region.Attributes & EFI_MEMORY_RP) != 0) ||
++#ifdef ICELAND_FIRST_ADT
++      ((Region.Attributes & EFI_MEMORY_RO) != 0) ||
++#endif
+       (Region.BaseAddress > Payload->Base) ||
+       (Payload->End - Region.BaseAddress > Region.Length))
+   {
+     return EFI_NO_MAPPING;
+   }
+
+   return EFI_SUCCESS;
+ }
+ #endif
+
++#if defined (ICELAND_FIRST_ADT) && !defined (ICELAND_SHIM_BOOT_BYTES)
++#error First-install ADT requires the BootShim ESP
++#endif
++
+ #ifdef ICELAND_SHIM_BOOT_BYTES
+ STATIC_ASSERT ((ICELAND_SHIM_BOOT_BYTES > 0) &&
+                (ICELAND_SHIM_BOOT_BYTES <= SHIM_LARGE_PAYLOAD_SIZE) &&
+                ((ICELAND_SHIM_BOOT_BYTES % RAM_BLOCK_SIZE) == 0), "Invalid Iceland shim disk size");
++
++#ifdef ICELAND_FIRST_ADT
++//
++// The build verifies the complete ESP and unique /chosen properties before
++// pinning the two *value* offsets here. U-Boot checks the original SHA-256
++// and validates the independent device record before filling the RAM copy.
++// Never take offsets or lengths from that copy.
++//
++STATIC_ASSERT (ICELAND_SHIM_BOOT_BYTES == SHIM_LARGE_PAYLOAD_SIZE, "Wrong first-install ESP size");
++STATIC_ASSERT ((ICELAND_FIRST_CHIP_OFFSET >= 36) &&
++               (ICELAND_FIRST_CHIP_OFFSET <= ICELAND_SHIM_BOOT_BYTES - 8) &&
++               (ICELAND_FIRST_SEED_OFFSET >= 36) &&
++               (ICELAND_FIRST_SEED_OFFSET <= ICELAND_SHIM_BOOT_BYTES - 256),
++               "First-install property outside ESP");
++STATIC_ASSERT (((ICELAND_FIRST_CHIP_OFFSET + 8 + 36) <= ICELAND_FIRST_SEED_OFFSET) ||
++               ((ICELAND_FIRST_SEED_OFFSET + 256 + 36) <= ICELAND_FIRST_CHIP_OFFSET),
++               "Overlapping first-install properties");
++
++STATIC
++EFI_STATUS
++FirstShimCrc32 (
++  IN OUT UINT8   *Payload,
++  OUT    UINT32  *Crc32
++  )
++{
++  STATIC CONST CHAR8  ChipName[32] = "unique-chip-id";
++  STATIC CONST CHAR8  SeedName[32] = "random-seed";
++  UINT8               Chip[8];
++  UINT8               Seed[256];
++  UINT8               *ChipValue;
++  UINT8               *SeedValue;
++  EFI_STATUS          Status;
++
++  ChipValue = Payload + ICELAND_FIRST_CHIP_OFFSET;
++  SeedValue = Payload + ICELAND_FIRST_SEED_OFFSET;
++  if ((CompareMem (ChipValue - 36, ChipName, sizeof (ChipName)) != 0) ||
++      (CompareMem (SeedValue - 36, SeedName, sizeof (SeedName)) != 0) ||
++      (ReadUnaligned32 (ChipValue - 4) != sizeof (Chip)) ||
++      (ReadUnaligned32 (SeedValue - 4) != sizeof (Seed)) ||
++      IsZeroBuffer (ChipValue, sizeof (Chip)) ||
++      IsZeroBuffer (SeedValue, sizeof (Seed)))
++  {
++    return EFI_COMPROMISED_DATA;
++  }
++
++  //
++  // This reserved RAM has not yet been published. Restore it on every
++  // status, including a failed firmware service or a mismatching CRC.
++  //
++  CopyMem (Chip, ChipValue, sizeof (Chip));
++  CopyMem (Seed, SeedValue, sizeof (Seed));
++  ZeroMem (ChipValue, sizeof (Chip));
++  ZeroMem (SeedValue, sizeof (Seed));
++  Status = gBS->CalculateCrc32 (Payload, ICELAND_SHIM_BOOT_BYTES, Crc32);
++  CopyMem (ChipValue, Chip, sizeof (Chip));
++  CopyMem (SeedValue, Seed, sizeof (Seed));
++  ZeroMem (Chip, sizeof (Chip));
++  ZeroMem (Seed, sizeof (Seed));
++  return Status;
++}
++#endif
+
+ STATIC
+ EFI_STATUS
+ PublishShimPayload (
+   VOID
+   )
+ {
+   CONST UINT64  Base = (ICELAND_SHIM_BOOT_BYTES > SHIM_SMALL_PAYLOAD_SIZE) ?
+                        SHIM_LARGE_PAYLOAD_BASE : SHIM_PAYLOAD_BASE;
+   CONST RANGE  Shim = { Base, Base + ICELAND_SHIM_BOOT_BYTES };
+   VOID         *Payload;
+   EFI_STATUS   Status;
+   UINT32       Crc32;
+
+   Status = CheckPayloadMapping (&Shim);
+   if (EFI_ERROR (Status)) {
+     return Status;
+   }
+
+   Payload = (VOID *)(UINTN)Shim.Base;
++#ifdef ICELAND_FIRST_ADT
++  Status  = FirstShimCrc32 (Payload, &Crc32);
++#else
+   Status  = gBS->CalculateCrc32 (Payload, ICELAND_SHIM_BOOT_BYTES, &Crc32);
++#endif
+   if (EFI_ERROR (Status)) {
+     return Status;
+   }
+
+   if (Crc32 != ICELAND_SHIM_BOOT_CRC32) {
+     return EFI_CRC_ERROR;
+   }
+
+   return PublishRamDisk (Payload, ICELAND_SHIM_BOOT_BYTES);
+ }
+ #endif
+
+ #if defined (ICELAND_INITRD_PROBE) || defined (ICELAND_SHIM_PAYLOAD_PROBE)
+ #ifdef ICELAND_SHIM_PAYLOAD_PROBE
+ #define PROBE_WINDOW_BASE  SHIM_PAYLOAD_BASE
+ #define PROBE_WINDOW_END   (PROBE_WINDOW_BASE + SIZE_1MB)
+ #else
+diff --git a/Platforms/OnePlus/icelandPkg/iceland.dsc b/Platforms/OnePlus/icelandPkg/iceland.dsc
+--- a/Platforms/OnePlus/icelandPkg/iceland.dsc
++++ b/Platforms/OnePlus/icelandPkg/iceland.dsc
+@@ -108,6 +108,13 @@
+   *_*_*_CC_FLAGS = -DICELAND_SHIM_BOOT_BYTES=$(ICELAND_SHIM_BOOT_BYTES) -DICELAND_SHIM_BOOT_CRC32=$(ICELAND_SHIM_BOOT_CRC32)
+ !endif
+
++!ifdef $(ICELAND_FIRST_ADT)
++!if $(ICELAND_FIRST_ADT) == TRUE
++[BuildOptions]
++  *_*_*_CC_FLAGS = -DICELAND_FIRST_ADT -DICELAND_FIRST_CHIP_OFFSET=$(ICELAND_FIRST_CHIP_OFFSET) -DICELAND_FIRST_SEED_OFFSET=$(ICELAND_FIRST_SEED_OFFSET)
++!endif
++!endif
++
+ !ifdef $(ICELAND_SHIM_BOOT_AUTORUN)
+ [BuildOptions]
+   *_*_*_CC_FLAGS = -DICELAND_SHIM_BOOT_AUTORUN

@@ -32,6 +32,11 @@ python3 -B -m unittest test_tablet test_iceland_screen
 # iceland_apple.prepare 负责获取与校验。iceland_account.prepare 在本机创建账户。
 # 不要把账户输入转入进度消息、错误、诊断、联网请求或命令行。
 # iceland_adt.require_template 校验占位。两条启动路径只能在校验后调用 ice_first_adt。
+# iceland_rebuild.validate 同时限定输入集合和目标版本。iceland_components.validate 负责双向检查。
+# iceland_link.sources 固定本地工具。components_export.audit 检查核心逻辑和审核决定。
+# 测试拒绝未审核项、配置变更、集合缺失、额外内容、中断恢复和本地重建。
+python3 -B -m unittest test_iceland_components test_iceland_esp test_iceland_rebuild
+python3 -B uboot/test_uefi_adt.py
 python3 -B -m unittest test_iceland_apple test_iceland_account test_iceland_local test_iceland_adt
 # linux/install.py 从 guided 进入 wizard，先调用 inventory。linux/prepare.py 负责来源检查。
 # linux/start.py 的 check 与 _send 分开。默认只走 check。
@@ -57,4 +62,16 @@ python3 -B -m unittest test_iceland_layout test_iceland_probe test_iceland_cente
 # 诊断权限独立于维护操作。禁止任意命令执行，禁止把诊断结果当成操作授权。
 # 保持请求方认证和响应字段白名单。测试只使用模拟接口和本地 socketpair。
 python3 -B -m unittest test_usb_client test_iceland_diag test_iceland_ncm test_iceland_health test_iceland_wifi
+
+# 提交前只选择经过复核的代码改动。从仓库根目录核对已暂存的差异。
+# 检查失败时停止。不得关闭钩子、跳过验证或自行变更检查规则。
+cd ../..
+test "$(git config --get core.hooksPath)" = .githooks
+git diff --cached --check
+python3 -I -B tools/source_guard.py --staged
+
+# 提交后先确认目标分支原来的提交号 BASE。对新分支使用四十个零。
+# 每次推送前重新检查完整范围，仅允许已授权的仓库和分支。
+python3 -I -B tools/source_guard.py --tree HEAD
+python3 -I -B tools/source_guard.py --range "${BASE:?请先核对目标分支}" HEAD
 ```

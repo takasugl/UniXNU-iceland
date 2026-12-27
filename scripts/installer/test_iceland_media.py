@@ -170,13 +170,15 @@ class MediaTests(unittest.TestCase):
         @contextmanager
         def source(repo, kind, offline, name, limit, exact):
             self.assertEqual((repo, kind, offline), (update.REPO, 'first', None))
-            self.assertIn(name, ('manifest.json', 'manifest.sig', 'template.bin', 'resident.img'))
+            self.assertIn(name, ('manifest.json', 'manifest.sig'))
             names.append(name)
             yield io.BytesIO((self.folder / name).read_bytes())
 
-        with patch.object(update, '_source', source):
+        with patch.object(update, '_source', source), patch('iceland_rebuild.rebuild', return_value={
+                'template.bin': self.template, 'resident.img': self.kit}) as build:
             first = self.verify(online=True)
-        self.assertEqual(names, ['manifest.json', 'manifest.sig', 'template.bin', 'resident.img'])
+        self.assertEqual(names, ['manifest.json', 'manifest.sig'])
+        build.assert_called_once_with('first', 'first', self.manifest.read_bytes(), self.public)
         self.assertEqual(first.identity, self.verify().identity)
         with patch.object(update, '_source', side_effect=update._Unpublished), self.assertRaises(ValueError):
             self.verify(online=True)
@@ -191,9 +193,10 @@ class MediaTests(unittest.TestCase):
                 raise update._Unpublished
             return io.BytesIO((self.folder / name).read_bytes())
 
-        with patch.object(update, "_source", source):
+        with patch.object(update, "_source", source), patch('iceland_rebuild.rebuild', return_value={}) as build:
             media.board(None, self.public, online=True, pinned=pinned)
             self.assertEqual(calls[:2], [("first-" + pinned, "manifest.json"), ("first", "manifest.json")])
+            build.assert_called_once_with('first', 'first', self.manifest.read_bytes(), self.public)
             with self.assertRaisesRegex(ValueError, "版本"):
                 media.board(None, self.public, online=True, pinned="0" * 64)
             with self.assertRaises(ValueError):
