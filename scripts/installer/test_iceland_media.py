@@ -181,6 +181,24 @@ class MediaTests(unittest.TestCase):
         with patch.object(update, '_source', side_effect=update._Unpublished), self.assertRaises(ValueError):
             self.verify(online=True)
 
+    def test_resume_uses_exact_release_even_after_channel_change(self):
+        pinned = sha256(self.manifest.read_bytes()).hexdigest()
+        calls = []
+
+        def source(repo, kind, offline, name, limit, exact):
+            calls.append((kind, name))
+            if kind == "first-" + pinned:
+                raise update._Unpublished
+            return io.BytesIO((self.folder / name).read_bytes())
+
+        with patch.object(update, "_source", source):
+            media.board(None, self.public, online=True, pinned=pinned)
+            self.assertEqual(calls[:2], [("first-" + pinned, "manifest.json"), ("first", "manifest.json")])
+            with self.assertRaisesRegex(ValueError, "版本"):
+                media.board(None, self.public, online=True, pinned="0" * 64)
+            with self.assertRaises(ValueError):
+                media.board(None, self.public, online=True, pinned="../other")
+
     def test_missing_offline_source_cannot_enable_http(self):
         with self.assertRaises(ValueError):
             media.board(None, self.public, online=False)

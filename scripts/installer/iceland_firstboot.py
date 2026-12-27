@@ -93,7 +93,7 @@ def _long_name(parts, short):
     return data.decode('utf-16le').split('\0')[0]
 
 
-def _payload_files(esp):
+def _payload_files(esp, *, first=True):
     """Read the fixed mtools-produced ESP without mounting or accepting stale sectors."""
     cluster_size = 2048
     fat_start, fat_size = 32 * 512, 797 * 512
@@ -154,6 +154,12 @@ def _payload_files(esp):
     files = directory(settings['Payloads'], {n: 32 for n in (
         'scratch-data.img', 'kernel.macho', 'kernel.macho.adt',
         'kernel.macho.trustcache', 'kernel.macho.gpuaddon')})
+    if first:
+        import iceland_adt
+        iceland_adt.require_template(bytes(files['kernel.macho.adt']))
+        # U-Boot patches these two records only after verifying the entire
+        # signed payload. Reject ambiguous locations elsewhere in the ESP.
+        iceland_adt.require_unique(esp)
     # A new ESP contains only the above files/directories, contiguously
     # allocated from the first data cluster, with a clean free area.
     require(max(used) == len(used) + 1 and not any(esp[start + len(used) * cluster_size:]),
@@ -196,7 +202,7 @@ def _streams(template):
     require(0 <= start < end and digest(binary[start+1:end]) == ENV_SHA256
             and binary.count(marker) == 1 and binary.startswith(marker + str(size).encode() + b'\0', end)
             and binary.count(b'\0bootcmd=') == 1
-            and all(k in binary for k in (b'ICESEL02', b'ICEMNT02', b'ice_abl_slot',
+            and all(k in binary for k in (b'ICESEL02', b'ICEMNT02', b'ice_abl_slot', b'ICEADT01',
                                          kit, bytes.fromhex(STOCK_B_SHA256))),
             'wrong four-way loader, maintenance kit or origin')
     total = SHIM + UEFI + ESP

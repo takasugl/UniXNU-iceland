@@ -7,9 +7,11 @@ private simulation fixture into a fresh temp directory; never runs a loader,
 touches attached devices or signs with a production key. The history exercise
 uses an existing picker as a stand-in for the new, same-payload loader.
 """
+import gzip
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -17,13 +19,15 @@ from unittest.mock import patch
 
 import iceland_backup as backup
 import iceland_center as center
+import iceland_firstboot as fb
 import iceland_layout as layout
 import iceland_probe as ip
 import iceland_sign as signer
 import iceland_update as updates
 from test_iceland_layout import manifest, metadata, seed
 from test_iceland_probe import gpt_pair, profile
-from test_iceland_update import fake_boot
+from test_iceland_firstboot import payload
+from test_iceland_origin import direct_boot
 
 B, M = center.BLOCK, center.M
 HISTORY = os.getenv('ICELAND_CENTER_WORKSPACE')
@@ -83,6 +87,7 @@ class TransactionBase(unittest.TestCase):
         # Keep address boundaries and on-disk GPT / overlay formats real;
         # replace only the identity pins and the large private boot payloads.
         self.replace(patch.multiple(updates, UEFI=M, ESP=2*M))
+        self.replace(patch.multiple(fb, UEFI=M, ESP=2*M))
         profile(self.sim)
         p, b = gpt_pair()
         root, disk = manifest(), seed()
@@ -102,7 +107,7 @@ class TransactionBase(unittest.TestCase):
                                     SEED_ID=layout.packed.seed_identity(*layout.packed.regions(disk))))
         self.replace(patch.multiple(center, BOOT=len(original), SOURCE=ip.digest(original)))
         self.replace(patch.multiple(ip, BOOT_BYTES=len(original), ANDROID_SHA256=ip.digest(android),
-                                    inspect_boot=inspect))
+                                    SEED_BYTES=len(disk), SEED_SHA256=ip.digest(disk), inspect_boot=inspect))
         self.replace(patch.object(backup, 'ANDROID_SHA256', ip.digest(android)))
         self.replace(patch.dict(ip.SNAPSHOT, {'boot_b.img': len(original)}))
         ip.KNOWN_IMAGES[center.SOURCE] = 'plus32-gmem'
@@ -129,10 +134,21 @@ class TransactionBase(unittest.TestCase):
         (self.provision / 'loader.bin').write_bytes(prefix)
         (self.provision / 'linux-efi-kit.img').write_bytes(kit)
 
-    def release(self, version):
-        image = self.root / 'synthetic.img'
-        if not image.exists():
-            image.write_bytes(fake_boot())
+    def direct(self, disk, *, sid=None, args='data-persist=2'):
+        sid = sid or layout.packed.seed_identity(*layout.packed.regions(disk))
+        kernel = (struct.pack('<II', 0xfeedfacf, 0x100000c) + bytes.fromhex(sid)
+                  + bytes.fromhex(layout.ROOT_DIGEST)
+                  + b'IcelandUfs: OPD2513 Data v1 resumed pages=\0'
+                  + b'NativeRamBlock: OPD2513 refused Data state=\0')
+        return direct_boot(gzip.compress(payload(kernel, disk, args=args), mtime=0))
+
+    def release(self, version, candidate=None):
+        if self.history:
+            image = Path(HISTORY) / 'offline/boot.img'
+        else:
+            image = self.root / f'synthetic-{version}.img'
+            if not image.exists():
+                image.write_bytes(candidate if candidate is not None else self.direct(seed()))
         folder = self.root / str(version)
         if not folder.exists():
             signer.sign(image=image, key=self.key, version=version, out=folder)
@@ -205,6 +221,35 @@ class TransactionBase(unittest.TestCase):
 
 
 class TransactionTests(TransactionBase):
+    def test_signed_other_seed_or_kernel_rejected_before_legacy_write(self):
+        self.install()
+        before = self.store._state()
+        fresh = seed(fill=b'f')
+        for i, data in enumerate((self.direct(fresh), self.direct(seed(), sid='11'*32),
+                                   self.direct(seed(), args='data-reset=1'))):
+            folder = self.release(37+i, data)
+            with self.subTest(index=i), patch.object(self.store, '_write',
+                                                     side_effect=AssertionError('unexpected device write')):
+                with self.assertRaises(ValueError):
+                    self.store.stage(folder)
+                self.assertEqual(self.store._state(), before)
+
+    def test_signed_incompatible_slot_cannot_be_confirmed_on_legacy(self):
+        self.install()
+        data = self.direct(seed(fill=b'f'))
+        folder = self.release(37, data)
+        raw = (folder / 'manifest.json').read_bytes()
+        signature = (folder / 'manifest.sig').read_bytes()
+        self.poke(center.SLOTS[1], data)
+        self.poke(2*M, center.pack(struct.pack('<I', len(raw)) + signature + raw))
+        item = (1, 37, len(data), center.digest(data))
+        self.poke(2*B, center.selector(2, 1, center.DEFAULT, item))
+        before = self.store._state()
+        with self.assertRaises(ValueError):
+            self.store.finish('confirm')
+        self.assertEqual(self.store._state(), before)
+        self.assertEqual(self.store.finish('cancel')['active'], 32)
+
     def test_install_trial_confirm_restore(self):
         self.exercise()
 

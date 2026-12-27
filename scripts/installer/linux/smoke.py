@@ -31,6 +31,15 @@ assert socket.AF_UNIX and socket.AF_NETLINK
 assert b'nl80211' in subprocess.run(['wpa_supplicant', '-h'], capture_output=True).stdout
 if Path('/opt/iceland/tablet.py').exists():
     import tablet
+    if Path('/etc/iceland/first-install').exists():
+        import iceland_online, iceland_local, iceland_apple, iceland_account
+        iceland_local.check_tools()
+        if iceland_online.available():
+            iceland_account.check_tools()
+            iceland_apple.preflight()
+            print('PASS APFS and Apple component dependencies')
+        else:
+            print('Offline media only. Live installation dependencies not packaged.')
     view = tablet.App(preview=True)
     assert not view.operator
     width, height = 1696, 1200
@@ -40,6 +49,11 @@ if Path('/opt/iceland/tablet.py').exists():
         assert canvas.size == (width, height) and canvas.mode == 'RGB'
     view.model = dict(fresh=True, unlocked=False)
     view.rows = tablet.first.checklist(view.model)
+    view.page = tablet.VERSIONS
+    view.choice = 'direct'
+    view.draw()
+    assert {'field-name', 'field-password', 'field-repeat'} <= {key for _, key in view.hits}
+    view.choice = 'local'
     for page in (tablet.HOME,tablet.WIFI,tablet.VERSIONS,tablet.REVIEW,tablet.DONE):
         view.page = page
         assert view.draw().size == (width,height)

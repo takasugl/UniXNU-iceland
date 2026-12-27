@@ -251,6 +251,42 @@ class StartTests(unittest.TestCase):
         self.boot("--first-install")
         self.assertEqual(self.sent, [start.LOADER, start.KIT])
 
+    def test_portable_install_assistant(self):
+        from linux import portable
+        with tempfile.TemporaryDirectory() as output:
+            app = Path(output) / "Iceland.command"
+            with self.assertRaises(ValueError):
+                portable.build(self.root, self.pin, app)
+            self.build(first=True)
+            with self.assertRaises(ValueError):
+                portable.build(self.root, "0" * 64, app)
+            portable.build(self.root, self.pin, app)
+            info = portable.inspect_app(app)
+            with self.assertRaises(ValueError):
+                portable.launch(app, dict(info, images={}), check_only=True)
+            portable.launch(app, info, check_only=True)
+            with patch("builtins.input", return_value="no"):
+                portable.launch(app, info)
+            self.runner.assert_not_called()
+            with patch("builtins.input", return_value="y"):
+                portable.launch(app, info)
+            self.assertEqual(self.sent, [start.LOADER, start.KIT])
+
+    def test_incomplete_network_environment_never_marked_ready(self):
+        self.archive[start.ONLINE] = b"OPD2513-online-v1"
+        with self.assertRaises(ValueError):
+            self.build(first=True)
+        for path in start.ONLINE_FILES:
+            self.archive[path] = b"fixture"
+        self.build(first=True)
+        self.assertIn(start.ONLINE, self.manifest["sources"])
+        for path in start.ONLINE_FILES:
+            with self.subTest(path=path):
+                self.raw = cpio({k: v for k, v in self.archive.items() if k != path})
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    start.describe(self.files, resident=False)
+        self.runner.assert_not_called()
+
     def test_refuse_marker_conflicts_and_mislabeled_archives(self):
         for markers in (
             {start.FIRST: b"OPD2513-stock-v1"},

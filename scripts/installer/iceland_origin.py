@@ -14,7 +14,9 @@ import struct
 import zlib
 
 import iceland_firstboot as fb
+import iceland_layout as layout
 import iceland_media as media
+import iceland_probe as probe
 import iceland_update as update
 from iceland_layout import BLOCK, require
 from iceland_probe import _inflate, digest
@@ -72,12 +74,8 @@ def verify(raw: bytes, sig: bytes, public_key, boot_b: bytes, stock_b: bytes, ki
                 base=fb.STOCK_B_SHA256, size=size, kit=sha)
 
 
-def validate_update(payload: bytes, seed_id: str) -> None:
-    """Require the authenticated direct-boot update to resume this installation's Data.
-
-    The caller is responsible for checking the update signature and version floor.
-    This check binds the actual decoded kernel, FAT configuration and seed.
-    """
+def _update_files(payload, *, first=True):
+    """Return the actual kernel and initrd selected by the authenticated direct-boot update."""
     require(type(payload) is bytes and 3 * BLOCK <= len(payload) <= update.LIMITS['boot']
             and not len(payload) % BLOCK, 'wrong update size')
     try:
@@ -88,6 +86,28 @@ def validate_update(payload: bytes, seed_id: str) -> None:
     total = fb.SHIM + fb.UEFI + fb.ESP
     raw, _ = _inflate(payload[BLOCK:BLOCK + length], total)
     require(len(raw) == total, 'wrong update payload length')
-    config, kernel, seed = fb._payload_files(memoryview(raw)[fb.SHIM + fb.UEFI:])
+    config, kernel, seed = fb._payload_files(memoryview(raw)[fb.SHIM + fb.UEFI:], first=first)
     fb._check_config(config)
+    return kernel, seed
+
+
+def validate_update(payload: bytes, seed_id: str) -> None:
+    """Require the signed first-install update to resume this installation's Data."""
+    kernel, seed = _update_files(payload)
     require(fb.verify_kernel(kernel, seed) == seed_id, 'update belongs to a different Data seed')
+
+
+def validate_legacy_update(payload: bytes) -> None:
+    """Legacy plus32 uses a different, fixed Data image from first installations."""
+    kernel, seed = _update_files(payload, first=False)
+    require(len(seed) == probe.SEED_BYTES and digest(seed) == probe.SEED_SHA256,
+            '更新包与当前双系统的 Data 基础映像不匹配')
+    logical, regions = layout.packed.regions(seed)
+    require(logical == layout.DATA_BYTES and layout.packed.seed_identity(logical, regions) == layout.SEED_ID,
+            '更新包的 Data 标识与原系统不符')
+    require(kernel.startswith(struct.pack('<II', 0xfeedfacf, 0x100000c))
+            and kernel.count(bytes.fromhex(layout.SEED_ID)) == 1
+            and bytes.fromhex(layout.ROOT_DIGEST) in kernel
+            and b'IcelandUfs: OPD2513 Data v1 resumed pages=' in kernel
+            and b'NativeRamBlock: OPD2513 refused Data state=' in kernel,
+            '更新内核无法确认适配当前系统与 Data 卷')

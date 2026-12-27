@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 
@@ -154,7 +155,14 @@ def _resident(io, saved, package):
             b"ICEMNT02", 2, len(kit), bytes.fromhex(info["kit_sha256"]), bytes.fromhex(boot.STOCK_B_SHA256)
         )
     )
+    # These bytes remain on this installation. Retain a committed page when
+    # resuming after an interruption. Never import them from the release.
+    personal = io.read(TAIL + center.PERSONAL, BLOCK)
+    if personal == center.ZERO:
+        personal = center.pack(b"ICEADT01" + os.urandom(264))
+    require(center.valid_personal(personal), "本机安装标识校验失败")
     records = (
+        (center.PERSONAL, personal),
         (center.PROOF, center.pack(struct.pack("<I", len(proof)) + package.signature + proof)),
         (center.FACTORY, saved.android["boot_b"]),
         (center.RECORD, center.pack(saved.manifest())),

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import iceland_firstboot as fb
 import iceland_layout as layout
+from test_iceland_adt import fixture as blank_adt
 
 
 def sha(blob):
@@ -61,7 +62,7 @@ def entry(name, short, first, length=0):
     return directory
 
 
-def payload(kernel, seed, *, args='data-persist=2', initrd='scratch-data.img', dirty=False):
+def payload(kernel, seed, *, args='data-persist=2', initrd='scratch-data.img', dirty=False, adt=None):
     config = f'''[boot]
 default = "xnu"
 timeout = 0
@@ -94,7 +95,7 @@ args = "{args}"
     for name, short, data in [('kernel.macho.gpuaddon', b'KERNEL~1GPU', b'addon'),
                               ('kernel.macho.trustcache', b'KERNEL~1TRU', b'trust'),
                               ('scratch-data.img', b'SCRATC~1IMG', seed),
-                              ('kernel.macho.adt', b'KERNEL~1ADT', b'adt'),
+                              ('kernel.macho.adt', b'KERNEL~1ADT', blank_adt() if adt is None else adt),
                               ('kernel.macho', b'KERNEL~1MAC', kernel)]:
         files += entry(name, short, next_cluster, len(data))
         next_cluster = store(next_cluster, data)
@@ -137,7 +138,7 @@ class FirstBootTests(unittest.TestCase):
         packed = gzip.compress(raw, compresslevel=1, mtime=0)
         menu = (Path(__file__).resolve().parent / 'uboot' / 'loader.env').read_bytes().strip().replace(b'\n', b'\0')
         loader = (bytes(56) + b'ARM\x64\0' + menu + b'\0ice_first_kit_size=4096\0'
-                  + b'ice_abl_slot\0ICESEL02\0ICEMNT02\0'
+                  + b'ice_abl_slot\0ICESEL02\0ICEMNT02\0ICEADT01\0'
                   + b''.join(hashlib.sha256(v).digest() for v in (KIT, self.b, packed, raw)))
         if replace:
             loader = loader.replace(*replace)
@@ -145,6 +146,19 @@ class FirstBootTests(unittest.TestCase):
 
     def make(self):
         return fb.export_template(*self.parts(), **self.pins)
+
+    def test_no_install_with_private_or_ambiguous_adt(self):
+        shared = blank_adt()
+        for name in (b'patch-not-found', b'unique-chip-id', b'random-seed'):
+            data = bytearray(shared)
+            if name not in data:
+                data.extend(b'X')
+            else:
+                data[data.index(name) + 36] = 77
+            with self.assertRaises(ValueError):
+                fb.export_template(*self.parts(adt=bytes(data)), **self.pins)
+        with self.assertRaises(ValueError):
+            fb.export_template(*self.parts(replace=(b'ICEADT01', b'ICEADT00')), **self.pins)
 
     def test_roundtrip_and_readback(self):
         template = self.make()

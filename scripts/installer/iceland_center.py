@@ -24,6 +24,7 @@ REGION = 512 * M
 START = MACOS_BYTES - REGION
 SOURCE = "651ce04e53e5c641a0e6c6c8364e786b1a68bafa1752a9f5c61df452a9220526"
 KIT, PROOF, FACTORY, RECORD = 4 * M, M, 336 * M, 432 * M
+PERSONAL = 3 * M
 SLOTS = {1: 200 * M, 2: 268 * M}
 DEFAULT = (0, 32, 0, bytes(32))
 SELECT = struct.Struct("<8sQIIII32sIII32s")
@@ -65,6 +66,11 @@ def pack(content):
     require(len(content) <= BLOCK - 32, "oversize record")
     block = content.ljust(BLOCK - 32, b"\0")
     return block + digest(block)
+
+
+def valid_personal(page):
+    return (len(page) == BLOCK and page[:8] == b"ICEADT01" and any(page[8:16]) and any(page[16:272])
+            and pack(page[:272]) == page)
 
 
 def valid_slot(item):
@@ -313,6 +319,7 @@ class Store:
         return proof(raw, sig, self.public_key)
 
     def _stock_origin(self, doc):
+        require(valid_personal(self.read(PERSONAL, BLOCK)), "本机安装标识缺失或已损坏")
         identity, files = probe._live() if self.sim is None else probe._simulation(self.sim)
         require(
             identity["boot_a_sha256"] == doc["base"] == probe.ANDROID_SHA256
@@ -491,6 +498,14 @@ class Store:
         )
         return self.inspect()
 
+    def _compatible_update(self, payload):
+        # Both generations share the signed release channel and disk geometry.
+        # Only the installed origin decides which embedded Data image can resume.
+        if self.identity.get("fresh_origin"):
+            origin.validate_update(payload, self.identity["data_seed_id"])
+        else:
+            origin.validate_legacy_update(payload)
+
     def _verified_slot(self, item):
         idx, version, size, sha = item
         if not idx:
@@ -504,13 +519,13 @@ class Store:
         meta = json.loads(raw, object_pairs_hook=updates._unique)
         updates._validate(meta, updates.REPO, "boot", version - 1)
         require(updates._canonical(meta) == raw, "non-canonical update manifest")
+        payload = self.read(SLOTS[idx], size)
         require(
             (meta["version"], meta["size"], meta["sha256"]) == (version, size, sha.hex())
-            and digest(self.read(SLOTS[idx], size)) == sha,
+            and digest(payload) == sha,
             "damaged slot image",
         )
-        if self.identity.get("fresh_origin"):
-            origin.validate_update(self.read(SLOTS[idx], size), self.identity["data_seed_id"])
+        self._compatible_update(payload)
 
     def stage(self, folder, *, expected_sha256=None):
         seq, trial, a, b, page, _ = self._installed()
@@ -524,8 +539,7 @@ class Store:
         idx = 2 if a[0] == 1 else 1
         candidate = (idx, update["version"], len(payload), digest(payload))
         require(valid_slot(candidate) and candidate[3].hex() == update["sha256"], "package changed")
-        if self.identity.get("fresh_origin"):
-            origin.validate_update(payload, self.identity["data_seed_id"])
+        self._compatible_update(payload)
         raw = probe.regular(folder / "manifest.json", 3000, exact=False)
         sig = probe.regular(folder / "manifest.sig", 64)
         updates._authenticate(raw, sig, self.public_key)

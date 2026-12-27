@@ -31,6 +31,14 @@ RAMDISK = "initramfs.cpio.lz4"
 LEGACY = "boot-uboot-ram08.img"
 LIMITS = {LOADER: 1 << 20, KIT: LIMIT, RAMDISK: LIMIT, LEGACY: 1 << 20}
 FIRST = "etc/iceland/first-install"
+ONLINE = "etc/iceland/online-tools"
+ONLINE_FILES = (
+    "opt/iceland/apple_aea.py", "lib/liblzfse.so.1", "lib/modules/apfs.ko",
+    "opt/iceland/bin/apfsck", "opt/iceland/bin/mkapfs", "usr/bin/unshare",
+    "usr/sbin/mke2fs", "usr/sbin/e2fsck", "etc/mke2fs.conf",
+    "usr/lib/python3/dist-packages/cryptography/hazmat/bindings/_rust.abi3.so",
+    "usr/lib/aarch64-linux-gnu/ossl-modules/legacy.so",
+)
 OPERATOR = "etc/iceland/operator-enabled"
 DIAG = "etc/iceland/usb-host.pub"
 # Validate the embedded runtime independently of the build host. The original
@@ -57,6 +65,11 @@ INSTALL_MODULES = (
     "origin",
     "transaction",
     "install_ui",
+    "online",
+    "apple",
+    "account",
+    "local",
+    "adt",
 )
 NATIVE = {
     "product": "canoe",
@@ -268,6 +281,14 @@ def describe(files, *, resident, legacy=False):
         *(f"opt/iceland/iceland_{name}.py" for name in COMMON_MODULES),
     }
     extended = {f"opt/iceland/iceland_{name}.py" for name in INSTALL_MODULES}
+    if ONLINE in entries:
+        require(first and regular.get(ONLINE) == b"OPD2513-online-v1", "online tools require first install")
+        required.update(ONLINE_FILES)
+    if legacy and not first and not operator and not resident:
+        # The older diagnostic runtime does not import the online path.
+        optional = {f"opt/iceland/iceland_{name}.py" for name in ("online", "apple", "account", "local", "adt")}
+        if not optional.intersection(entries):
+            extended -= optional
     if not legacy or first or operator or resident or extended.intersection(entries):
         required.update(extended)
     for name in sorted(required):

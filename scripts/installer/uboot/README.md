@@ -53,7 +53,13 @@ cmp "$OUT/IcelandDataPolicy.h" "$DEVICE_COPY/package/IcelandDataPolicy.h"
 - `EFI/UniXNU/Payloads` 中只有 `kernel.macho`、`kernel.macho.adt`、`kernel.macho.gpuaddon`、`kernel.macho.trustcache` 和 `scratch-data.img`。最后一项必须逐字节等于 `BASE.dbr`。`KERNEL_MACHO` 指向载荷中完成所有构建步骤后的实际内核文件。
 - `BootShim.gz` 是单个 gzip 流，压缩后大于 39 MiB 且小于 92 MiB。展开顺序为 288 字节 BootShim、3 MiB UEFI 和上述 FAT32 卷。不得拼入 Android 头、尾随 DTB 或对齐填充。
 
-**平台标识需要逐机处理。** 当前 `board.toml` 要求 `unique_chip_id`，配套 UniXNU 会把平台标识和构建时生成的随机种子写入 `kernel.macho.adt`。不要沿用开发机的 ADT 或环境中的旧标识。签名工具不会去除这些字段。当前未实现安装时逐机注入，含有这些数据的模板和签名目录仅限对应设备本地使用，不应作跨设备通用下载包。
+**平台标识在新装平板上生成。** 仅使用公开 OPD2513 板级配置构建新的 ADT，构建期 `unique_chip_id` 可使用临时非零测试值。把下列命令的输出放入新 ESP 的 `Payloads/kernel.macho.adt`。首装及其更新均需这一步。工具仅接受与已审核的公开配置匹配的输入，不读取已安装系统。配置升级时须先审核差异。
+
+```sh
+python3 -B ../iceland_adt.py "$BUILD_ADT" "$OUT/kernel.macho.adt"
+```
+
+构建和安装检查 `/chosen` 中的 `unique-chip-id` 和 `random-seed`，要求值为零且两处属性头在整个 ESP 内各出现一次。首装在维护区相对偏移 3 MiB 建立并回读独立的本机记录。U-Boot 验证完整载荷和记录后只填充 RAM 副本。该标识随这次安装保留，随机种子按安装生成，不是每次开机刷新。它不是 Apple 设备序列号，也不提供 Apple 服务资格。未知记录、缺失或非零占位均会阻止启动。旧 plus32 继续使用原有标识，不执行这一步。
 
 如果配套构建输出的是新生成的 Android v4 直启镜像 `BOOT_IMG`，可用下列离线检查取出第一段 gzip。若构建工具已直接生成符合要求的 `BootShim.gz`，跳过此步。
 

@@ -384,6 +384,15 @@ class InventoryTests(Fixture):
         self.assertIsNone(fresh.inspect())
         self.install.assert_not_called()
 
+    def test_local_resume_cannot_mount_or_replace_from_usb(self):
+        self.pending = fresh.center.pack(b"ICEPEND1" + bytes(32) + b"ICELOCAL")
+        model = fresh.inspect()
+        self.assertTrue(model["resume"] and model["local_resume"])
+        with self.assertRaises(ValueError):
+            fresh.process(model, "mock-key", Mock())
+        self.mounted.assert_not_called()
+        self.install.assert_not_called()
+
     def test_resume_after_completed_a_uses_backup_and_revalidates_remounted_usb(self):
         original, _, pair, _ = fresh.inventory()
         tables = fresh.gpt.prepare(*pair, **fresh.tx.GEOMETRY)

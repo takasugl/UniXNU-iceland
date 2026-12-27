@@ -23,6 +23,7 @@ mounted = partial(iceland_usb.mounted, install=True)
 
 FLAG = Path("/etc/iceland/first-install")
 M = 1 << 20
+LOCAL_TAG = b"ICELOCAL"
 
 
 def armed():
@@ -48,10 +49,13 @@ def inventory():
     require(identity["slot"] == "b" and identity["boot_environment"] == "uboot-ram", "需要在 B 槽临时引导")
     parts = probe._devices(allow_stock=True)
     lun, system = parts["userdata"].parent, parts["boot_b"].parent
-    if "unixnu" in parts and probe._block(lun, tx.PENDING, BLOCK)[:8] != b"ICEPEND1":
+    pending = probe._block(lun, tx.PENDING, BLOCK)
+    resume = pending[:8] == b"ICEPEND1"
+    if "unixnu" in parts and not resume:
         return None
     primary, backup = gpt.read_pair(lambda off, n: probe._block(lun, off, n), **tx.GEOMETRY)
-    resume = probe._block(lun, tx.PENDING, BLOCK)[:8] == b"ICEPEND1"
+    if resume and pending[40:48] == LOCAL_TAG:
+        identity["local_resume"] = True
     if not resume:
         require("unixnu" not in parts, "检测到其他系统，停止首装")
         gpt.prepare(primary, backup, **tx.GEOMETRY)
@@ -103,6 +107,7 @@ def inspect():
         boot_table=identity["boot_table"],
         mirror=identity["boot_a"] != identity["boot_b"],
         layout={"android_bytes": gpt.ANDROID_BYTES},
+        **({"local_resume": True} if identity.get("local_resume") else {}),
     )
 
 
@@ -117,6 +122,8 @@ def _open(node, flags):
 
 
 class Linux:
+    ERASABLE = ((gpt.USER_OFFSET, gpt.OLD_ANDROID_BYTES), (33352 * BLOCK, 64 * M))
+
     def __init__(self, identity, parts):
         self.identity, self.parts = identity, parts
         self.lun = parts["userdata"].parent
@@ -187,7 +194,7 @@ class Linux:
         # BLKZEROOUT gives defined zero reads. Never substitute an unverified discard.
         require(
             self.fd is not None
-            and (off, n) in ((gpt.USER_OFFSET, gpt.OLD_ANDROID_BYTES), (33352 * BLOCK, 64 * M)),
+            and (off, n) in self.ERASABLE,
             "拒绝清除其他分区",
         )
         for pos in range(0, n, 1024 * M):
@@ -260,6 +267,7 @@ class Linux:
 def process(model, key, progress, *, online=False, confirm=None):
     """Re-discover at each transition. No persistent writes during preview."""
     require(model.get("fresh") and inspect() == model, "设备状态已变化，请重新检查")
+    require(not model.get("local_resume"), "上次使用机身备份，请选择联网续装")
     original, parts, pair, resume = inventory()
     io = Linux(original, parts)
     require(

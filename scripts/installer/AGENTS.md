@@ -13,6 +13,7 @@ cd scripts/installer
 # uboot/maint.inc 中 ice_next 选择启动版本，ice_rescue 处理维护入口。
 python3 -B uboot/test_env.py
 python3 -B uboot/test_maint.py
+python3 -B uboot/test_adt.py
 
 # 触控向导
 # tablet.py 中 App.draw 定义可点击区域，App.tap 和 App.action 负责处理输入。
@@ -25,6 +26,13 @@ python3 -B uboot/test_maint.py
 python3 -B -m unittest test_tablet test_iceland_screen
 
 # 首次安装逻辑
+# linux/portable.py 负责 build 和 launch，真正的设备操作统一经过 linux/start.py 的 _send。
+# 联网首装从 iceland_install_ui.process 调用 iceland_online.process。
+# _inputs 两次验证来源和机型。iceland_local.install 负责备份、恢复和写入顺序。
+# iceland_apple.prepare 负责获取与校验。iceland_account.prepare 在本机创建账户。
+# 不要把账户输入转入进度消息、错误、诊断、联网请求或命令行。
+# iceland_adt.require_template 校验占位。两条启动路径只能在校验后调用 ice_first_adt。
+python3 -B -m unittest test_iceland_apple test_iceland_account test_iceland_local test_iceland_adt
 # linux/install.py 从 guided 进入 wizard，先调用 inventory。linux/prepare.py 负责来源检查。
 # linux/start.py 的 check 与 _send 分开。默认只走 check。
 # iceland_install_ui.py 的 process 经 iceland_fresh.py 调用 iceland_transaction.py。

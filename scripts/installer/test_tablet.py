@@ -119,7 +119,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertNotIn("more", visible)
         for left, top, right, bottom in visible.values():
             self.assertTrue(0 <= left < right < ui.W and 0 <= top < bottom < ui.H)
-        if a.busy or a.confirm or a.ssid or a.clock_input is not None:
+        if a.busy or a.confirm or a.ssid or a.editing or a.clock_input is not None:
             self.assertNotIn("reboot", visible)
         else:
             self.assertEqual(visible.get("reboot"), ui.REBOOT_RECT)
@@ -207,6 +207,74 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(a.page, ui.DONE)
         self.assertEqual(backend.call_count, 1)
         self.assert_no_writes()
+
+    def online_wizard(self, resume=False):
+        a = self.mock_mode()
+        a.live_inventory = True
+        a.checked = False
+        self.mock(ui.first.fresh, "inspect", dict(fresh=True, unlocked=True, mirror=True,
+                                                  resume=resume, local_resume=resume))
+        self.mock(ui.first.fresh, "armed", True)
+        self.mock(ui.first.online, "available", True)
+        self.status.return_value = "192.0.2.1"
+        self.route("probe", "advance", "continue-online")
+        self.assertEqual(a.choice, "direct")
+        self.assertEqual(a.page, ui.VERSIONS)
+        self.assertNotIn("verify-stock", self.visible())
+        self.assertNotIn("join", self.visible())
+        return a, self.mock(ui.first.online, "process", dict(identity="fixture", direct=True, mirror=True))
+
+    def fill(self, key, value):
+        self.route("field-" + key, *("type" + ch for ch in value), "save-field")
+
+    def test_online_happy_path_and_no_cleartext_in_draw(self):
+        a, backend = self.online_wizard()
+        self.route("region-en_US")
+        self.fill("name", "alice")
+        self.fill("password", "secret99")
+        self.fill("repeat", "secret99")
+        self.route("verify-direct")
+        self.assertEqual(a.page, ui.REVIEW)
+        self.assertNotIn("secret99", repr((a.text.call_args_list, a.package, a.model, a.history)))
+        self.assertNotIn("first", self.visible())
+        self.route("erase-consent", "first")
+        self.press("accept", held=2.2)
+        self.drain()
+        self.assertEqual(a.page, ui.DONE)
+        self.assertFalse(a.account)
+        self.assertFalse(a.secret)
+        self.assertEqual(backend.call_count, 2)
+        self.assertEqual(backend.call_args.kwargs["region"], "en_US")
+        self.assertEqual(backend.call_args.kwargs["password"], "secret99")
+        self.assertTrue(backend.call_args.kwargs["confirm"]["direct"])
+        self.mount.assert_not_called()
+
+    def test_online_password_mismatch_back_and_network_failure(self):
+        a, backend = self.online_wizard()
+        self.fill("name", "alice")
+        self.fill("password", "secret99")
+        self.fill("repeat", "different")
+        self.route("verify-direct")
+        self.assertTrue(a.failure)
+        backend.assert_not_called()
+        self.assertFalse(a.account.get("password"))
+        self.fill("password", "secret99")
+        self.fill("repeat", "secret99")
+        backend.side_effect = ValueError("检查失败")
+        self.route("verify-direct")
+        self.assertTrue(a.failure)
+        self.assertNotIn("first", self.visible())
+        self.assertFalse(a.account.get("repeat"))
+        self.route("back")
+        self.assertFalse(a.account)
+        self.assertEqual(a.page, ui.WIFI)
+
+    def test_online_resume_cannot_switch_to_usb(self):
+        a, _ = self.online_wizard(True)
+        self.route("back")
+        self.assertNotIn("skip", self.visible())
+        self.assertNotIn("first", self.visible())
+        self.assertEqual(a.page, ui.WIFI)
 
     def test_stock_failure_never_falls_back_to_formatting(self):
         a = self.mock_mode()

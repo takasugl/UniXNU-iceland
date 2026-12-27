@@ -6,7 +6,13 @@
 
 这个目录提供 RAM 启动链、触屏界面所需的 Linux 用户空间和启动脚本。构建只生成本地文件，不连接平板。这里没有系统镜像、设备转储、固件、网络配置、SSH 密钥或签名私钥。生成的镜像包含使用者提供的固件与公钥，应保留在本地。
 
-## 在 Mac 上核对首装包
+## 单文件临时启动助手
+
+完整版联网安装的用户操作见[首装流程](../README.md)。一个助手包含经过构建端核对的 U-Boot 和 Linux。对用户只有一次启动操作，内部仍有两次 Fastboot RAM 传输，无需制作 U 盘或在宿主机新建账户。电脑需要 Python 3.11+ 和可执行的 `fastboot`。不需要 Git、编译器或 lz4。使用前核对整个助手的独立可信 SHA-256，内置校验不能认证可执行代码本身。
+
+开发包提示缺少联网工具时，平板不会显示联网创建账户入口。签名组件未发布或 Apple 下载预检失败时不能确认清除。任何版本的助手都不能当作 `fastboot flash` 的输入。
+
+## 在 Mac 上核对 U 盘首装包
 
 可以直接双击本目录的「准备安装.command」，按终端提示拖入首装目录并粘贴独立取得的校验值。默认只做离线检查。确认制盘后再选择来源，准备阶段会重新检查安装包和 U 盘。以下命令适合需要明确指定路径和参数的使用者。
 
@@ -165,7 +171,7 @@ build_iceland_rootfs --output "$OUT/root.cpio.lz4"
 | DSP_FIRMWARE | adsp.mbn、adsp_dtb.mbn、cdsp.mbn、cdsp_dtb.mbn |
 | REGULATORY | regulatory.db 和 regulatory.db.p7s |
 
-原厂首装从私人 U 盘读取文件。`--provision` 和 `--offline` 用于已有双系统的维护路径。已装双系统但尚未安装维护入口时，可用 `--provision DIR` 提供配套部署包，并按需指定 `--offline DIR`。
+未带联网工具的原厂首装从私人 U 盘读取文件。`--provision` 和 `--offline` 用于已有双系统的维护路径。已装双系统但尚未安装维护入口时，可用 `--provision DIR` 提供配套部署包，并按需指定 `--offline DIR`。
 
 默认镜像把已枚举的 UFS 设备和分区设为只读，不挂载系统卷。初始化仅挂载虚拟文件系统，加载触控、无线、USB 和电源相关模块，随后启动 `/opt/iceland/tablet.py`。连接 Wi-Fi 和向可移动介质导出备份均由用户触发。没有自动关联、SSH、登录终端、无人值守安装或自动重试写入。界面缺失或程序退出时保留只读状态。
 
@@ -216,9 +222,30 @@ python3 -B "$L/start.py" "$SETUP/ram" --first-install
 
 构建者应把首装清单的 SHA-256 独立交付给验证者。未指定摘要的 `start.py` 只能核对本地内部一致性，不允许传送。`start.py` 不接受驻留构建作为临时启动包。驻留镜像的格式、内核、设备树、权限和公钥由模板构建器及签名工具检查。
 
+## 打包完整联网工具
+
+在上述 ARM64 构建环境中，使用相同的两个构建函数。联网启动助手还需要 Linux 7.3 对应内核构建树、`CONFIG_NAMESPACES=y`、内置 ext4、至少三个空闲 loop 设备，以及 e2fsprogs、util-linux、python3-cryptography、python3-cffi-backend、liblzfse1、OpenSSL 3 和 Mozilla 根证书。参考工程使用 [v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83)，其路径由 `ERHAI` 指定。`APFS_SOURCES` 是按 [apfs_tools.py](apfs_tools.py) 和该工程 `pins/image-tools.lock.toml` 准备的本地目录，包含 `linux-apfs-rw-03187127.tar.gz` 和 `apfsprogs-1bd1c1c2.tar.gz`。内核工具和四个补丁都要通过摘要检查。不要挪用其他平板的内核或模组。
+
+```sh
+python3 -B "$L/apfs_tools.py" --kernel-build "$KERNEL_BUILD" --kernel-release "$KERNEL_RELEASE" \
+    --sources "$APFS_SOURCES" --reference "$ERHAI" --output "$OUT/apfs"
+build_iceland_rootfs --operator --first-install --reference "$ERHAI" --apfs-tools "$OUT/apfs" \
+    --output "$OUT/online.cpio.lz4"
+build_iceland_ram --initramfs "$OUT/online.cpio.lz4" --output "$OUT/online-ram"
+sha256sum "$OUT/online-ram/manifest.json"
+python3 -B "$L/portable.py" "$OUT/online-ram" "$OUT/Iceland.command" --manifest-sha256 "$ONLINE_PIN"
+python3 -B "$OUT/Iceland.command" --check
+```
+
+`ONLINE_PIN` 取自可信构建记录。`--check` 只离线校验，不枚举 USB。助手也可封装前一节的 U 盘版，缺少在线工具时会明确提示。联网版引入参考工程的 GPL-2.0-only 组件 `tools/apple_aea.py`，另有内核、字体、第三方库和固件等独立许可。这里的构建仅供本地验证，禁止上传私有固件、个人平台数据及本地镜像。任何分发安排都要单独审查授权和对应源码义务。
+
+平板在清除前验证工具和设备、下载并核实用户 fork 的 `opd2513-first-stable`，通过 Apple 的固定 BuildManifest 字节范围核对系统版本。签名索引的原始 SHA-256 用于绑定本次安装。续装优先使用 `opd2513-first-<清单摘要>`，缺少该标签时仅接受内容相同的稳定版本。发布流程若变更稳定通道，须保留可用的旧版本及其签名。代码本身不会创建 Release。
+
+只有用户明确同意清除后，才允许在旧 Android 用户区内创建机身引导备份。固定位置处于新布局 Data 之后、维护区之前，离维护区起点 200 MiB。联网首装只允许固定布局，64 GiB ext4 缓存受 loop 的起点和长度限制。中断后重新核对原始 A/B、GPT、来源和安装步骤，验证缓存内容再继续。账户信息不参与下载和续装索引。Apple 正式服务、目录模板、APFS 读写、系统首次登录和实际掉电恢复均须实机验收。
+
 ## 生成全新安装基线和启动模板
 
-此节供构建者使用。取得完整签名首装包后，普通用户直接从上文的 Mac 核对步骤开始。所有组件、输出、个人数据与密钥留在 Git 之外。
+此节供构建者使用。所有组件、输出、个人数据与密钥留在 Git 之外。组装 ESP 前须按[平台标识处理要求](../uboot/README.md)生成零占位 ADT，首装和后续更新使用相同规则。
 
 1. 在 Mac 上准备已解密的三个官方组件、审核过的 plus37 `IcelandDataPolicy.h` 模板和支持稀疏文件的本地 APFS 临时卷。`POLICY` 指向原模板，`BUILD` 指向新建的私有工作目录。需要 Swift 编译器、Clang 和 ImageMagick。系统镜像组装与核验也可单独在 Linux 上进行。
 
@@ -259,6 +286,8 @@ python3 -B "$L/install.py" "$SETUP" --sha256 "$RAM_PIN"
 (
     cd scripts/installer
     python3 -B -m unittest test_iceland_clean test_iceland_media test_prepare test_install_assistant test_start
+    python3 -B -m unittest test_iceland_apple test_iceland_account test_iceland_local test_iceland_adt
+    python3 -B uboot/test_adt.py
     python3 -B -m unittest test_iceland_layout test_iceland_probe test_iceland_center test_iceland_update
     python3 -B -m unittest test_iceland_firstboot test_iceland_stock_gpt test_iceland_fresh \
         test_iceland_transaction test_iceland_origin test_iceland_install

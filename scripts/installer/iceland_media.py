@@ -70,20 +70,28 @@ def describe(folder):
     return dict(TARGET, files=files)
 
 
-def board(folder, key, *, online=False):
+def board(folder, key, *, online=False, pinned=None):
     require(type(online) is bool and (online or folder is not None), "离线验证需要指定安装盘")
+    require(pinned is None or (online and type(pinned) is str and re.fullmatch("[0-9a-f]{64}", pinned)),
+            "无效的安装版本")
+    channel = "first-" + pinned if pinned else "first"
 
     # Never send credentials, account data or the signed private overlay to a server.
     def fetch(name, limit, exact=None):
+        nonlocal channel
         try:
-            with update._source(update.REPO, "first", None if online else folder, name, limit, exact) as src:
+            with update._source(update.REPO, channel, None if online else folder, name, limit, exact) as src:
                 data = src.read((exact or limit) + 1)
         except update._Unpublished as ex:
+            if name == "manifest.json" and channel != "first":
+                channel = "first"
+                return fetch(name, limit, exact)
             raise ValueError("仓库还没有首装组件，请使用本地安装盘") from ex
         require(0 < len(data) <= limit and (exact is None or len(data) == exact), "组件长度不符")
         return data
 
     raw = fetch("manifest.json", update.MAX_MANIFEST)
+    require(not pinned or probe.digest(raw) == pinned, "原安装版本不可用，请勿更换版本续装")
     sig = fetch("manifest.sig", 64, 64)
     update._authenticate(raw, sig, key)
     doc = json.loads(raw, object_pairs_hook=update._unique)

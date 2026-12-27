@@ -171,7 +171,8 @@ def _source(repo, kind, offline, name, limit, exact=None):
         with _regular(folder / name, limit, exact) as src:
             yield src
         return
-    url = f'https://github.com/{repo}/releases/download/opd2513-{kind}-stable/{name}'
+    tag = kind if re.fullmatch(r'first-[0-9a-f]{64}', kind) else kind + '-stable'
+    url = f'https://github.com/{repo}/releases/download/opd2513-{tag}/{name}'
     request = urllib.request.Request(url, headers={'User-Agent': 'IcelandUpdater/0.2',
                                                    'Accept-Encoding': 'identity'})
     try:

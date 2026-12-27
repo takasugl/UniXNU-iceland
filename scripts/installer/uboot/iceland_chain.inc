@@ -39,9 +39,17 @@ static int iceland_menu(struct cmd_tbl *cmdtp, int flag, int argc, char *const a
 	return run_command("opd_menu 0x980000000", 0);
 }
 
+#ifdef ICE_FIRST_ADT
+/* Shared with the signed update path in maint.inc. */
+static int ice_first_adt(struct blk_desc *dev, u8 *dst, ulong size, bool dry);
+#endif
+
 static int iceland_chain(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 {
 	struct blk_desc *dev;
+#ifdef ICE_FIRST_ADT
+	struct blk_desc *unixnu;
+#endif
 	struct disk_partition part;
 	u8 digest[SHA256_SUM_LEN];
 	u8 *src = (u8 *)ICELAND_SRC, *dst = (u8 *)ICELAND_DST;
@@ -59,6 +67,9 @@ static int iceland_chain(struct cmd_tbl *cmdtp, int flag, int argc, char *const 
 		puts("macOS root unavailable. Returning to Android.\n");
 		return CMD_RET_FAILURE;
 	}
+#ifdef ICE_FIRST_ADT
+	unixnu = dev;
+#endif
 	// BootShim gzip stream starts exactly 1 MiB into boot_b.
 	if (chain_find_part("scsi", "boot_b", &dev, &part) ||
 	    dev->blksz != CHAIN_PAGE || part.start != 379830ULL ||
@@ -82,6 +93,10 @@ static int iceland_chain(struct cmd_tbl *cmdtp, int flag, int argc, char *const 
 		goto failed;
 	sha256_csum_wd(dst, size, digest, CHUNKSZ_SHA256);
 	if (memcmp(digest, raw_sha, sizeof(digest))) goto failed;
+#ifdef ICE_FIRST_ADT
+	if (!ice_first_adt(unixnu, dst, size, dry))
+		goto failed;
+#endif
 	printf("Verified BootShim + UEFI + macOS at %#lx (%lu bytes)\n", ICELAND_DST, size);
 	if (dry) return CMD_RET_SUCCESS;
 	cleanup_before_linux();

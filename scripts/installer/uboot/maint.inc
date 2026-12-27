@@ -53,6 +53,82 @@ static int ice_page(const u8 *page, const char *magic, ulong used)
 	return !memcmp(page, magic, 8) && ice_sealed(page, used);
 }
 
+static int ice_payload_layout(const u8 *dst, ulong size)
+{
+	const u8 *fv, *esp;
+
+	if (size != ICE_RAW)
+		return 0;
+	fv = dst + ICE_SHIM;
+	esp = fv + ICE_FV;
+	return get_unaligned_le64(dst + 8) == 0xa7100000ULL &&
+	       get_unaligned_le64(dst + 16) == size &&
+	       get_unaligned_le32(dst + 56) == CHAIN_ARM64_MAGIC &&
+	       get_unaligned_le64(fv + 32) == ICE_FV && !memcmp(fv + 40, "_FVH", 4) &&
+	       get_unaligned_le16(esp + 11) == 512 && get_unaligned_le32(esp + 32) == ICE_ESP / 512 &&
+	       !memcmp(esp + 71, "ICELANDESP FAT32   ", 19) && !memcmp(esp + 510, "\x55\xaa", 2);
+}
+
+#ifdef ICE_FIRST_ADT
+/*
+ * The signed template fixes both /chosen properties in kernel.macho.adt.
+ * Independently require both padded names to be unique in the entire ESP.
+ * A shared Horspool table on the first 11 bytes skips zero runs and tests
+ * unaligned candidates without trusting offsets supplied by the disk.
+ */
+static int ice_adt_fields(u8 *p, ulong left, const u8 *page, bool dry)
+{
+	static const u8 chip[32] = "unique-chip-id", seed[32] = "random-seed";
+	u8 *id = NULL, *random = NULL, skip[256];
+
+	memset(skip, 11, sizeof(skip));
+	for (int i = 0; i < 10; i++) {
+		skip[chip[i]] = 10 - i;
+		skip[seed[i]] = 10 - i;
+	}
+
+	while (left >= 32) {
+		u8 c = p[10], step = skip[c];
+
+		if (c == chip[10] && !memcmp(p, chip, 32)) {
+			if (id || left < 36 + 8 || get_unaligned_le32(p + 32) != 8 ||
+			    !ice_zero(p + 36, 8))
+				return 0;
+			id = p + 36;
+		} else if (c == seed[10] && !memcmp(p, seed, 32)) {
+			if (random || left < 36 + 256 || get_unaligned_le32(p + 32) != 256 ||
+			    !ice_zero(p + 36, 256))
+				return 0;
+			random = p + 36;
+		}
+		p += step;
+		left -= step;
+	}
+	if (!id || !random)
+		return 0;
+	if (!dry) {
+		memcpy(id, page + 8, 8);
+		memcpy(random, page + 16, 256);
+	}
+	return 1;
+}
+
+/* Both callers verified the unixnu partition and the unmodified payload.
+ * Reuse only the spent compressed buffer. The page is never written here.
+ */
+static int ice_first_adt(struct blk_desc *dev, u8 *dst, ulong size, bool dry)
+{
+	u8 *page = (u8 *)ICELAND_SRC;
+
+	if (CHAIN_PAGE != 4096 || dev->blksz != CHAIN_PAGE || dst != (u8 *)ICELAND_DST ||
+	    !iceland_buffer_ok(ICELAND_SRC, CHAIN_PAGE) || !ice_payload_layout(dst, size) ||
+	    blk_dread(dev, ICE_TAIL + 3 * ICE_MIB_PAGES, 1, page) != 1 ||
+	    !ice_page(page, "ICEADT01", 272) || ice_zero(page + 8, 8) || ice_zero(page + 16, 256))
+		return 0;
+	return ice_adt_fields(dst + ICE_SHIM + ICE_FV, ICE_ESP, page, dry);
+}
+#endif
+
 static struct blk_desc *ice_enrolled(void)
 {
 	struct disk_partition part;
@@ -185,7 +261,7 @@ static int ice_launch(struct blk_desc *dev, const struct ice_image *im, bool dry
 		      int index, const u8 *trial_token)
 {
 	u8 *src = (u8 *)ICELAND_SRC, *dst = (u8 *)ICELAND_DST;
-	u8 *gzip = src + CHAIN_PAGE, *fv = dst + ICE_SHIM, *esp = fv + ICE_FV;
+	u8 *gzip = src + CHAIN_PAGE;
 	ulong size;
 	ulong fdt = get_prev_bl_fdt_addr();
 
@@ -203,14 +279,15 @@ static int ice_launch(struct blk_desc *dev, const struct ice_image *im, bool dry
 	    !ice_zero(src + 1584, CHAIN_PAGE - 1584) ||
 	    !ice_zero(gzip + size, im->size - CHAIN_PAGE - size) ||
 	    memcmp(gzip, "\x1f\x8b\x08\x00", 4) ||
-	    gunzip(dst, ICE_RAW + 1, gzip, &size) || size != ICE_RAW ||
-	    get_unaligned_le64(dst + 8) != 0xa7100000ULL ||
-	    get_unaligned_le64(dst + 16) != size ||
-	    get_unaligned_le32(dst + 56) != CHAIN_ARM64_MAGIC ||
-	    get_unaligned_le64(fv + 32) != ICE_FV || memcmp(fv + 40, "_FVH", 4) ||
-	    get_unaligned_le16(esp + 11) != 512 || get_unaligned_le32(esp + 32) != ICE_ESP / 512 ||
-	    memcmp(esp + 71, "ICELANDESP FAT32   ", 19) || memcmp(esp + 510, "\x55\xaa", 2))
+	    gunzip(dst, ICE_RAW + 1, gzip, &size))
 		return 0;
+#ifdef ICE_FIRST_ADT
+	if (!ice_first_adt(dev, dst, size, dry))
+		return 0;
+#else
+	if (!ice_payload_layout(dst, size))
+		return 0;
+#endif
 	printf("Verified Iceland slot %u version %u\n", im->id, im->version);
 	if (dry)
 		return 1;

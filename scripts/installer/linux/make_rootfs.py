@@ -23,7 +23,8 @@ MODULES = ('rfkill', 'qcom-rng', 'qcom_stats', 'pwrseq-qcom-wcn', 'pci-pwrctrl-p
            'qcom_sysmon', 'qcom_q6v5', 'qcom_pil_info', 'qcom_q6v5_pas', 'qcom_battmgr')
 TOUCH = ('spi-geni-qcom', 'nt36536_ts')
 INSTALL_MODULES = ('iceland_fresh', 'iceland_stock_gpt', 'iceland_firstboot', 'iceland_clean',
-                   'iceland_media', 'iceland_origin', 'iceland_transaction', 'iceland_install_ui')
+                   'iceland_media', 'iceland_origin', 'iceland_transaction', 'iceland_install_ui',
+                   'iceland_online', 'iceland_apple', 'iceland_account', 'iceland_local', 'iceland_adt')
 # These are independent device probes, so ath12k's ELF dependencies do not
 # pull them in. In particular the WLAN firmware uses QRTR over MHI, not SMD.
 WLAN_ALIASES = {
@@ -69,7 +70,49 @@ def locked_packages(dest, debs):
         run('dpkg-deb', '-x', package, dest)
 
 
-def userspace(root, pkgs, release):
+def first_runtime(root):
+    for name in ('usr/sbin/mke2fs', 'usr/sbin/e2fsck', 'usr/bin/unshare'):
+        install('/' + name, root / name, 0o755)
+    for name in ('etc/mke2fs.conf', 'usr/share/doc/e2fsprogs/copyright', 'usr/share/doc/util-linux/copyright'):
+        install('/' + name, root / name)
+
+
+def online_runtime(root, args):
+    # Only the first-use operator root needs these. Do not copy arbitrary
+    # repositories, a site-packages tree or local configuration.
+    helper = args.reference / 'tools/apple_aea.py'
+    check(not helper.is_symlink() and hashlib.sha256(helper.read_bytes()).hexdigest() ==
+          'b3ea90c9c121002271b3b4eb1cccb1f66e63304293286ca90ed4638e10fdb7b5',
+          'expected the v0.16.0 archive helper')
+    install(helper, root / 'opt/iceland/apple_aea.py')
+    for tool in ('mkapfs', 'apfsck'):
+        src = args.apfs_tools / tool
+        check(not src.is_symlink() and b'INTERP' not in sp.check_output(['readelf', '-l', src]),
+              'use static APFS tools')
+        install(src, root / 'opt/iceland/bin' / tool, 0o755)
+    module = args.apfs_tools / 'apfs.ko'
+    for field, expected in [('vermagic', args.kernel_release), ('name', 'apfs')]:
+        check(not module.is_symlink() and sp.check_output(['modinfo', '-F', field, module],
+              text=True).split()[0] == expected, 'incompatible APFS module')
+    check(not sp.check_output(['modinfo', '-F', 'depends', module]).strip(),
+          'APFS module has unresolved dependencies, build the dependencies into the kernel')
+    # hardware() creates lib/modules. Stage the module afterwards.
+    install('/usr/lib/' + MULTIARCH + '/liblzfse.so.1', root / 'lib/liblzfse.so.1')
+    legacy = 'usr/lib/' + MULTIARCH + '/ossl-modules/legacy.so'
+    install('/' + legacy, root / legacy)
+    site = Path('usr/lib/python3/dist-packages')
+    shutil.copytree('/' + str(site / 'cryptography'), root / site / 'cryptography',
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'tests'))
+    backend, = (Path('/') / site).glob('_cffi_backend.cpython-312-*.so')
+    install(backend, root / site / backend.name)
+    for package in ('python3-cffi-backend', 'python3-cryptography', 'liblzfse1'):
+        doc = 'usr/share/doc/' + package + '/copyright'
+        install('/' + doc, root / doc)
+    install('/usr/share/common-licenses/GPL-2', root / 'usr/share/doc/apple_aea/GPL-2')
+
+
+def userspace(root, pkgs, args):
+    release = args.kernel_release
     # Never copy a complete machine root, boot ramdisk, host trust store, network config or /etc.
     for d in ('dev', 'proc', 'sys', 'run', 'tmp', 'root', 'etc', 'bin', 'sbin', 'usr/sbin', 'usr/bin',
               'usr/lib/ssl', 'lib', 'rescue', 'opt/iceland', 'var', 'etc/udhcpc', 'usr/share/udhcpc'):
@@ -100,6 +143,10 @@ def userspace(root, pkgs, release):
     pil = 'usr/lib/python3/dist-packages/PIL'
     shutil.copytree(pkgs / pil, root / pil, ignore=shutil.ignore_patterns('__pycache__'))
     install(pkgs / FONT, root / FONT)
+    if args.first_install:
+        first_runtime(root)
+    if args.apfs_tools:
+        online_runtime(root, args)
     # ldd is used only with Ubuntu runtime binaries and pinned Ubuntu packages.
     env = dict(os.environ, LD_LIBRARY_PATH=str(pkgs / 'usr/lib' / MULTIARCH), LANG='C')
     elf = list((root / 'usr').rglob('*.so')) + [p for d in ('usr/bin', 'usr/sbin')
@@ -199,6 +246,9 @@ def verify(root):
 
 
 def check_mode(args):
+    check(bool(getattr(args, 'reference', None)) == bool(getattr(args, 'apfs_tools', None))
+          and (not getattr(args, 'reference', None) or args.first_install),
+          'supply --reference and --apfs-tools together for first install only')
     check(not args.first_install or (args.operator and not args.resident and not args.usb_host_public),
           'first install requires a non-resident operator image with USB diagnostics disabled')
 
@@ -219,6 +269,9 @@ def scripts(root, args):
         (root / 'etc/iceland/operator-enabled').write_bytes(b'v0.2')
     if args.first_install:
         (root / 'etc/iceland/first-install').write_bytes(b'OPD2513-stock-v1')
+        if args.apfs_tools:
+            install(args.apfs_tools / 'apfs.ko', root / 'lib/modules/apfs.ko')
+            (root / 'etc/iceland/online-tools').write_bytes(b'OPD2513-online-v1')
     if args.usb_host_public:
         host = args.usb_host_public
         check(not args.operator and args.provision and args.offline,
@@ -286,6 +339,8 @@ def main():
     parser.add_argument('--provision', type=Path, help='signed loader and Linux kit to stage and verify')
     parser.add_argument('--operator', action='store_true', help='allow manual confirmation UI, no automatic install')
     parser.add_argument('--first-install', action='store_true', help='enable the OPD2513 stock installation UI')
+    parser.add_argument('--apfs-tools', type=Path, help='output directory of apfs_tools.py')
+    parser.add_argument('--reference', type=Path, help='local onepluspad-2pro-macos v0.16.0 checkout')
     parser.add_argument('--resident', action='store_true', help='staging a resident maintenance environment')
     parser.add_argument('--usb-host-public', type=Path, help='optional USB diagnostics host public key (read-only RAM only)')
     parser.add_argument('--output', required=True, type=Path, help='new .cpio.lz4 file')
@@ -298,7 +353,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='iceland-build-') as tmp:
         root, pkgs = Path(tmp) / 'root', Path(tmp) / 'packages'
         locked_packages(pkgs, args.debs or Path(tmp) / 'debs')
-        userspace(root, pkgs, args.kernel_release)
+        userspace(root, pkgs, args)
         hardware(root, args)
         scripts(root, args)
         verify(root)

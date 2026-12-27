@@ -138,6 +138,9 @@ class App:
         self.ssid = ""
         self.ip = ""
         self.secret = ""
+        self.account = {}
+        self.region = "zh_CN"
+        self.editing = None
         self.networks = []
         self.offset = 0
         self.shift = False
@@ -224,7 +227,7 @@ class App:
                 100, 154, self.displayed_usb_state, 23, OK if "就绪" in self.displayed_usb_state else MUTED
             )
         for i, caption in enumerate(
-            ("检查", "联网", "安装" if self.model.get("fresh") else "选择", "确认", "完成")
+            ("检查", "联网", "账户" if self.choice == "direct" else "安装" if self.model.get("fresh") else "选择", "确认", "完成")
         ):
             x = 556 + i * 130
             c = ACCENT if self.page == i else OK if self.page > i else "#8192ad"
@@ -245,7 +248,7 @@ class App:
         badge = "离线演示" if self.preview else "操作模式" if self.operator else "只读测试"
         self.rect((380, 62, 518, 116), WHITE, 27)
         self.text(449, 89, badge, 23, ACCENT, "mm")
-        locked = bool(self.busy or self.confirm or self.ssid or self.clock_input is not None)
+        locked = bool(self.busy or self.confirm or self.ssid or self.editing or self.clock_input is not None)
         color = "#98a5b5" if locked else "#a63434"
         self.rect(REBOOT_RECT, "#f3f6fa" if locked else WHITE, 35)
         self.d.arc((1403, 72, 1436, 105), -52, 233, fill=color, width=4)
@@ -253,7 +256,7 @@ class App:
         self.text(1522, 88, "退出并重启", 25, color, "mm")
         if not locked:
             self.hits.append((REBOOT_RECT, "reboot"))
-        if self.ssid or self.clock_input is not None:
+        if self.ssid or self.editing or self.clock_input is not None:
             return
         if self.busy:
             self.d.line((337, 928, 1359, 928), SEP, 7)
@@ -389,7 +392,10 @@ class App:
         wrong_time = not 2026 <= now.year <= 2099
         self.title(
             "连接 Wi-Fi",
-            "可以联网获取驱动，也可以直接使用安装 U 盘。"
+            "连接后，平板将自行获取系统和驱动。请保持供电。"
+            if self.model.get("fresh") and (self.preview or (self.operator and first.online.available())) and not (
+                self.model.get("resume") and not self.model.get("local_resume"))
+            else "可以联网获取驱动，也可以直接使用安装 U 盘。"
             if self.model.get("fresh")
             else "连接后可以检查更新。也可以跳过，使用本地已验证的版本。"
             if self.package
@@ -433,7 +439,10 @@ class App:
             self.text(
                 848,
                 672,
-                "可以继续使用本地包，稍后再联网。" if not self.ip else "可以检查在线更新。",
+                "请检查路由器，再点「重新扫描」。" if not self.ip else
+                "当前开发版缺少联网安装工具，请使用安装 U 盘。" if self.model.get("fresh") and self.operator
+                and not self.preview and not first.online.available() and not self.model.get("local_resume")
+                else "已获取网络地址。",
                 26,
                 MUTED,
                 "mm",
@@ -443,7 +452,7 @@ class App:
         if self.offset + 3 < len(self.networks):
             self.button((1066, 866, 1326, 936), "下一页", "next")
         if self.model.get("fresh"):
-            self.footer("继续" if self.ip else "跳过联网", "skip")
+            first.wireless(self, wrong_time)
             return
         self.footer(
             ("先校时再检查更新" if wrong_time else "检查更新并继续") if self.ip else "跳过联网",
@@ -658,9 +667,12 @@ class App:
 
     def keyboard(self):
         self.rect((250, 157, 1446, 1035))
-        self.text(310, 229, self.ssid, 34, bold=True, limit=1030)
+        self.text(310, 229, first.FIELDS.get(self.editing, self.ssid), 34, bold=True, limit=1030)
         self.rect((306, 283, 1382, 378), "#f3f6fb", 16)
-        self.text(330, 331, "•" * len(self.secret) if self.secret else "Wi-Fi 密码", 27, MUTED, limit=1000)
+        value = self.secret if self.editing == "name" else "•" * len(self.secret)
+        hint = "最多 32 位，小写字母开头，可用数字、下划线和短横线" if self.editing == "name" else (
+            "请输入密码" if self.editing else "Wi-Fi 密码")
+        self.text(330, 331, value or hint, 27, MUTED, limit=1000)
         lines = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm,./", "-=[]\\;'\x60"]
         if self.shift:
             lines = ["!@#$%^&*()", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM<>?", '_+{}|:"~']
@@ -675,11 +687,11 @@ class App:
                 ("小写" if self.shift else "大写 / 符号", "shift"),
                 ("空格", "type "),
                 ("删除", "delete"),
-                ("加入", "join"),
+                ("完成", "save-field") if self.editing else ("加入", "join"),
             ]
         ):
             x = 295 + n * 219
-            self.button((x, 906, x + 205, 990), name, cmd, n == 4, n != 4 or len(self.secret) >= 8)
+            self.button((x, 906, x + 205, 990), name, cmd, n == 4, n != 4 or bool(self.editing) or len(self.secret) >= 8)
 
     def draw(self):
         self.canvas = backdrop(self.page == HOME).copy()
@@ -689,7 +701,7 @@ class App:
         if self.clock_input is not None:
             self.hits = []
             self.clock_panel()
-        elif self.ssid:
+        elif self.ssid or self.editing:
             self.hits = []
             self.keyboard()
         else:
@@ -753,6 +765,7 @@ class App:
         self.hold = 0
         if cmd == "dismiss":
             self.ssid = self.secret = ""
+            self.editing = None
             self.clock_input = None
             self.confirm = None
         elif cmd in ("clock", "correct"):
@@ -789,6 +802,21 @@ class App:
                 self.page = WIFI
                 if not self.ip:
                     self.start("scan")
+        elif cmd == "continue-online":
+            first.clear(self)
+            self.network = self.package = None
+            self.page = VERSIONS
+            self.choice = "direct"
+        elif cmd.startswith("region-"):
+            self.region = cmd[7:]
+        elif cmd.startswith("field-"):
+            self.editing = cmd[6:]
+            self.secret = self.account.get("name", "") if self.editing == "name" else ""
+            self.shift = False
+        elif cmd == "save-field":
+            self.account[self.editing] = self.secret
+            self.secret = ""
+            self.editing = None
         elif cmd == "skip":
             self.network = None
             self.page = VERSIONS
@@ -802,7 +830,7 @@ class App:
                 self.page = HOME
         elif cmd == "back":
             if self.model.get("fresh"):
-                self.erasure = False
+                first.clear(self)
                 self.package = None
             self.page = {WIFI: HOME, VERSIONS: WIFI, REVIEW: VERSIONS}[self.page]
         elif cmd.startswith("pick-"):
@@ -824,7 +852,7 @@ class App:
         elif cmd == "shift":
             self.shift = not self.shift
         elif cmd.startswith("type"):
-            self.secret = (self.secret + cmd[4:])[:64]
+            self.secret = (self.secret + cmd[4:])[:32 if self.editing == "name" else 64]
         elif cmd == "delete":
             self.secret = self.secret[:-1]
         elif cmd in WARNINGS:
@@ -867,7 +895,7 @@ class App:
             return
         self.operation = cmd
         if cmd == "probe":
-            self.erasure = False
+            first.clear(self)
             self.page = HOME
             self.failure = False
             self.message = ""
@@ -934,6 +962,8 @@ class App:
         self.busy = None
         cmd = self.operation
         self.operation = None
+        if cmd in ("first", "reboot") or (cmd == "verify-direct" and self.failure):
+            first.clear(self)
         if cmd == "probe":
             # Keep only fixed event codes. They live for this RAM session.
             events = ("device", "space", "backup", "update")
@@ -1100,7 +1130,7 @@ class App:
             raise ValueError("当前模式不允许该操作")
         if cmd == "probe":
             return self.automatic()
-        if cmd in ("verify-stock", "first"):
+        if cmd in ("verify-stock", "verify-direct", "first"):
             return first.process(self, cmd)
         if self.model.get("fresh") and cmd not in ("join", "scan", "reboot"):
             raise ValueError("原厂设备不能执行维护操作")
@@ -1263,7 +1293,8 @@ WARNINGS = {
     ),
 }
 BUSY = {
-    "first": "正在复核安装盘、电量和引导状态…",
+    "first": "正在复核安装来源、电量和引导状态…",
+    "verify-direct": "正在检查安装条件…",
     "verify-stock": "正在读取安装盘…",
     "probe": "正在核对设备、引导和分区…",
     "scan": "正在扫描无线网络…",
@@ -1345,6 +1376,8 @@ def previews(directory):
     a.message = ""
     save("first-welcome")
     a.page = VERSIONS
+    a.choice = "direct"
+    save("first-account")
     a.choice = "local"
     save("first-source")
     a.page = REVIEW

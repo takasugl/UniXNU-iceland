@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Generated outside the repository. A board build must supply all values.
 #define MAINT_REPO "@REPO@"
+#define ICE_FIRST_ADT 1
 #define ICELAND_BMP_SIZE 24422454UL
 #define ICELAND_PACKED @PACKED_SIZE@UL
 #define ICELAND_RAW @RAW_SIZE@UL
