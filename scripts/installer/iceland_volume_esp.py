@@ -165,7 +165,7 @@ def _volatile_report(raw, kernel, seed, native, native_sha256):
             'unexpected control or storage lineage')
 
 
-def _volatile_readback(native, kernel, proof):
+def _volatile_readback(native, kernel, proof, *, mount_timeout=False):
     arm = ram.ARM64E[:12]
     require(native.startswith(arm + struct.pack('<I', 2)) and len(kernel) >= 32 and
             kernel.startswith(arm + struct.pack('<I', 12)), 'expected arm64e native and fileset')
@@ -191,10 +191,14 @@ def _volatile_readback(native, kernel, proof):
             'wrong fileset membership')
     required = PROVIDERS + HARDWARE + ram.SITES + ram.DENIED + (
         'ice_diag_ram', 'iceland_import_frozen_seed', 'iceland_reject_frozen_write', 'iceland_verified_apfs_role')
+    timer = ('iceland_trial_mount_begin', 'iceland_trial_mount_done') if mount_timeout else ()
+    messages = (b'iceland-mount-timeout', b'[Iceland] Owner mounts complete, deadline cancelled',
+                b'[Iceland] Still waiting for root media')
     for blob in (native, kernel):
-        require(blob.count(MARKER) == 1 and blob.count(b'_iceland_trial_') == len(PROVIDERS)
+        require(blob.count(MARKER) == 1 and blob.count(b'_iceland_trial_') == len(PROVIDERS + timer)
+                and all(blob.count(msg) == int(mount_timeout) for msg in messages)
                 and b'OPD2513LOG01' not in blob
-                and all(blob.count(b'_'+s.encode()+b'\0') == 1 for s in required)
+                and all(blob.count(b'_'+s.encode()+b'\0') == 1 for s in required + timer)
                 and all(b'_'+s.encode()+b'\0' not in blob for s in ram.REMOVED + ('iceland_create_ufs_window',)),
                 'unexpected volatile kernel capabilities')
     frozen.check_pins(native, proof.mapping, proof.signed)
@@ -307,19 +311,23 @@ def _volatile_config(source, *, screen_log=False):
     return trial
 
 
-def assemble_volatile(files, proof, pins, *, native, native_sha256, screen_log=False):
+def assemble_volatile(files, proof, pins, *, native, native_sha256, screen_log=False, mount_timeout=False):
     """Offline FAT only. Supply the complete comparison and an independent native pin."""
     require(type(files) is dict, 'expected six independently pinned board inputs')
+    require(type(mount_timeout) is bool and (not mount_timeout or screen_log is True),
+            'timed RAM trial requires explicit screen diagnostics')
     files = files.copy()
     _components(files, proof, pins)
     _volatile_report(proof.audit, files[KERNEL], files[SEED], native, native_sha256)
     _transport(files, proof)
-    _volatile_readback(native, files[KERNEL], proof)
+    _volatile_readback(native, files[KERNEL], proof, mount_timeout=mount_timeout)
     files[CONFIG] = _volatile_config(files[CONFIG], screen_log=screen_log)
     require(files[CONFIG].count(VOLATILE_TITLE) == 1 and TITLE not in files[CONFIG] and
             len(files[CONFIG]) <= 65536, 'ambiguous volatile config')
     first._check_config(files[CONFIG])
     disk, packed, report = _generate(files, proof, pins, VOLATILE_LAYOUT)
+    if mount_timeout:
+        report['mount_timeout_seconds'] = 900
     return disk, packed, dict(report, native_sha256=native_sha256, volatile_overlay=True, persistent_writes=False)
 
 

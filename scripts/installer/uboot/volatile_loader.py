@@ -20,7 +20,8 @@ volume, fb, require = gate.frozen, gate.fb, gate.require
 HERE = Path(__file__).resolve().parent
 
 
-def verify(*, files, proof, pins, native, native_pin, esp, esp_pin, donor, donor_pin, screen_log=False):
+def verify(*, files, proof, pins, native, native_pin, esp, esp_pin, donor, donor_pin,
+           screen_log=False, mount_timeout=False):
     """Return five FD defines and one private ADT page for this RAM boot."""
     require(type(esp) is bytes and len(esp) == fb.ESP and type(esp_pin) is str and
             fb.digest(esp) == esp_pin, 'wrong independent trial FAT pin')
@@ -37,7 +38,8 @@ def verify(*, files, proof, pins, native, native_pin, esp, esp_pin, donor, donor
     # Rebuild all six components, including the actual audit and both signed
     # envelopes. A title, fileset marker or an offline report alone is insufficient.
     rebuilt, _, report = volume.assemble_volatile(files, proof, pins, native=native,
-                                                  native_sha256=native_pin, screen_log=screen_log)
+                                                  native_sha256=native_pin, screen_log=screen_log,
+                                                  mount_timeout=mount_timeout)
     require(rebuilt == esp and report['layout'] == volume.VOLATILE_LAYOUT and
             report['volatile_overlay'] is True and report['persistent_writes'] is False,
             'unmatched volatile trial FAT')

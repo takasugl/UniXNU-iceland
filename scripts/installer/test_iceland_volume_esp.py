@@ -145,12 +145,15 @@ def collection(native):
     return header+struct.pack('<III8x', 12, len(names), len(commands))+bytes(commands)+b''.join(bodies)
 
 
-def volatile_fixture():
+def volatile_fixture(*, timed=False):
     files, proof, pins = inputs()
     original = files[esp.KERNEL]
     native = original[:12]+struct.pack('<I16x', 2)+original[16:]+b'OPD2513 volatile APFS trial\0'
     for n in (*esp.PROVIDERS, *esp.HARDWARE, *esp.ram.SITES, *esp.ram.DENIED):
         native += b'_'+n.encode()+b'\0'
+    if timed:
+        native += (b'_iceland_trial_mount_begin\0_iceland_trial_mount_done\0iceland-mount-timeout\0'
+                   b'[Iceland] Owner mounts complete, deadline cancelled\0[Iceland] Still waiting for root media\0')
     files[esp.KERNEL] = collection(native)
     common = dict(boot_authorized=False, device_tested=False, device_install_allowed=False,
                   runtime_qualified=False, entire_image_read_only_verified=False)
@@ -191,6 +194,24 @@ class VolatileEsp(unittest.TestCase):
         pins = self.pins._replace(files={n: esp.digest(b) for n, b in files.items()},
                                   audit_sha256=esp.digest(proof.audit))
         return esp.assemble_volatile(files, proof, pins, native=native, native_sha256=pin or esp.digest(native))
+
+    def test_timer_requires_separate_diagnostic_profile(self):
+        files, proof, pins, native = volatile_fixture(timed=True)
+        def pack(**kw):
+            return esp.assemble_volatile(files, proof, pins, native=native,
+                                         native_sha256=esp.digest(native), **kw)
+        for flags in ({}, {'screen_log': True}, {'mount_timeout': True},
+                      {'screen_log': True, 'mount_timeout': 1}):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                pack(**flags)
+        disk, _, report = pack(screen_log=True, mount_timeout=True)
+        self.assertIn(b'vc-text=1', esp.first._payload_files(memoryview(disk), first=True)[0])
+        self.assertEqual(report['mount_timeout_seconds'], 900)
+        self.assertFalse(report['persistent_writes'])
+        self.assertFalse(report['device_install_allowed'])
+        with self.assertRaises(ValueError):
+            esp.assemble_volatile(self.files, self.proof, self.pins, native=self.native,
+                                  native_sha256=esp.digest(self.native), screen_log=True, mount_timeout=True)
 
     def test_owner_mount_arguments(self):
         src = self.files[esp.CONFIG]

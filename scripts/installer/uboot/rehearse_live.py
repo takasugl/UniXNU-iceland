@@ -59,6 +59,8 @@ def main():
     build = actions.add_parser('compile')
     build.add_argument('--tree', type=Path, required=True)
     build.add_argument('--reference', type=Path, required=True)
+    build.add_argument('--mount-timeout', action='store_true',
+                       help='compile the RAM-only 15 minute mount timer, cancelled before launchd')
     check, append = actions.add_parser('check'), actions.add_parser('append')
     for sub in (check, append):
         sub.add_argument('--disk', type=Path, required=True)
@@ -80,7 +82,8 @@ def main():
     proof = boot.Proof(scope, bounded(args.anchor,395,395), envelope(args.manifest,raw),
                        index, envelope(args.index_manifest,index), args.xid)
     if args.action == 'compile':
-        print(json.dumps(trial.rehearse(args.tree, args.reference, args.installed, raw, proof)))
+        print(json.dumps(trial.rehearse(args.tree, args.reference, args.installed, raw, proof,
+                                        mount_timeout=args.mount_timeout)))
         return
     if sys.stdout.isatty() or (not getattr(args,'new',False) and sys.stdin.isatty()):
         parser.error('use private head streams outside the terminal')

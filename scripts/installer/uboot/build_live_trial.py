@@ -92,7 +92,7 @@ def pair(tree, work, mapping, pin, proof):
             'wrong role or disk profile')
 
 
-def rehearse(tree, reference, installed, raw, proof):
+def rehearse(tree, reference, installed, raw, proof, *, mount_timeout=False):
     """Build in private scratch only after full physical and logical audit."""
     tree = Path(tree).resolve(strict=True)
     temp = Path(tempfile.gettempdir()).resolve()
@@ -106,8 +106,13 @@ def rehearse(tree, reference, installed, raw, proof):
         mapping.write_bytes(raw)
         pin = boot.validate(installed, reference, raw, proof, mapping)
         store._stable(fd, installed, original)
-        warnings = mounts.compile_chain(tree, work)
+        warnings = mounts.compile_chain(tree, work, mount_timeout=mount_timeout)
         pair(tree, work, mapping, pin, proof)
+        timer_warnings = 0
+        if mount_timeout:
+            import trial_timeout
+            timer_warnings = trial_timeout.link(tree, work)
         store._stable(fd, installed, original)
     return dict(volatile_only=True, physical_writes=False, boot_authorized=False,
+                mount_timeout_seconds=900 if mount_timeout else 0, timer_warnings=timer_warnings,
                 xnu_partial_linked=True, device_tested=False, baseline_warnings=warnings, new_warnings=0)
