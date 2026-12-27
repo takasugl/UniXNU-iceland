@@ -192,10 +192,28 @@ class VolatileEsp(unittest.TestCase):
                                   audit_sha256=esp.digest(proof.audit))
         return esp.assemble_volatile(files, proof, pins, native=native, native_sha256=pin or esp.digest(native))
 
+    def test_owner_mount_arguments(self):
+        src = self.files[esp.CONFIG]
+        legacy = b'apfs-boot-shim=1'
+        wanted = b'apfs-boot-shim=0'
+        result = esp._volatile_config(src)
+        self.assertEqual(result, src.replace(esp.OLD_TITLE, esp.VOLATILE_TITLE).replace(legacy, wanted))
+        self.assertIn(legacy, esp._config(src))
+        for arg in (b'', wanted, legacy+b' '+legacy, legacy+b' '+wanted, legacy+b' dyld_flags=8',
+                    legacy+b' dyld_flags=0x8', b'foo-'+legacy, legacy+b' '+b'x'*1024):
+            with self.subTest(arg=arg[:40]), self.assertRaises(ValueError):
+                esp._volatile_config(src.replace(legacy, arg))
+        with self.assertRaises(ValueError):
+            esp._volatile_config(src+b'\n# '+legacy+b'\n')
+
     def test_offline_fat_without_frozen_pairing(self):
         disk, archive, report = self.pack()
         self.assertEqual(report['layout'], 'iceland-volatile-v1')
         self.assertIn(esp.VOLATILE_TITLE, disk)
+        config = esp.first._payload_files(memoryview(disk), first=True)[0]
+        self.assertEqual(config, esp._volatile_config(self.files[esp.CONFIG]))
+        self.assertIn(b'apfs-boot-shim=0', config)
+        self.assertNotIn(b'apfs-boot-shim=1', config)
         self.assertNotIn(esp.TITLE, disk)
         self.assertEqual(esp.digest(archive), report['gzip_sha256'])
         self.assertTrue(report['volatile_overlay'])
