@@ -342,7 +342,7 @@ python3 -B scripts/installer/linux/usb_client.py status --key "$DIAG/host.pem" -
 
 | 参数 | 能看到的结果 |
 | --- | --- |
-| status | 电量、四项检查状态、B 槽确认标志、无线接口及必需模块状态。events 只含本次运行最近 12 条向导事件的固定代号，重启后清除 |
+| status | 电量、四项检查状态、B 槽确认标志、无线接口及必需模块状态。info 表示说明行。events 只含本次运行最近 12 条向导事件的固定代号，重启后清除。capacity-insufficient 表示容量不足，layout-unqualified 表示布局尚未适配，space-occupied 表示维护区有未知内容 |
 | space | 重新核对设备和布局后，仅统计固定维护区内非零的 4 KiB 页。页号从零开始，区间包含两端，最多显示八段。没有有效所有权证明时继续禁止覆盖 |
 | scan | 扫描附近网络并返回数量、WPA2 数量和关联状态。不会返回名称、地址或密码，也不会加入新网络 |
 | verify | 独立复核首用部署包和本地版本，不会改变向导的通过状态 |

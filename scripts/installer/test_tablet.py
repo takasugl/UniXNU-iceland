@@ -198,6 +198,7 @@ class InterfaceTests(unittest.TestCase):
             text = repr(a.rows)
             self.assertIn("488.00 GiB" if android else "224.00 GiB", text)
             self.assertIn("188.00 GiB" if android else "不足", text)
+            self.assertEqual(a.history[-1], "layout-unqualified" if android else "capacity-insufficient")
             self.assertNotIn("512 GB", text)
             self.assertFalse(self.store.mock_calls)
             for cmd in ("first", "verify-stock", "verify-direct", "external"):
@@ -601,6 +602,9 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(set(self.visible()), {"probe", "reboot"})
         lines = [c.args[2] for c in a.text.call_args_list]
         self.assertEqual(lines.count(reason), 1)
+        system = next(c for c in a.text.call_args_list if c.args[2] == ui.system_line(a.model))
+        self.assertGreaterEqual(system.kwargs["limit"], 760)
+        self.assertGreaterEqual(system.args[0] - system.kwargs["limit"], 408 + 3 * 28 + 30)
         self.store._empty.assert_called_once()
         self.store.backup.assert_not_called()
         self.assert_no_writes()

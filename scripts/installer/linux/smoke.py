@@ -100,6 +100,10 @@ if Path('/opt/iceland/tablet.py').exists():
             print('Offline media only. Live installation dependencies not packaged.')
     view = tablet.App(preview=True)
     assert not view.operator
+    for version in (32, 37):
+        line = tablet.system_line(dict(view.model, active=version))
+        assert tablet.font(26).getlength(line) <= tablet.SYSTEM_WIDTH
+    print('PASS both partition capacities fit with the packaged Chinese font')
     width, height = 1696, 1200
     for page in (tablet.HOME,tablet.WIFI,tablet.VERSIONS,tablet.REVIEW,tablet.DONE):
         view.page = page

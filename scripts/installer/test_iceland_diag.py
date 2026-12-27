@@ -182,6 +182,14 @@ class DiagnosticTests(unittest.TestCase):
         self.app.history = ("probe-ok",) * 17 + (PRIVATE, "join-failed", "space-occupied", self.app.ip, {})
         self.assertEqual(self.ask("status")["events"], ["probe-ok"] * 7 + ["join-failed", "space-occupied"])
 
+    def test_capacity_stop_uses_fixed_reasons_and_keeps_info_rows(self):
+        self.app.rows = [(PRIVATE, state, PRIVATE) for state in ("ok", "info", "info", "bad")]
+        self.app.history = ("capacity-insufficient", PRIVATE, "layout-unqualified")
+        result = self.ask("status")
+        self.assertEqual(result["events"], ["capacity-insufficient", "layout-unqualified"])
+        self.assertEqual(result["rows"], ["ok", "info", "info", "bad"])
+        self.assertNotIn(PRIVATE, repr(result))
+
     def test_e2e_space_summary_only_over_a_fake_tail(self):
         chunk = 4 << 20
         zero = bytes(chunk)

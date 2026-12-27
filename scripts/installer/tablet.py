@@ -26,6 +26,7 @@ W, H = 1696, 1200
 HOME, WIFI, VERSIONS, REVIEW, DONE = range(5)
 REBOOT_RECT = (1380, 45, 1614, 131)
 HOLD_RECT = (847, 697, 1301, 779)
+SYSTEM_WIDTH = 800  # Leaves 45 px after the three-character label at 28 px.
 
 
 def in_hold(point):
@@ -308,7 +309,8 @@ class App:
             elif state != "wait":
                 self.d.ellipse((x - 5, y - 5, x + 5, y + 5), WHITE)
             self.text(408, y, name, 28, INK, bold=True)
-            self.text(1337, y, value, 26, MUTED if state == "ok" else c, "rm", limit=720)
+            self.text(1337, y, value, 26, MUTED if state == "ok" else c, "rm",
+                      limit=SYSTEM_WIDTH if name == "双系统" else 720)
 
     def writable(self):
         m = self.model
@@ -979,9 +981,13 @@ class App:
             # Keep only fixed event codes. They live for this RAM session.
             events = ("device", "space", "backup", "update")
             failed = next((events[i] for i, (_, state, _) in enumerate(self.rows) if state == "bad"), "probe")
-            outcome = (
-                "space-occupied" if self.space_blocked else failed + "-failed" if self.failure else "probe-ok"
-            )
+            if self.model.get("capacity_only"):
+                insufficient = self.model["layout"]["profile"] == "insufficient"
+                outcome = "capacity-insufficient" if insufficient else "layout-unqualified"
+            elif self.space_blocked:
+                outcome = "space-occupied"
+            else:
+                outcome = failed + "-failed" if self.failure else "probe-ok"
             self.history = (*self.history[-11:], outcome)
         elif cmd in ("scan", "join", "check", "online", "offline"):
             self.history = (*self.history[-11:], cmd + ("-failed" if self.failure else "-ok"))

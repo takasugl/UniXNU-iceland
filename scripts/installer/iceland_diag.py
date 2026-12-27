@@ -23,13 +23,15 @@ PUBLIC = Path("/etc/iceland/usb-host.pub")
 OPERATOR = Path("/etc/iceland/operator-enabled")
 DOMAIN = b"Iceland-USB-Diag-v1\x00"
 PORT = 29253
-STATES = ("wait", "run", "ok", "bad")
+STATES = ("wait", "run", "ok", "bad", "info")
 EVENTS = {
     "probe-ok",
     "probe-failed",
     "device-failed",
     "space-failed",
     "space-occupied",
+    "capacity-insufficient",
+    "layout-unqualified",
     "backup-failed",
     "update-failed",
 } | {
