@@ -73,6 +73,11 @@
 | 网络与蓝牙 | `device-verified` | `WCN7860` PCIe0 Wi-Fi 7（WPA2/WPA3、5 GHz DFS、40/80 MHz、RX watchdog）+ BLE 低延迟 HID |
 | 电源、休眠与快充 | `device-verified` / `implemented` | PSCI 开关机、休眠唤醒与时钟驻车、SCMI 热滞后调频、`MinimalAppleACM`、ReadOnly `SysCfg`、SOCCP 电池与 SuperVOOC 67W |
 
+### 磁吸键盘与触控板（可选）
+
+在 OPD2513 上使用原装触点键盘时，保留 `offline-hid-input=1` 并加上 `pogo-kbd=4`。省略后者即可禁用。屏幕亮度键还需启用 `backlight=1`。
+支持打字、单指移动与按下、双指滚动和双指按压右键。配套监听程序连接后，三指或四指滑动支持连续手势。默认模式下未连接监听程序时，滑动使用 macOS 的 Control + 方向键快捷键。详见[驱动与测试说明](package/pogo/README.md)。
+
 ### 仓库目录结构
 
 | 路径 | 说明 |
@@ -183,6 +188,11 @@ See [porting.toml](porting.toml) for structured hardware inputs, findings, and C
 | Camera & Video | `implemented` | Native camera (`package/camera/`) + Iris VPU 4.0 hardware video decode (`package/video/`) |
 | Network & BT | `device-verified` | `WCN7860` PCIe0 Wi-Fi 7 (WPA2/WPA3, 5 GHz DFS, 40/80 MHz, RX watchdog) + low-latency BLE HID |
 | Power & Sleep | `device-verified` / `implemented` | PSCI shutdown/reset, sleep/wake clock parking, SCMI thermal hysteresis, `MinimalAppleACM`, read-only `SysCfg`, SOCCP battery & SuperVOOC 67W |
+
+### Optional pogo keyboard and trackpad
+
+On OPD2513, keep `offline-hid-input=1` and add `pogo-kbd=4` to enable the magnetic keyboard cover. Omit the latter to disable it. Screen brightness keys also require the backlight driver (`backlight=1`).
+The cover supports typing, pointer motion, two-axis scrolling and two-finger secondary clicks. Three- and four-finger swipes track finger movement with the companion listener. In the default mode they fall back to Control + arrow shortcuts when the listener is unavailable. See [driver notes and tests](package/pogo/README.md).
 
 ### Repository Structure
 

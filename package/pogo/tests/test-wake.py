@@ -17,8 +17,9 @@ source = r"""
 #include "PogoWake.h"
 """
 source += keyboard[keyboard.index("constexpr uint32_t kGeniForceDef"):keyboard.index("constexpr uint32_t kSpmiCore")]
-crc_start = keyboard.index("uint16_t crc16(")
-source += keyboard[crc_start:keyboard.index("\n}\n", crc_start)+3]
+protocol = (pogo / "PogoProtocol.h").read_text()
+crc_start = protocol.index("uint16_t crc16(")
+source += protocol[crc_start:protocol.index("\n}\n", crc_start)+3]
 source += r"""
 using Bytes=std::vector<uint8_t>;
 constexpr uintptr_t uart=1;

@@ -7,7 +7,7 @@
 使用原生平台休眠、机身电源键和背光驱动。键盘与唤醒路径使用以下启动参数。
 
 ```text
-platform-sleep=1 buttons=1 backlight=1 pogo-kbd=4 pogo-w=1
+offline-hid-input=1 platform-sleep=1 buttons=1 backlight=1 pogo-kbd=4 pogo-w=1
 ```
 
 保持平台默认的 WFI 等待模式。启动参数 `pogo-lid=0` 可单独关闭合盖联动。需要 ArmCpu 提供平台休眠注册、PSCI 状态查询和独占 SPI 注册、屏蔽接口。触控板的连续手势需配套用户端监听器，测试合盖和键盘唤醒无需该程序。
@@ -33,11 +33,20 @@ plus36 实机从菜单进入睡眠后，单按空格可以唤醒，触控板恢�
 - 按键实际唤醒并且串口已恢复正常时，允许随后 250 毫秒内一次待处理的键盘中断。该处理程序不会访问串口地址。超时或重复中断触发隔离，重新吸附后再检查。盖子和电源键唤醒不适用按键的特殊处理。
 - 必须同时重编键盘和电源对象，休眠恢复接口增加了唤醒来源参数。连续验证按键唤醒和开盖唤醒时，每次都应检查实际来源、计数增量、故障位和触控板输入。
 
+## 键盘与触控板
+
+串口线程和主机测试共用 `PogoProtocol.h`。松键报告发送失败后，即使键盘继续发送心跳，驱动也会重试。物理按键按键帽映射 Command 与 Option，媒体快捷键保持原有映射。双指按下触发右键，拖动中增减手指不会改变已按下的按钮。
+
+协议参考 Yibo Wang 的 [Linux 触点键盘驱动提案](https://lore.kernel.org/linux-input/20261016163859.1070138-3-wyibo6109@gmail.com/)。板级接线参考 LineageOS 的 `iceland-oplus-pogopin-kb.dtsi` 和 `pinctrl-canoe.c`。
+
 ## 主机测试与实机验收
 
 在仓库根目录使用 Python 3 和支持 AddressSanitizer、UndefinedBehaviorSanitizer 的 clang++ 执行。
 
 ```sh
+clang++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  package/pogo/tests/PogoProtocolTest.cpp -o /tmp/iceland-pogo-test
+/tmp/iceland-pogo-test
 python3 package/pogo/tests/test-power.py
 python3 package/pogo/tests/test-wake.py
 ```

@@ -6,6 +6,32 @@ import shutil
 from pathlib import Path
 
 
+def with_pogo_reports(source, require):
+    """Extend only Iceland's build copy of Sheng's combined HID device."""
+    def replace_once(text, old, new):
+        require(text.count(old) == 1, f'NativeHidInput layout changed near {old!r}')
+        return text.replace(old, new)
+
+    # Keep reports 1 and 3 intact. Use report 2's four padding bits for
+    # mute, play/pause, next and previous. Report 4 is a relative mouse.
+    start = 'static const unsigned char descriptor[]={'
+    require(source.count(start) == 1, 'Expected one Sheng keyboard descriptor')
+    original = source[source.index(start):].split('\n};', 1)[0]
+    expanded = original.replace(' descriptor[]', ' pogoDescriptor[]')
+    expanded = replace_once(expanded, '0x09,0xea,0x15,0x00',
+                            '0x09,0xea,0x09,0xe2,0x09,0xcd,0x09,0xb5,0x09,0xb6,0x15,0x00')
+    expanded = replace_once(expanded, '0x95,0x04,0x81,0x02,\n    0x75,0x04,0x95,0x01,0x81,0x03,0xc0',
+                            '0x95,0x08,0x81,0x02,0xc0,\n#include "PogoMouse.inc"')
+    source = replace_once(source, original + '\n};', original + '\n};\n' + expanded + '\n};')
+    source = replace_once(source, 'combined[sizeof(descriptor)+sizeof(touchDescriptor)]',
+                          'combined[sizeof(pogoDescriptor)+sizeof(touchDescriptor)]')
+    return replace_once(source, 'size=sizeof(descriptor);memcpy(combined,descriptor,size);', """
+            unsigned mode = 0;
+            bool pogo = PE_parse_boot_argn("pogo-kbd", &mode, sizeof(mode)) && (mode == 3 || mode == 4);
+            size = pogo ? sizeof(pogoDescriptor) : sizeof(descriptor);
+            memcpy(combined, pogo ? pogoDescriptor : descriptor, size);""")
+
+
 def build_touch_objects(
     *,
     tree: Path,
@@ -110,20 +136,9 @@ def build_touch_objects(
         '-Wno-deprecated-enum-enum-conversion',
     )
     hid_obj = touch_out / 'NativeHidInput.o'
-    # Extend our build copy only. Leave the shared Sheng input descriptor intact.
-    src = sheng_hid.read_text()
-    # Consume the four padding bits in existing report 2. Keep its size and
-    # existing Menu, Power and Volume bits unchanged.
-    old = ('0x09,0xea,0x15,0x00,0x25,0x01,\n'
-           '    0x75,0x01,0x95,0x04,0x81,0x02,\n'
-           '    0x75,0x04,0x95,0x01,0x81,0x03,0xc0')
-    if src.count(old) != 1:
-        raise ValueError("unexpected keyboard consumer descriptor")
-    src = src.replace(old, '0x09,0xea,0x09,0xe2,0x09,0xcd,0x09,0xb5,0x09,0xb6,'
-                      '0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,0xc0')
-    index = src.index("\n};", src.index("static const unsigned char descriptor[]={"))
-    generated = touch_out / "NativeHidInput.cpp"
-    generated.write_text(src[:index] + ',\n#include "PogoMouse.inc"' + src[index:])
+    # Preserve the filename for __GLOBAL__sub_I_NativeHidInput.cpp.
+    generated = touch_out / sheng_hid.name
+    generated.write_text(with_pogo_reports(sheng_hid.read_text(), require))
     compile_cpp(generated, hid_obj, hid_cflags + ('-I', str(sheng_hid.parent)))
     mtp_obj = touch_out / 'IcelandMtpDevice.o'
     compile_cpp(touch_dir / 'IcelandMtpDevice.cpp', mtp_obj, hid_cflags)
