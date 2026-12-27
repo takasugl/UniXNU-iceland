@@ -20,7 +20,7 @@ from iceland_stock_gpt import (
     OLD_ANDROID_BYTES,
     USER_OFFSET,
 )
-from test_iceland_stock_gpt import stock
+from test_iceland_stock_gpt import alter, stock
 
 M = 1 << 20
 B_OK = (1 << 50) | (1 << 54)
@@ -310,24 +310,82 @@ class InventoryTests(Fixture):
             backup=b"boot-backup",
         )
         self.mock(fresh.probe, "read_gpt", return_value=self.boot_table)
-        self.mock(fresh.probe, "_capacity", return_value=fresh.probe.BOOT_BYTES)
+        self.size = DISK_BYTES
+        self.mock(fresh.probe, "_capacity",
+                  side_effect=lambda node: self.size if node == self.lun else fresh.probe.BOOT_BYTES)
         self.check = self.mock(fresh.boot, "_stock")
         self.block.side_effect = self.read
 
     def read(self, node, off, size):
         return {
             (self.lun, 0, 6 * BLOCK): self.pair[0],
-            (self.lun, BACKUP_OFFSET, 5 * BLOCK): self.pair[1],
+            (self.lun, self.size - 5 * BLOCK, 5 * BLOCK): self.pair[1],
             (self.lun, fresh.tx.PENDING, BLOCK): self.pending,
             (self.parts["boot_a"], 0, fresh.probe.BOOT_BYTES): self.boot_a,
             (self.parts["boot_b"], 0, fresh.probe.BOOT_BYTES): self.boot_b,
         }[node, off, size]
+
+    def test_capacity_preview_reads_only_measured_edges_and_cannot_start_install(self):
+        for blocks, first, state in ((fresh.gpt.DISK_BLOCKS * 2, fresh.gpt.USER_FIRST, "unqualified"),
+                                     (fresh.gpt.DISK_BLOCKS // 2, fresh.gpt.USER_FIRST, "insufficient"),
+                                     (fresh.gpt.DISK_BLOCKS, fresh.gpt.USER_FIRST + 256, "unqualified")):
+            self.size = blocks * BLOCK
+            self.pair = stock(blocks=blocks, user_first=first)
+            self.block.reset_mock()
+            model = fresh.inspect()
+            self.assertEqual(model["layout"]["profile"], state)
+            self.assertTrue(model["capacity_only"])
+            self.assertFalse(model.get("fresh"))
+            self.assertEqual(self.block.call_args_list,
+                             [call(self.lun, 0, 6 * BLOCK), call(self.lun, self.size - 5 * BLOCK, 5 * BLOCK)])
+            with self.assertRaises(ValueError):
+                fresh.process(dict(model, fresh=True), "key", Mock())
+            with self.assertRaises(ValueError):
+                fresh.inventory()
+        self.os.open.assert_not_called()
+        self.check.assert_not_called()
+        self.mounted.assert_not_called()
+        self.install.assert_not_called()
+
+    def test_malformed_or_unrecognized_table_never_reaches_tail(self):
+        self.pending = fresh.center.pack(b"ICEPEND1" + b"x" * 32)
+        p, b = stock()
+        for self.pair in (alter(stock(), entry=(13 * 128 + 56, b"X")),
+                          (p, stock(2)[1]), alter(stock(), header=(92, b"X")),
+                          (p[:510] + b"X" + p[511:], b),
+                          (p, b[:-BLOCK+30] + b"X" + b[-BLOCK+31:])):
+            self.block.reset_mock()
+            with self.assertRaises(ValueError):
+                fresh.inspect()
+            self.assertEqual(self.block.call_count, 2)
+        self.check.assert_not_called()
+
+    def converted(self):
+        tables = fresh.gpt.prepare(*stock(), **fresh.tx.GEOMETRY)
+        self.pair = tables["gpt-primary.after"], tables["gpt-backup.after"]
+        self.parts["unixnu"] = self.lun / "sda16"
+
+    def test_interrupted_table_requires_intact_record_and_never_claims_completed_layout(self):
+        tables = fresh.gpt.prepare(*stock(), **fresh.tx.GEOMETRY)
+        frames = fresh.gpt._frames(tables)
+        for i, (_, pos) in enumerate(fresh.gpt._STEPS):
+            cut = pos + (44 if i % 2 else 1941)
+            snap = frames[i + 1][:cut] + frames[i][cut:]
+            self.pair = snap[:6 * BLOCK], snap[6 * BLOCK:]
+            self.pending = b"ICEPEND1" + bytes(BLOCK - 8)
+            with self.assertRaises(ValueError):
+                fresh.inspect()
+            self.pending = fresh.center.pack(b"ICEPEND1" + b"x" * 32)
+            self.assertTrue(fresh.inspect()["resume"])
+        self.install.assert_not_called()
 
     def test_stock_inspection_does_not_mount_or_write_and_requires_unique_unlock_marker(self):
         result = fresh.inspect()
         self.assertTrue(result["fresh"] and result["unlocked"] and result["mirror"])
         self.assertFalse(result["resume"])
         self.assertEqual(result["layout"]["android_bytes"], 169395437568)
+        self.assertEqual(result["layout"]["old_android_bytes"], 491519012864)
+        self.assertEqual(result["layout"]["profile"], "fixed")
         self.assertEqual(self.check.call_count, 2)
         for args in (
             "",
@@ -352,15 +410,24 @@ class InventoryTests(Fixture):
         self.check.assert_not_called()
 
     def test_existing_install_is_ignored_and_interruption_needs_external_backup(self):
-        self.parts["unixnu"] = self.lun / "sda16"
+        self.converted()
         self.assertIsNone(fresh.inspect())
-        self.pending = b"ICEPEND1" + bytes(BLOCK - 8)
+        self.pending = fresh.center.pack(b"ICEPEND1" + b"x" * 32)
         model = fresh.inspect()
         self.assertTrue(model["resume"])
         self.mounted.side_effect = lambda: contextlib.nullcontext((self.root, "8:99"))
         with self.assertRaises(ValueError):
             fresh.process(model, "mock-key", Mock())
         self.install.assert_not_called()
+
+    def test_existing_system_cannot_be_redirected_to_a_fresh_install(self):
+        self.converted()
+        self.pair = alter(self.pair, entry=(4 * 128 + 48, struct.pack("<Q", 4)))
+        self.assertIsNone(fresh.inspect())
+        self.pending = fresh.center.pack(b"ICEPEND1" + b"x" * 32)
+        with self.assertRaises(ValueError):
+            fresh.inspect()
+        self.check.assert_not_called()
 
     def test_preview_and_stale_confirmation_never_start_installation(self):
         model = fresh.inspect()
@@ -370,6 +437,9 @@ class InventoryTests(Fixture):
         self.mock(fresh.media, "verify", return_value=package)
         review = fresh.process(model, "mock-key", Mock())
         self.assertTrue(review["mirror"])
+        self.assertEqual(review["layout"], model["layout"])
+        with self.assertRaises(ValueError):
+            fresh.process(model, "mock-key", Mock(), confirm=dict(review, layout={}))
         with self.assertRaises(ValueError):
             fresh.process(model, "mock-key", Mock(), confirm=dict(review, usb="8:98"))
         with self.assertRaises(ValueError):
@@ -378,8 +448,8 @@ class InventoryTests(Fixture):
         self.install.assert_not_called()
 
     def test_pending_after_b_commit_cannot_reenter_stock_installer(self):
-        self.parts["unixnu"] = self.lun / "sda16"
-        self.pending = b"ICEPEND1" + bytes(BLOCK - 8)
+        self.converted()
+        self.pending = fresh.center.pack(b"ICEPEND1" + b"x" * 32)
         self.boot_b = b"other boot image"
         self.assertIsNone(fresh.inspect())
         self.install.assert_not_called()
@@ -415,6 +485,7 @@ class InventoryTests(Fixture):
                                   code="123456ABCD")
         verify = self.mock(fresh.media, "verify", return_value=package)
         review = fresh.process(model, "mock-key", Mock())
+        self.assertEqual(review["layout"], fresh.gpt.validate(saved.tables))
         self.assertIs(verify.call_args.args[2], saved.android)
         self.assertTrue(review["mirror"])
         opened = self.mock(fresh, "_open", return_value=51)

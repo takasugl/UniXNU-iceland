@@ -163,7 +163,8 @@ class InterfaceTests(unittest.TestCase):
         a = self.mock_mode(operator=operator)
         a.live_inventory = True
         a.checked = False
-        model = dict(fresh=True, slot="b", unlocked=True, mirror=True, boot_environment="uboot-ram")
+        model = dict(fresh=True, slot="b", unlocked=True, mirror=True, boot_environment="uboot-ram",
+                     layout=self.base["layout"])
         self.mock(ui.first.fresh, "inspect", model)
         self.mock(ui.first.fresh, "armed", operator)
         backend = self.mock(
@@ -179,6 +180,40 @@ class InterfaceTests(unittest.TestCase):
         self.assertNotIn("first", self.visible())
         self.assertNotIn("confirm", backend.call_args.kwargs)
         return a, backend
+
+    def test_measured_capacity_is_inline_and_cannot_enable_installation(self):
+        a = self.mock_mode()
+        a.live_inventory = True
+        a.checked = False
+        a.snapshot = ("stale",) * 3
+        probe = self.mock(ui.first.fresh, "inspect", None)
+        for status, android in (("unqualified", 188 << 30), ("insufficient", None)):
+            size = (488 if android else 224) << 30
+            probe.return_value = dict(capacity_only=True, slot="b", writes_enabled=False,
+                                      layout=dict(profile=status, old_android_bytes=size,
+                                                  android_bytes=android, macos_bytes=300 << 30))
+            self.route("probe")
+            self.assertFalse(a.checked or a.writable() or a.snapshot or a.package)
+            self.assertEqual(set(self.visible()), {"reboot", "probe"})
+            text = repr(a.rows)
+            self.assertIn("488.00 GiB" if android else "224.00 GiB", text)
+            self.assertIn("188.00 GiB" if android else "不足", text)
+            self.assertNotIn("512 GB", text)
+            self.assertFalse(self.store.mock_calls)
+            for cmd in ("first", "verify-stock", "verify-direct", "external"):
+                with self.assertRaises(ValueError):
+                    a.work(cmd)
+        self.assert_no_writes()
+
+    def test_android_space_is_separate_from_device_size_in_review(self):
+        a, _ = self.stock_wizard(False)
+        self.assertIn("491.52 GB", repr(a.rows))
+        self.assertIn("457.76 GiB", repr(a.rows))
+        self.assertIn("157.76 GiB", repr(a.rows))
+        self.assertIn("300 GiB", repr(a.rows))
+        self.assertIn("157.76 GiB", repr(a.text.call_args_list))
+        self.assertNotIn("512 GB", repr(a.text.call_args_list))
+        self.assert_no_writes()
 
     def test_first_install_consent_and_hold(self):
         a, backend = self.stock_wizard(True)
@@ -212,7 +247,7 @@ class InterfaceTests(unittest.TestCase):
         a = self.mock_mode()
         a.live_inventory = True
         a.checked = False
-        self.mock(ui.first.fresh, "inspect", dict(fresh=True, unlocked=True, mirror=True,
+        self.mock(ui.first.fresh, "inspect", dict(fresh=True, unlocked=True, mirror=True, layout=self.base["layout"],
                                                   resume=resume, local_resume=resume))
         self.mock(ui.first.fresh, "armed", True)
         self.mock(ui.first.online, "available", True)
@@ -297,6 +332,27 @@ class InterfaceTests(unittest.TestCase):
         self.assertNotIn("first", keys)
         self.assertEqual(ui.version_label(a.model, 32), "首装版本")
         self.route("review", "finish")
+        self.assert_no_writes()
+
+    def test_first_install_reports_only_the_backup_it_checked(self):
+        a = self.mock_mode(model=dict(self.installed, fresh_origin=True))
+        self.store._owner.return_value = dict(kit=ui.center.digest(ui.center.ZERO).hex(), size=4096,
+                                             base=ui.center.digest(ui.center.ZERO).hex())
+        check = self.mock(ui.first.fresh, "check_original", dict(verified=True, backup_source="onboard"))
+        a.start("probe")
+        self.drain()
+        self.assertIn("本机", a.rows[2][2])
+        self.assertTrue(a.checked)
+        check.side_effect = ui.first.fresh.tx.ExternalBackupRequired()
+        a.start("probe")
+        self.drain()
+        self.assertIn("U 盘", a.rows[2][2])
+        self.assertEqual(a.rows[2][1], "info")
+        check.side_effect = ValueError("mismatch")
+        a.start("probe")
+        self.drain()
+        self.assertFalse(a.checked)
+        self.assertEqual(set(self.visible()), {"probe", "reboot"})
         self.assert_no_writes()
 
     def test_preview_no_real_actions(self):

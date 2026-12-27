@@ -44,22 +44,63 @@ def _match_flags(first, second):
     return not (first & (1 << 50)) and (second & ((1 << 50) | (1 << 54) | (1 << 55))) == (1 << 50) | (1 << 54)
 
 
+class CapacityOnly(ValueError):
+    def __init__(self, plan):
+        super().__init__("当前布局仅支持容量测算")
+        self.plan = plan
+
+
+def _survey(lun, parts):
+    size = probe._capacity(lun)
+    geometry = dict(disk_bytes=size, sector_size=BLOCK)
+    pair = gpt.read_edges(lambda off, n: probe._block(lun, off, n), **geometry)
+    try:
+        table = GPT(*pair, BLOCK, size // BLOCK)
+    except ValueError:
+        require(size == gpt.DISK_BYTES and gpt.transition_hint(*pair),
+                "主、备分区表不一致或损坏，已停止")
+        # A torn table must never be treated as a new installation.
+        return pair, None, True
+    if "unixnu" in parts:
+        user, mac = partition(table, "userdata"), partition(table, "unixnu")
+        require(size == gpt.DISK_BYTES and user["start"] == gpt.USER_FIRST
+                and user["end"] + 1 == mac["start"] == gpt.MACOS_FIRST and mac["end"] == gpt.MACOS_LAST,
+                "已有分区与支持的双系统布局不符，已保护")
+        probe._check_mapping(probe._disk(*pair), parts, ("userdata", "unixnu"))
+        return pair, None, False
+    try:
+        table, plan = gpt.measure(*pair, **geometry)
+    except ValueError as exc:
+        raise ValueError("未识别为完整 Android 分区，请保留原布局") from exc
+    probe._check_mapping(table, parts, ("userdata",))
+    if plan["profile"] != "fixed":
+        raise CapacityOnly(plan)
+    return pair, plan, False
+
+
 def inventory():
     identity = probe._identity()
     require(identity["slot"] == "b" and identity["boot_environment"] == "uboot-ram", "需要在 B 槽临时引导")
-    parts = probe._devices(allow_stock=True)
+    parts = probe._devices(allow_stock=True, survey=True)
     lun, system = parts["userdata"].parent, parts["boot_b"].parent
+    (primary, backup), plan, interrupted = _survey(lun, parts)
+    identity.update(disk_bytes=probe._capacity(lun), sector_size=BLOCK, layout=plan)
+    require(identity["disk_bytes"] == gpt.DISK_BYTES, "主存储容量已变化")
     pending = probe._block(lun, tx.PENDING, BLOCK)
     resume = pending[:8] == b"ICEPEND1"
+    require(not interrupted or resume, "分区表不一致，缺少有效续装记录")
+    if resume:
+        require(gpt.transition_hint(primary, backup), "分区与原首装布局不符，已停止续装")
+        end = 48 if pending[40:48] == LOCAL_TAG else 40
+        require(pending == center.pack(pending[:end]), "续装记录损坏，请保留原备份")
     if "unixnu" in parts and not resume:
         return None
-    primary, backup = gpt.read_pair(lambda off, n: probe._block(lun, off, n), **tx.GEOMETRY)
     if resume and pending[40:48] == LOCAL_TAG:
         identity["local_resume"] = True
     if not resume:
-        require("unixnu" not in parts, "检测到其他系统，停止首装")
-        gpt.prepare(primary, backup, **tx.GEOMETRY)
-        probe._check_mapping(GPT(primary, backup, BLOCK, gpt.DISK_BLOCKS), parts, ("userdata",))
+        require(plan and plan["profile"] == "fixed", "检测到其他系统，停止首装")
+        require(gpt.validate(gpt.prepare(primary, backup, **tx.GEOMETRY)) == plan,
+                "机身分区与首装方案不符")
     size = probe._capacity(system)
     boot_table = probe.read_gpt(lambda i, n: probe._block(system, i * BLOCK, n * BLOCK), BLOCK, size // BLOCK)
     probe._check_mapping(boot_table, parts, tx.BOTH)
@@ -92,7 +133,10 @@ def inventory():
 
 
 def inspect():
-    found = inventory()
+    try:
+        found = inventory()
+    except CapacityOnly as preview:
+        return dict(capacity_only=True, layout=preview.plan, slot="b", writes_enabled=False)
     if found is None:
         return None
     identity, parts, pair, resume = found
@@ -106,9 +150,38 @@ def inspect():
         resume=resume,
         boot_table=identity["boot_table"],
         mirror=identity["boot_a"] != identity["boot_b"],
-        layout={"android_bytes": gpt.ANDROID_BYTES},
+        layout=identity["layout"],
         **({"local_resume": True} if identity.get("local_resume") else {}),
     )
+
+
+def check_original(model, public_key, *, usb_root=None):
+    """Read a completed first installation only. Never select or mount removable media."""
+    from types import SimpleNamespace
+    import iceland_local as local
+
+    require(model.get("fresh_origin") and model.get("mode") == "live"
+            and model.get("boot_session") and model.get("boot_gpt_sha256"), "需要已验证的本机首装记录")
+    parts = probe._devices()
+
+    def identify():
+        # _live rechecks UFS sector size, both GPT copies and kernel mappings.
+        current, _ = probe._live()
+        require(all(current.get(k) == model.get(k) for k in (
+            "model", "slot", "boot_environment", "boot_session", "disk_bytes", "boot_gpt_sha256"
+        )) and parts == probe._devices(), "设备或启动会话发生变化")
+        return dict(current, sector_size=BLOCK, boot_table=current["boot_gpt_sha256"])
+
+    def read_boot(name):
+        require(name in tx.BOTH, "引导目标错误")
+        return probe._block(parts[name], 0, probe.BOOT_BYTES)
+
+    io = SimpleNamespace(identity=identify(), boot=read_boot,
+                         read=partial(probe._block, parts["unixnu"].parent))
+    report = (local.restore_preflight(io, public_key) if usb_root is None else
+              tx.restore_preflight(io, public_key, usb_root=usb_root))
+    require(io.identity == identify(), "核对原厂备份时设备发生变化")
+    return report
 
 
 def _open(node, flags):
@@ -294,7 +367,8 @@ def process(model, key, progress, *, online=False, confirm=None):
             require(saved.package == package.identity, "请使用与备份匹配的安装包")
     review = dict(
         identity=package.identity, usb=dev, online=online, mirror=package.target.report["write_boot_a"],
-        code=package.code,
+        code=package.code, layout=gpt.validate(saved.tables) if prior else original["layout"],
+        disk=model["disk"], boot_table=model["boot_table"], session=model["session"],
     )
     if confirm is None:
         return review

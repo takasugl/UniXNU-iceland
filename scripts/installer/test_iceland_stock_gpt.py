@@ -19,7 +19,7 @@ def _guid(n):
     return uuid.UUID(int=n, version=4).bytes_le
 
 
-def stock(serial=1):
+def stock(serial=1, *, blocks=DISK_BLOCKS, user_first=gpt.USER_FIRST):
     """Return synthetic 24 KiB primary and 20 KiB backup byte strings."""
     mbr = bytearray(BLOCK)
     mbr[446:462] = bytes.fromhex("00000100eeffffff01000000ffffffff")
@@ -27,6 +27,10 @@ def stock(serial=1):
     table = bytearray(4 * BLOCK)
     start = 6
     for i, (name, end, flags, kind) in enumerate(gpt.PROFILE):
+        if name == "super":
+            end = user_first - 1
+        if name == "userdata":
+            end = blocks - 6
         struct.pack_into(
             "<16s16sQQQ72s",
             table,
@@ -54,7 +58,7 @@ def stock(serial=1):
             here,
             other,
             6,
-            124444666,
+            blocks - 6,
             _guid(serial * 100),
             entries,
             32,
@@ -64,7 +68,7 @@ def stock(serial=1):
         struct.pack_into("<I", buf, 16, zlib.crc32(buf[:92]))
         return buf
 
-    return bytes(mbr + header(1, 124444671, 2) + table), bytes(table + header(124444671, 1, 124444667))
+    return bytes(mbr + header(1, blocks - 1, 2) + table), bytes(table + header(blocks - 1, 1, blocks - 5))
 
 
 def alter(pair, *, entry=None, header=None):
@@ -111,6 +115,52 @@ class Disk:
 
 
 class StockTests(unittest.TestCase):
+    def test_measured_plan_matches_core_without_authorizing_other_devices(self):
+        for blocks, first in ((DISK_BLOCKS, gpt.USER_FIRST), (DISK_BLOCKS + 7, gpt.USER_FIRST),
+                              (2 * DISK_BLOCKS, gpt.USER_FIRST), (DISK_BLOCKS, gpt.USER_FIRST + 256)):
+            pair = stock(blocks=blocks, user_first=first)
+            geometry = dict(GEOMETRY, disk_bytes=blocks * BLOCK)
+            table, plan = gpt.measure(*pair, **geometry)
+            expected = table.split(300 << 30, 15)[2]
+            self.assertFalse(plan["writes_enabled"])
+            self.assertEqual(plan["old_android_bytes"], expected["old_userdata_bytes"])
+            self.assertEqual(plan["android_bytes"], expected["new_userdata_bytes"])
+            self.assertEqual(plan["unixnu_first_lba"], expected["unixnu_start"])
+            self.assertEqual(plan["unixnu_last_lba"], expected["unixnu_end"])
+            self.assertEqual(plan["tail_gap_bytes"], expected["tail_gap_bytes"])
+            self.assertEqual(plan["android_bytes"] + (300 << 30) + plan["tail_gap_bytes"],
+                             plan["old_android_bytes"])
+            if (blocks, first) == (DISK_BLOCKS, gpt.USER_FIRST):
+                self.assertEqual(plan["profile"], "fixed")
+                self.assertEqual(plan, gpt.validate(gpt.prepare(*pair, **GEOMETRY)))
+            else:
+                self.assertEqual(plan["profile"], "unqualified")
+                with self.assertRaises(ValueError):
+                    gpt.prepare(*pair, **geometry)
+
+    def test_small_capacity_and_alignment_cannot_produce_negative_space(self):
+        for blocks in (DISK_BLOCKS // 2, gpt.USER_FIRST + (300 << 30) // BLOCK + 5):
+            pair = stock(blocks=blocks)
+            _, plan = gpt.measure(*pair, disk_bytes=blocks * BLOCK, sector_size=BLOCK)
+            self.assertEqual(plan["profile"], "insufficient")
+            self.assertIsNone(plan["android_bytes"])
+            self.assertNotIn("unixnu_first_lba", plan)
+            self.assertFalse(plan["writes_enabled"])
+
+    def test_measurement_requires_agreeing_copies_and_full_android_profile(self):
+        for pair in (alter(stock(), entry=(14 * 128 + 40, struct.pack("<Q", DISK_BLOCKS - 7))),
+                     alter(stock(), entry=(13 * 128 + 56, b"L")),
+                     alter(stock(), entry=(14 * 128 + 32, struct.pack("<Q", gpt.USER_FIRST + 1))),
+                     (stock()[0], stock(2)[1]), stock(blocks=DISK_BLOCKS + 1)):
+            with self.assertRaises(ValueError):
+                gpt.measure(*pair, **GEOMETRY)
+        for geometry in (dict(GEOMETRY, disk_bytes=0), dict(GEOMETRY, disk_bytes=gpt.DISK_BYTES + 1),
+                         dict(GEOMETRY, sector_size=512), dict(GEOMETRY, disk_bytes=float(gpt.DISK_BYTES))):
+            read = Mock()
+            with self.assertRaises(ValueError):
+                gpt.read_edges(read, **geometry)
+            read.assert_not_called()
+
     def test_fixed_profile(self):
         pair = stock()
         files = gpt.prepare(*pair, **GEOMETRY)

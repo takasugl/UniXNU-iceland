@@ -49,12 +49,19 @@ def _inputs(model, key, progress, expected):
     seed = boot.extract_seed(template, template_sha256=th)
     clean._unpack(seed)
     mirror = prior["mirror"] if prior else model["mirror"]
-    review = dict(direct=True, identity=identity, mirror=mirror, session=model["session"])
-    require(expected is None or review == expected, "组件或安装会话已变更，请重新确认")
-    apple.check_source(progress)
     progress("正在核对原厂引导和 macOS 启动菜单…")
     io, _ = local._open(model)
-    original = local.read_backup(io, io.identity).android if prior else io.identity
+    if prior:
+        saved = local.read_backup(io, io.identity)
+        local._resume(io, saved)
+        require(saved.package == identity, "原备份与安装来源不符")
+        original, plan = saved.android, fresh.gpt.validate(saved.tables)
+    else:
+        original, plan = io.identity, model["layout"]
+    review = dict(direct=True, identity=identity, mirror=mirror, session=model["session"],
+                  disk=model["disk"], boot_table=model["boot_table"], layout=plan)
+    require(expected is None or review == expected, "组件、容量或安装会话已变更，请重新确认")
+    apple.check_source(progress)
     target = boot.build(
         original["boot_a"], original["boot_b"], template,
         template_sha256=th,

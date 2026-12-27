@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Exercise the complete fixed-offset transaction without a block device."""
 
+from dataclasses import replace
+import struct
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zlib
 
 import iceland_transaction as t
 import iceland_stock_gpt as gpt
@@ -214,6 +218,12 @@ class TransactionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_install(change_boot_a=False)
         self.assertFalse(disk.events)
+        disk.fail = "boot_b"
+        with self.assertRaisesRegex(ValueError, "保留已完成的 A 槽副本"):
+            self.run_install()
+        self.assertEqual([x for x in disk.events if x in t.BOTH], ["boot_b", "boot_b"])
+        self.assertEqual(t.check_state(disk, self.saved), "converted")
+        disk.events.clear()
         self.run_install()
         self.assertNotIn("erase", disk.events)
         for offset in (BLOCK, 2 * BLOCK, gpt.BACKUP_OFFSET, gpt.DISK_BYTES - BLOCK):
@@ -248,3 +258,193 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.disk.android["boot_b"], b"B" * (96 * BLOCK))
         self.run_install()
         self.assertEqual(self.disk.events.count("erase"), 2)
+
+
+class RestorePreflightTests(unittest.TestCase):
+    """Signed synthetic first installations. The inspection adapter has no writable methods."""
+
+    def setUp(self):
+        from test_iceland_origin import OriginTests
+
+        f = self.fixture = OriginTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        raw, sig = f.sign()
+        self.enterContext(patch.object(t.probe, "BOOT_BYTES", len(f.f.b)))
+        self.package = SimpleNamespace(proof=raw, signature=sig, target=f.boot, kit=f.kit)
+        self.original = dict(boot_a=f.f.a, boot_b=f.f.b, boot_table=digest(b"boot LUN"))
+        self.disk = Disk()
+        self.disk.android = dict(boot_a=f.f.a, boot_b=f.f.b)
+        self.io = SimpleNamespace(read=self.disk.read, boot=self.disk.boot, identity=dict(
+            model="OPD2513", slot="b", boot_environment="uboot-ram", boot_table=self.original["boot_table"],
+            **t.GEOMETRY
+        ))
+        self.tables = gpt.prepare(*self.disk.pair, **t.GEOMETRY)
+        self.usb_id = digest(raw + sig + t.up._canonical({"fixture": 1}))
+
+    def install_fixture(self, *, onboard=False, package_id=None, mirrored=False):
+        import iceland_local as local
+
+        disk, f = self.disk, self.fixture
+        if mirrored:
+            self.original["boot_a"] = disk.android["boot_a"] = f.f.b
+        saved = (local.Saved if onboard else t.Saved)(
+            self.tables, self.original, self.original["boot_table"],
+            package_id or (digest(self.package.proof) if onboard else self.usb_id),
+        )
+        if onboard:
+            disk.identity = self.io.identity
+            local._save(disk, saved)
+        else:
+            saved.write(f.root)
+        disk.write(0, saved.tables["gpt-primary.after"])
+        disk.write(gpt.BACKUP_OFFSET, saved.tables["gpt-backup.after"])
+        disk.write(t.ROOT, t.clean.root_header())
+        header = struct.pack("<8sIIQ32sI", b"SHNGDATA", 1, 64, t.clean.layout.DATA_PAGES,
+                             bytes.fromhex(f.f.sid), 2)
+        disk.write(t.DATA, (header + struct.pack("<I", zlib.crc32(header))).ljust(BLOCK, b"\0"))
+        disk.write(t.DATA + BLOCK, b"\x01".ljust(BLOCK, b"\0"))
+        t._resident(disk, saved, self.package)
+        disk.android = dict(boot_a=f.boot.boot_a, boot_b=f.boot.boot_b)
+        disk.write(t.PENDING, t.center.ZERO)
+        disk.events.clear()
+        return saved
+
+    def check_usb(self):
+        return t.restore_preflight(self.io, self.fixture.pub, usb_root=self.fixture.root)
+
+    def test_real_geometry_is_required_before_any_restore_read(self):
+        self.install_fixture()
+        for updated in (dict(disk_bytes=gpt.DISK_BYTES * 2), dict(sector_size=512), dict(disk_bytes=None)):
+            with patch.dict(self.io.identity, updated), patch.object(self.io, "read") as read:
+                with self.assertRaises(ValueError):
+                    self.check_usb()
+                read.assert_not_called()
+
+    def test_usb_matches_original_record_not_mutable_data_or_network_id(self):
+        saved = self.install_fixture()
+        self.assertNotEqual(saved.package, digest(self.package.proof))
+        self.disk.data[t.DATA + BLOCK] = b"\x05".ljust(BLOCK, b"\0")
+        report = self.check_usb()
+        self.assertTrue(report["verified"])
+        self.assertEqual(report["backup_source"], "usb")
+        self.assertFalse(report["writes_enabled"] or report["data_backed_up"] or report["android_restore_supported"])
+        self.assertFalse(self.disk.events)
+
+    def test_installed_adapter_rereads_live_identity_and_never_uses_a_legacy_install(self):
+        import iceland_fresh as fresh
+
+        self.install_fixture(onboard=True)
+        model = dict(self.io.identity, mode="live", fresh_origin=True, boot_session="test",
+                     boot_gpt_sha256=self.io.identity["boot_table"])
+        parts = {"boot_a": Path("a"), "boot_b": Path("b"), "unixnu": Path("disk/16")}
+
+        def read(node, off, length):
+            if node == Path("disk"):
+                return self.disk.read(off, length)
+            self.assertEqual((off, length), (0, t.probe.BOOT_BYTES))
+            return self.disk.boot({Path("a"): "boot_a", Path("b"): "boot_b"}[node])
+
+        with patch.object(t.probe, "_block", side_effect=read), \
+                patch.object(t.probe, "_devices", return_value=parts), \
+                patch.object(t.probe, "_live", return_value=(model.copy(), {})) as identity:
+            with self.assertRaises(ValueError):
+                fresh.check_original(dict(model, fresh_origin=False), self.fixture.pub)
+            identity.assert_not_called()
+            self.assertTrue(fresh.check_original(model, self.fixture.pub)["verified"])
+            identity.side_effect = [(model, {}), (dict(model, boot_session="changed"), {})]
+            with self.assertRaises(ValueError):
+                fresh.check_original(model, self.fixture.pub)
+        self.assertFalse(self.disk.events)
+
+    def test_onboard_mirrored_a_and_changed_archive(self):
+        import iceland_local as local
+
+        self.install_fixture(onboard=True, mirrored=True)
+        report = local.restore_preflight(self.io, self.fixture.pub)
+        self.assertEqual(report["backup_source"], "onboard")
+        self.assertFalse(report["writes_enabled"])
+        self.disk.data[local.ARCHIVE + BLOCK] = t.center.ZERO
+        with self.assertRaises(ValueError):
+            local.restore_preflight(self.io, self.fixture.pub)
+        self.assertFalse(self.disk.events)
+
+    def test_onboard_rejects_consistently_replaced_package_id(self):
+        import iceland_local as local
+
+        self.install_fixture(onboard=True, package_id=self.usb_id)
+        with patch.object(local, "read_backup") as read:
+            with self.assertRaises(ValueError):
+                local.restore_preflight(self.io, self.fixture.pub)
+            read.assert_not_called()
+        self.assertFalse(self.disk.events)
+
+    def test_legacy_and_usb_installs_never_probe_the_onboard_archive(self):
+        import iceland_local as local
+
+        self.install_fixture()
+        original = self.io.read
+
+        def bounded(off, size):
+            self.assertTrue(off + size <= local.ARCHIVE or off >= local.END)
+            return original(off, size)
+
+        self.io.read = bounded
+        self.check_usb()
+        for changes in ({}, {t.TAIL + t.center.PERSONAL: t.center.ZERO}, {t.ROOT: t.center.ZERO}):
+            with patch.dict(self.disk.data, changes), self.assertRaises(ValueError):
+                local.restore_preflight(self.io, self.fixture.pub)
+
+    def test_state_change_during_validation_stops_the_check(self):
+        self.install_fixture()
+        read = self.io.read
+        for target in (0, t.PENDING, t.TAIL + t.center.RECORD, t.TAIL + t.center.PROOF):
+            calls = 0
+
+            def change(off, size):
+                nonlocal calls
+                if off == target:
+                    calls += 1
+                    if calls > 1:
+                        return b"?" * size
+                return read(off, size)
+
+            self.io.read = change
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.check_usb()
+        self.assertFalse(self.disk.events)
+
+    def test_other_boot_lun_or_converted_gpt_even_with_valid_checksums(self):
+        self.install_fixture()
+        with patch.dict(self.io.identity, boot_table=digest(b"another boot LUN")), self.assertRaises(ValueError):
+            self.check_usb()
+        for other in (stock(2), stock()):
+            # The second case has the same before-GPT but a different generated unixnu GUID.
+            plan = gpt.prepare(*other, **t.GEOMETRY)
+            self.disk.write(0, plan["gpt-primary.after"])
+            self.disk.write(gpt.BACKUP_OFFSET, plan["gpt-backup.after"])
+            self.disk.events.clear()
+            with self.assertRaises(ValueError):
+                self.check_usb()
+            self.assertFalse(self.disk.events)
+
+    def test_reject_unfinished_install_corrupt_origin_and_changed_boot(self):
+        s = self.install_fixture()
+        record = t.center.pack(replace(s, package=digest(b"other plan")).manifest())
+        proof = bytearray(self.disk.data[t.TAIL + t.center.PROOF])
+        proof[4] ^= 1
+        for off, data in (
+            (t.PENDING, s.marker()), (t.TAIL + t.center.RECORD, record),
+            (t.TAIL + t.center.PROOF, t.center.pack(proof[:-32])),
+            (t.TAIL + t.center.FACTORY, t.center.ZERO), (t.TAIL + t.center.KIT, t.center.ZERO),
+            (t.TAIL, t.center.ZERO), (t.TAIL + t.center.PERSONAL, t.center.ZERO),
+            (t.DATA, t.center.ZERO), (t.ROOT, b"SHNGDATA".ljust(BLOCK, b"\0")),
+        ):
+            with self.subTest(off=off), patch.dict(self.disk.data, {off: data}), self.assertRaises(
+                (ValueError, t.up.UpdateError)
+            ):
+                self.check_usb()
+        for name in t.BOTH:
+            with patch.dict(self.disk.android, {name: self.fixture.f.a}), self.assertRaises(ValueError):
+                self.check_usb()
+        self.assertFalse(self.disk.events)

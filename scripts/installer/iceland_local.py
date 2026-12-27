@@ -90,6 +90,11 @@ def read_backup(io, identity):
     return saved
 
 
+def restore_preflight(io, public_key):
+    """Read-only original A/B and GPT check for a completed online installation."""
+    return tx._restore_preflight(io, public_key, onboard_reader=read_backup)
+
+
 def _save(io, saved):
     # A power cut before publishing PENDING leaves the original GPT and boot
     # images intact. A new attempt still needs the full stock checks and consent.

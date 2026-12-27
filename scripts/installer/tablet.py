@@ -77,9 +77,10 @@ def fresh_rows():
 
 
 def system_line(model):
-    if model.get("fresh_origin"):
-        return "macOS 27.3   ·   Android   ·   B 槽   ·   Data 283 GiB"
-    return "macOS plus" + str(model["active"]) + "   ·   Android   ·   B 槽   ·   Data 283 GiB"
+    version = "27.3" if model.get("fresh_origin") and model["active"] == 32 else "plus" + str(model["active"])
+    layout = model["layout"]
+    return (f"B 槽  ·  macOS {version}  ·  Data {layout['data_bytes'] / 2**30:g} GiB"
+            f"  ·  Android {layout['android_bytes'] / 2**30:.2f} GiB")
 
 
 def version_label(model, version):
@@ -165,7 +166,9 @@ class App:
                 consumed=False,
                 slot="b",
                 boot_environment="uboot-ram",
-                layout={"android_bytes": 169398517760},
+                layout=dict(android_bytes=first.fresh.gpt.ANDROID_BYTES, macos_bytes=center.MACOS_BYTES,
+                            old_android_bytes=first.fresh.gpt.OLD_ANDROID_BYTES,
+                            data_bytes=center.probe.layout.DATA_BYTES),
                 installed_version="plus32-gmem",
                 trial=False,
                 ready=False,
@@ -309,6 +312,8 @@ class App:
 
     def writable(self):
         m = self.model
+        if m.get("capacity_only"):
+            return False
         if m.get("fresh"):
             return bool(self.operator and m.get("unlocked") and first.fresh.armed())
         return bool(
@@ -321,6 +326,12 @@ class App:
 
     def overview(self):
         m = self.model
+        if m.get("capacity_only"):
+            self.title("本机容量检查", "仅显示分区测算结果，未更改机身。")
+            self.summary(self.rows, 404)
+            self.text(848, 894, "保留现有 Android。请从右上角退出并重启。", 26, MUTED, "mm")
+            self.footer("重新检查", "probe", left="")
+            return
         if self.failure:
             # Present the reason and recovery in place. A failed check must
             # never lead to a second page containing the same list.
@@ -1021,6 +1032,9 @@ class App:
                 original = first.fresh.inspect()
                 if original:
                     charge = center.battery_percent()
+                    if original.get("capacity_only"):
+                        return "", dict(model=original, rows=first.checklist(original), checked=False,
+                                        failure=True, charge=charge, package=None, network=None, snapshot=None)
                     if self.operator:
                         center.require(
                             first.fresh.armed() and original.get("unlocked"),
@@ -1077,7 +1091,14 @@ class App:
                 done(n, "已确认 512 MiB 空闲")
             n = 2
             if m.get("fresh_origin"):
-                done(2, "原厂引导备份已验证")
+                step(n, "正在核对本机首装备份…")
+                try:
+                    report = first.fresh.check_original(m, self.store.public_key)
+                    center.require(report["verified"] and report["backup_source"] == "onboard",
+                                   "原厂备份尚未验证")
+                    done(2, "已核对本机原厂引导和分区表，不含个人文件")
+                except first.fresh.tx.ExternalBackupRequired:
+                    rows[2] = ("引导备份", "info", "未确认完整备份，需核对原安装 U 盘")
                 done(3, "可从 Wi-Fi 或 U 盘检查兼容更新")
                 return "", dict(changes, rows=rows, model=m, checked=True, package=None)
             step(n, "正在创建并回读内存备份…")
@@ -1371,10 +1392,19 @@ def previews(directory):
     a.confirm = ("reboot", *WARNINGS["reboot"])
     save("reboot")
     a = App(preview=True)
-    a.model = dict(fresh=True, slot="b", unlocked=True, mirror=True)
+    a.model = dict(fresh=True, slot="b", unlocked=True, mirror=True, layout=a.model["layout"])
     a.rows = first.checklist(a.model)
     a.message = ""
     save("first-welcome")
+    welcome = a.model
+    a.checked = False
+    for profile, old, android in (("unqualified", 488, 188), ("insufficient", 224, None)):
+        a.model = dict(capacity_only=True, layout=dict(profile=profile, old_android_bytes=old << 30,
+                       android_bytes=android << 30 if android else None, macos_bytes=center.MACOS_BYTES))
+        a.rows = first.checklist(a.model)
+        save("capacity-" + profile)
+    a.model, a.checked = welcome, True
+    a.rows = first.checklist(a.model)
     a.page = VERSIONS
     a.choice = "direct"
     save("first-account")

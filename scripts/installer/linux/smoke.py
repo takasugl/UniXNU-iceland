@@ -105,7 +105,17 @@ if Path('/opt/iceland/tablet.py').exists():
         view.page = page
         canvas = view.draw()
         assert canvas.size == (width, height) and canvas.mode == 'RGB'
-    view.model = dict(fresh=True, unlocked=False)
+    example = view.model["layout"]
+    for profile, android in (("unqualified", 188 << 30), ("insufficient", None)):
+        plan = dict(profile=profile, android_bytes=android, macos_bytes=300 << 30,
+                    old_android_bytes=(488 if android else 224) << 30)
+        view.page = tablet.HOME
+        view.model = dict(capacity_only=True, layout=plan)
+        view.rows = tablet.first.checklist(view.model)
+        assert view.draw().size == (width, height)
+        assert {cmd for _, cmd in view.hits} == {"probe", "reboot"} and not view.writable()
+    print('PASS capacity preview for unqualified and insufficient storage')
+    view.model = dict(fresh=True, unlocked=False, layout=example)
     view.rows = tablet.first.checklist(view.model)
     view.page = tablet.VERSIONS
     view.choice = 'direct'

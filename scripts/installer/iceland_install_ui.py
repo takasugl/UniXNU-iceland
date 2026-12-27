@@ -49,19 +49,37 @@ def account(app):
     app.footer("检查安装条件", "verify-direct")
 
 
+def capacity(size):
+    return f"{size / 10**9:.2f} GB（{size / 2**30:.2f} GiB）"
+
+
+def allocation(plan):
+    if not plan:
+        return "核对原备份后显示分区容量"
+    if plan["android_bytes"] is None:
+        return "空间不足，无法同时保留 Android 和 300 GiB 的 macOS 分区"
+    return f"Android {plan['android_bytes'] / 2**30:.2f} GiB   ·   macOS {plan['macos_bytes'] / 2**30:g} GiB"
+
+
 def checklist(model):
+    plan = model["layout"]
+    if model.get("capacity_only"):
+        return [
+            ("设备", "ok", "一加平板 3 Pro  ·  B 槽"),
+            ("Android 用户分区", "info", capacity(plan["old_android_bytes"])),
+            ("容量测算", "info", allocation(plan)),
+            ("安装条件", "bad", "可分配空间不足" if plan["profile"] == "insufficient"
+             else "此分区布局尚未通过兼容性验证"),
+        ]
+    resume = model.get("resume")
     return [
-        ("设备", "ok", "一加平板 3 Pro  ·  512 GB"),
-        (
-            "现有系统",
-            "ok",
-            "检测到中断记录，需核对原备份" if model.get("resume") else "原厂 Android  ·  B 槽",
-        ),
-        ("安装方案", "info", "保留 Android 系统，新增 macOS 27.3"),
+        ("设备", "ok", "一加平板 3 Pro  ·  B 槽  ·  " + ("中断待核对" if resume else "原厂 Android")),
+        ("Android 用户分区", "info", capacity(plan["old_android_bytes"]) if plan else "等待核对原备份"),
+        ("安装后", "info", allocation(plan)),
         (
             "个人数据",
-            "bad" if not model.get("resume") else "info",
-            "首装会清空 Android 文件和应用" if not model.get("resume") else "不会恢复已清除的文件",
+            "bad" if not resume else "info",
+            "首装会清空 Android 文件和应用" if not resume else "不会恢复已清除的文件",
         ),
     ]
 
@@ -72,12 +90,18 @@ def source(app):
         "请只接入你亲自制作的安装 U 盘。验证完成后再确认安装。",
     )
     app.rect((312, 372, 1384, 576))
-    app.text(368, 428, "Android", 30, INK, bold=True)
-    app.text(1328, 428, "macOS", 30, INK, "rm", bold=True)
-    app.rect((368, 467, 688, 490), "#35a68b", 10)
-    app.rect((696, 467, 1328, 490), BLUE, 10)
-    app.text(368, 532, "约 169 GB", 25, GRAY)
-    app.text(1328, 532, "个人空间约 304 GB", 25, GRAY, "rm")
+    plan = app.model["layout"]
+    if plan:
+        android, mac = plan["android_bytes"], plan["macos_bytes"]
+        split = 368 + round(952 * android / (android + mac))
+        app.text(368, 428, "Android 用户分区", 30, INK, bold=True)
+        app.text(1328, 428, "macOS 分区", 30, INK, "rm", bold=True)
+        app.rect((368, 467, split, 490), "#35a68b", 10)
+        app.rect((split + 8, 467, 1328, 490), BLUE, 10)
+        app.text(368, 532, capacity(android), 25, GRAY)
+        app.text(1328, 532, capacity(mac), 25, GRAY, "rm")
+    else:
+        app.text(848, 474, "请接入原安装盘。核对中断记录和备份后显示容量。", 28, INK, "mm")
     app.option(
         615, "使用安装 U 盘", "读取本地系统、个人账户和驱动", "pick-local", selected=app.choice == "local"
     )
@@ -97,9 +121,10 @@ def source(app):
 def review(app):
     ready = app.writable() and app.checked and app.package is not None
     direct = app.choice == "direct"
+    plan = (app.package or {}).get("layout") or app.model["layout"]
     app.title(
         "确认安装" if ready else "查看安装方案",
-        "Android 约 169 GB   ·   macOS 个人空间约 304 GB   ·   默认启动 macOS"
+        allocation(plan) + "   ·   默认启动 macOS"
         if direct else
         f"请核对 Mac 显示的安装盘编号  {app.package['code']}。安装期间不要拔下 U 盘。"
         if ready else "当前仅可预览，不会更改平板。",
@@ -108,6 +133,7 @@ def review(app):
         [
             ("将清空", "bad", "全部 Android 个人文件、账户和应用"),
             ("将保留", "info", "Android 系统与原有槽位"),
+            ("分配容量", "info", allocation(plan)) if not direct else
             ("将安装", "info", "macOS、启动菜单和机身维护入口"),
             ("先备份", "info", "机身保存原厂引导和分区表，不含个人文件" if direct else "原厂引导与分区表，不含个人文件"),
         ],

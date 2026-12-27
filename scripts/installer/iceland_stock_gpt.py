@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""LUN0 GPT transaction for a backed-up, disposable OPD2513 512 GB userdata.
+"""Read-only OPD2513 capacity survey and a separate, fixed 512 GB GPT transaction.
 
 All callbacks use absolute BYTE offsets on one exclusive, unmounted LUN0.
 This module opens no devices. The installer must authenticate the board, slot B
@@ -15,6 +15,7 @@ to those bytes is supported. Restoring an old table cannot recover erased data.
 
 import struct
 import uuid
+import zlib
 
 from iceland_layout import (
     BLOCK,
@@ -27,6 +28,7 @@ from iceland_layout import (
     USER_FIRST,
     require,
 )
+from dual_sys.gpt import header
 
 DISK_BYTES = DISK_BLOCKS * BLOCK
 PRIMARY_BYTES = 6 * BLOCK
@@ -94,16 +96,40 @@ def read_pair(read, *, disk_bytes, sector_size):
     return _pair(read(0, PRIMARY_BYTES), read(BACKUP_OFFSET, BACKUP_BYTES))
 
 
-def _stock(primary, backup):
-    gpt = GPT(*_pair(primary, backup), BLOCK, DISK_BLOCKS)
+def _blocks(disk_bytes, sector_size):
+    require(type(disk_bytes) is int and type(sector_size) is int and sector_size == BLOCK
+            and PRIMARY_BYTES + BACKUP_BYTES < disk_bytes < 1 << 63 and disk_bytes % BLOCK == 0,
+            "无法确认主存储容量或 4 KiB 扇区")
+    return disk_bytes // BLOCK
+
+
+def read_edges(read, *, disk_bytes, sector_size):
+    """Survey only. Always locate the second GPT from the measured capacity."""
+    _blocks(disk_bytes, sector_size)
+    return _pair(read(0, PRIMARY_BYTES), read(disk_bytes - BACKUP_BYTES, BACKUP_BYTES))
+
+
+def _protective_mbr():
     mbr = bytearray(BLOCK)
     mbr[446:462] = bytes.fromhex("00000100eeffffff01000000ffffffff")
     mbr[510:512] = b"\x55\xaa"
+    return bytes(mbr)
+
+
+def measure(primary, backup, *, disk_bytes, sector_size):
+    """Allow variable super and userdata lengths for arithmetic only.
+
+    Require the same partition order, types, attributes, no gaps or extra
+    entries and a userdata partition extending all the way to the backup GPT.
+    No partition ID is allocated here. A preview never grants write permission.
+    """
+    total = _blocks(disk_bytes, sector_size)
+    gpt = GPT(*_pair(primary, backup), BLOCK, total)
     require(
         gpt.h["first"] == 6
-        and gpt.h["last"] == DISK_BLOCKS - 6
+        and gpt.h["last"] == total - 6
         and gpt.h["count"] == 32
-        and primary[:BLOCK] == mbr
+        and primary[:BLOCK] == _protective_mbr()
         and not any(primary[BLOCK + 92 : 2 * BLOCK] + backup[-BLOCK + 92 :])
         and not any(primary[3 * BLOCK :] + backup[BLOCK:-BLOCK]),
         "unsupported stock GPT header, protective MBR or reserved space",
@@ -112,13 +138,90 @@ def _stock(primary, backup):
     first = 6
     for i, (label, end, flags, kind) in enumerate(PROFILE):
         row = gpt.table[i * 128 : (i + 1) * 128]
+        if label == "super":
+            end = gpt.entries[i]["end"]
+        if label == "userdata":
+            end = gpt.h["last"]
         expected = struct.pack("<QQQ72s", first, end, flags, label.encode("utf-16-le"))
         require(
             row[:16] == uuid.UUID(kind).bytes_le and row[16:32] != gpt.h["guid"] and row[32:] == expected,
             f"unexpected original Android partition {i + 1} ({label})",
         )
         first = end + 1
+    user = gpt.entries[-1]
+    limit = user["end"] + 1
+    align = (1 << 20) // BLOCK
+    stop = limit // align * align
+    start = stop - MACOS_BYTES // BLOCK
+    plan = dict(disk_bytes=disk_bytes, userdata_index=user["index"], userdata_first_lba=user["start"],
+                old_android_bytes=(limit - user["start"]) * BLOCK, macos_bytes=MACOS_BYTES,
+                tail_gap_bytes=(limit - stop) * BLOCK, writes_enabled=False)
+    # Match GPT.split's arithmetic floor. This alone says nothing about
+    # Android bootability, the 64 GiB cache or any board-specific offsets.
+    if start - user["start"] < align:
+        return gpt, dict(plan, profile="insufficient", android_bytes=None)
+    fixed = (total == DISK_BLOCKS and user["start"] == USER_FIRST and limit == PROFILE[-1][1] + 1
+             and start == MACOS_FIRST and stop == MACOS_LAST + 1)
+    return gpt, dict(plan, profile="fixed" if fixed else "unqualified",
+                     android_bytes=(start - user["start"]) * BLOCK, unixnu_index=16,
+                     unixnu_first_lba=start, unixnu_last_lba=stop - 1)
+
+
+def _stock(primary, backup):
+    gpt, plan = measure(primary, backup, disk_bytes=DISK_BYTES, sector_size=BLOCK)
+    require(plan["profile"] == "fixed", "当前容量或分区边界仅支持测算")
     return gpt
+
+
+def transition_hint(primary, backup):
+    """Allow a marker lookup only if a fixed-profile GPT write could be in progress.
+
+    Backup-first ordering leaves either an intact original primary or an intact
+    converted secondary. Never manufacture a replacement GPT here. Exact prefix,
+    identity and both copies must still pass state() against the original archive.
+    """
+    _pair(primary, backup)
+    if primary[:BLOCK] != _protective_mbr():
+        return False
+    guid = primary[BLOCK + 56:BLOCK + 72]
+    for page, here, other, offset in ((primary[BLOCK:2 * BLOCK], 1, DISK_BLOCKS - 1, 2),
+                                     (backup[-BLOCK:], DISK_BLOCKS - 1, 1, DISK_BLOCKS - 5)):
+        # A partial header write can only change the two CRC fields.
+        expected = struct.pack("<8sIIIIQQQQ16sQII", b"EFI PART", 0x10000, 92, 0, 0, here, other,
+                               6, DISK_BLOCKS - 6, guid, offset, 32, 128)
+        if page[:16] != expected[:16] or page[20:88] != expected[20:] or any(page[92:]):
+            return False
+    p, b = primary[2 * BLOCK:3 * BLOCK], backup[:BLOCK]
+    old_end = 14 * 128 + 40
+    if (p[:old_end] != b[:old_end] or p[old_end + 8:15 * 128] != b[old_end + 8:15 * 128]
+            or any(p[16 * 128:] + b[16 * 128:] + primary[3 * BLOCK:] + backup[BLOCK:-BLOCK])):
+        return False
+    for page, lba, rows, converted in ((primary[BLOCK:2 * BLOCK], 1, p, False),
+                                       (backup[-BLOCK:], DISK_BLOCKS - 1, b, True)):
+        try:
+            fields = header(page, BLOCK, lba, DISK_BLOCKS)
+        except ValueError:
+            continue
+        if (fields["first"] != 6 or fields["last"] != DISK_BLOCKS - 6
+                or fields["count"] != 32 or zlib.crc32(rows) != fields["crc"]):
+            continue
+        first = 6
+        for i, (label, end, flags, kind) in enumerate(PROFILE):
+            if converted and label == "userdata":
+                end = MACOS_FIRST - 1
+            row = rows[i * 128:(i + 1) * 128]
+            if (row[:16] != uuid.UUID(kind).bytes_le
+                    or row[32:] != struct.pack("<QQQ72s", first, end, flags, label.encode("utf-16-le"))):
+                break
+            first = end + 1
+        else:
+            new = rows[15 * 128:16 * 128]
+            if not converted and not any(new):
+                return True
+            if (converted and new[:16] == LINUX_DATA and new[32:] == struct.pack(
+                    "<QQQ72s", MACOS_FIRST, MACOS_LAST, 0, "unixnu".encode("utf-16-le"))):
+                return True
+    return False
 
 
 def prepare(primary, backup, *, disk_bytes, sector_size):
@@ -139,7 +242,10 @@ def prepare(primary, backup, *, disk_bytes, sector_size):
 def validate(files):
     """Verify both pairs including all CRCs, the exact delta, and fixed policy."""
     require(set(files) == set(FILES), "incomplete or unexpected GPT backup files")
-    old = _stock(files["gpt-primary.before"], files["gpt-backup.before"])
+    old, plan = measure(files["gpt-primary.before"], files["gpt-backup.before"],
+                        disk_bytes=DISK_BYTES, sector_size=BLOCK)
+    require(plan["profile"] == "fixed" and plan["old_android_bytes"] == OLD_ANDROID_BYTES
+            and plan["android_bytes"] == ANDROID_BYTES, "备份与固定分区范围不符")
     new = GPT(*_pair(files["gpt-primary.after"], files["gpt-backup.after"]), BLOCK, DISK_BLOCKS)
     # Only userdata's last LBA, one new entry and the four header CRC fields may change.
     table = bytearray(old.table)
@@ -173,16 +279,7 @@ def validate(files):
         for pos in (h + 16, h + 88):
             expected[pos : pos + 4] = after[pos : pos + 4]
         require(after == expected, "unexpected disk identifier, header or reserved bytes")
-    return {
-        "userdata_index": 15,
-        "unixnu_index": 16,
-        "old_android_bytes": OLD_ANDROID_BYTES,
-        "android_bytes": ANDROID_BYTES,
-        "unixnu_first_lba": MACOS_FIRST,
-        "unixnu_last_lba": MACOS_LAST,
-        "macos_bytes": MACOS_BYTES,
-        "tail_gap_bytes": BACKUP_OFFSET - MACOS_OFFSET - MACOS_BYTES,
-    }
+    return plan
 
 
 # (absolute disk byte offset, position in a concatenated primary + backup snapshot).
@@ -268,3 +365,22 @@ def apply(files, read, write, sync, *, disk_bytes, sector_size, backup_verified,
     require(live == frames[-1], "incomplete GPT conversion")
     GPT(live[:PRIMARY_BYTES], live[PRIMARY_BYTES:], BLOCK, DISK_BLOCKS)
     return plan
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    from iceland_probe import regular
+
+    parser = argparse.ArgumentParser(description="Measure original Android GPT files offline. No device access.")
+    parser.add_argument("--primary", required=True)
+    parser.add_argument("--backup", required=True)
+    parser.add_argument("--disk-bytes", type=int, required=True, help="measured LUN0 byte count")
+    parser.add_argument("--sector-size", type=int, required=True, help="measured logical sector size in bytes")
+    args = parser.parse_args()
+    try:
+        _, summary = measure(regular(args.primary, PRIMARY_BYTES), regular(args.backup, BACKUP_BYTES),
+                             disk_bytes=args.disk_bytes, sector_size=args.sector_size)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    except (OSError, ValueError, struct.error) as exc:
+        parser.error(str(exc))

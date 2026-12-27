@@ -252,6 +252,7 @@ class LinuxInventory(unittest.TestCase):
         self.put(self.proc / 'sys/kernel/random/boot_id', str(uuid.uuid4()))
         self.put(self.proc / 'cmdline', 'rdinit=/rescue/mainline-init ice.abl_slot=b')
         report = ip._identity()
+        self.assertNotIn('disk_bytes', report)
         self.assertEqual((report['slot'], report['boot_environment']), ('b', 'uboot-ram'))
         self.put(self.proc / 'bootconfig', 'androidboot.slot_suffix = "_a"')
         with self.assertRaisesRegex(ValueError, 'conflicting'):
@@ -310,6 +311,21 @@ class LinuxInventory(unittest.TestCase):
         self.devices()
         (self.nodes / 'sdb2').unlink()
         self.assertNotIn('unixnu', ip._devices(allow_stock=True))
+
+    def test_only_android_survey_can_discover_another_capacity(self):
+        self.devices()
+        disk = (self.nodes / 'sdb1').resolve().parent
+        self.put(disk / 'size', str(ip.DISK_BYTES // 1024))
+        with self.assertRaises(ValueError):
+            ip._devices(allow_stock=True, survey=True)
+        (self.nodes / 'sdb2').unlink()
+        with self.assertRaises(ValueError):
+            ip._devices(allow_stock=True)
+        parts = ip._devices(allow_stock=True, survey=True)
+        self.assertEqual(ip._capacity(parts['userdata'].parent), ip.DISK_BYTES // 2)
+        self.put(disk / 'queue/logical_block_size', '512')
+        with self.assertRaises(ValueError):
+            ip._devices(allow_stock=True, survey=True)
 
 
 @unittest.skipUnless(os.getenv('ICELAND_HISTORY_WORKSPACE'), 'set ICELAND_HISTORY_WORKSPACE for private fixtures')

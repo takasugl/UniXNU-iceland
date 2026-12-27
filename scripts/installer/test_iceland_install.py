@@ -219,6 +219,7 @@ class Installation(unittest.TestCase):
         disk.identity = identity
         disk.exclusive = nullcontext
         model = dict(fresh=True, unlocked=True, resume=False, mirror=True, session="test",
+                     layout=tx.gpt.measure(*disk.pair, **tx.GEOMETRY)[1],
                      disk=probe.digest(b"".join(disk.pair)), boot_table=identity["boot_table"])
         notices = []
         zeroes = []
@@ -271,6 +272,9 @@ class Installation(unittest.TestCase):
             attempt()
         probe_apple.side_effect = None
         review = attempt()
+        self.assertEqual(review["layout"], model["layout"])
+        with self.assertRaises(ValueError):
+            attempt(dict(review, layout={}))
         with self.assertRaises(ValueError):
             attempt(dict(review, identity="0" * 64))
         with self.assertRaises(ValueError):
@@ -286,10 +290,11 @@ class Installation(unittest.TestCase):
             self.assertEqual(disk.android[key], identity[key])
         saved = local.read_backup(disk, identity)
         self.assertEqual(disk.read(tx.PENDING, BLOCK), saved.marker())
-        model.update(resume=True, local_resume=True, disk=probe.digest(b"".join(discover()[2])))
+        model.update(resume=True, local_resume=True, layout=None, disk=probe.digest(b"".join(discover()[2])))
         identity.update(local_resume=True)
         download.side_effect = None
         review = attempt()
+        self.assertEqual(review["layout"], tx.gpt.validate(saved.tables))
         make.side_effect = ValueError("exampleuser examplepass")
         with self.assertRaisesRegex(ValueError, "创建本地管理员失败") as error:
             attempt(review)

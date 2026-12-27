@@ -13,6 +13,7 @@ import iceland_center as center
 import iceland_firstboot as boot
 import iceland_clean as clean
 import iceland_media as media
+import iceland_origin as origin
 import iceland_probe as probe
 import iceland_update as up
 from iceland_layout import BLOCK, MACOS_BYTES, require, partition
@@ -88,6 +89,103 @@ def load_backup(root, identity, expected=None):
         "原始引导备份不匹配",
     )
     return saved
+
+
+class ExternalBackupRequired(ValueError):
+    """No matching onboard provenance. Only the external path can check further."""
+
+
+def restore_preflight(io, public_key, *, usb_root):
+    """Check Iceland-Original against the completed first installation, without writing.
+
+    The caller supplies an offline read-only adapter with read(offset, length),
+    boot(name) and a current identity from the device, including the verified
+    boot-LUN GPT digest and measured disk_bytes and sector_size. Never take
+    that identity from the archive. No result from this check authorizes
+    rollback, resizing, or an Android data restore.
+    """
+    return _restore_preflight(io, public_key, usb_root=usb_root)
+
+
+def _original_record(io, boot_table, before):
+    # Filter mismatched devices and installation methods before probing the
+    # archive. This checksum alone does not authenticate a backup.
+    page = io.read(TAIL + center.RECORD, BLOCK)
+    raw = page[:-32].rstrip(b"\0")
+    require(raw and center.pack(raw) == page, "本机首装记录损坏")
+    plan = json.loads(raw, object_pairs_hook=up._unique)
+    require(
+        type(plan) is dict and plan.get("schema") == "ICEFRESH1" and plan.get("boot_table") == boot_table
+        and type(plan.get("tables")) is dict
+        and plan["tables"].get("gpt-primary.after") == probe.digest(before[0])
+        and plan["tables"].get("gpt-backup.after") == probe.digest(before[1]),
+        "首装记录与本机分区表不符",
+    )
+    boot._pin(plan.get("package"))
+    return page, plan["package"]
+
+
+def _restore_preflight(io, public_key, *, usb_root=None, onboard_reader=None):
+    # A completed installation has a signed dual-boot B and no pending marker.
+    # Keep this separate from check_state(), which only admits forward resume.
+    onboard = onboard_reader is not None
+    require(onboard != (usb_root is not None), "请选择一种原厂备份来源")
+    identity = dict(io.identity)
+    require(
+        identity.get("model") == "OPD2513" and identity.get("slot") == "b"
+        and identity.get("boot_environment") == "uboot-ram",
+        "需要在本机 B 槽内存环境核对原厂备份",
+    )
+    boot._pin(identity.get("boot_table"))
+    geometry = {name: identity.get(name) for name in GEOMETRY}
+    before = gpt.read_pair(io.read, **geometry)
+    disk = probe._disk(*before)
+    part = partition(disk, "unixnu")
+    require(part["start"] == gpt.MACOS_FIRST and part["end"] == gpt.MACOS_LAST, "分区范围不符")
+    root = probe._legacy_root(io.read(ROOT, BLOCK))
+    require(io.read(PENDING, BLOCK) == center.ZERO, "安装尚未完成，不能核对恢复方案")
+    require(center.valid_personal(io.read(TAIL + center.PERSONAL, BLOCK)), "缺少本机安装标识")
+
+    # Authenticate the resident origin before looking inside the backup area.
+    page = io.read(TAIL + center.PROOF, BLOCK)
+    require(len(page) == BLOCK, "首装凭据读取不完整")
+    n = struct.unpack_from("<I", page)[0]
+    require(0 < n <= up.MAX_MANIFEST and center.pack(page[:68 + n]) == page, "首装凭据损坏")
+    raw, sig = page[68:68 + n], page[4:68]
+    size, _ = origin.proof(raw, sig, public_key)["files"]["resident.img"]
+    require(size % BLOCK == 0 and size <= 192 << 20, "维护环境长度不符")
+    stock = io.read(TAIL + center.FACTORY, probe.BOOT_BYTES)
+    current = io.boot("boot_b")
+    doc = origin.verify(raw, sig, public_key, current, stock, io.read(TAIL + center.KIT, size))
+    require(io.read(TAIL, BLOCK) == center.anchor(doc) and io.boot("boot_a") == stock, "原厂引导来源不符")
+    metadata = io.read(DATA, clean.META_BYTES)
+    probe._reject_unified(metadata, metadata=True)
+    probe.layout.preview(disk, root, seed=doc["seed"], metadata=metadata, expected_seed=doc["seed_id"])
+
+    record, package = _original_record(io, identity["boot_table"], before)
+    if onboard:
+        if package != probe.digest(raw):
+            raise ExternalBackupRequired("无法确认机身备份，请核对原安装 U 盘")
+        saved = onboard_reader(io, identity)
+    else:
+        # The USB ID includes the initial personal profile. Never reconstruct it
+        # from today's mutable Data. The original canonical plan is still on disk.
+        saved = load_backup(usb_root, identity)
+    require(
+        saved.boot_table == identity["boot_table"] and saved.android["boot_b"] == stock
+        and record == center.pack(saved.manifest()),
+        "原厂备份与本机安装记录不符",
+    )
+    require(
+        before == (saved.tables["gpt-primary.after"], saved.tables["gpt-backup.after"])
+        and gpt.state(saved.tables, io.read, **geometry) == "converted"
+        and io.read(TAIL + center.PROOF, BLOCK) == page and io.read(TAIL + center.RECORD, BLOCK) == record
+        and io.read(PENDING, BLOCK) == center.ZERO and io.identity == identity
+        and io.boot("boot_a") == stock and io.boot("boot_b") == current,
+        "原厂备份与当前设备或分区表不匹配",
+    )
+    return dict(verified=True, backup_source="onboard" if onboard else "usb",
+                writes_enabled=False, data_backed_up=False, android_restore_supported=False)
 
 
 def _put(io, offset, data):
@@ -196,6 +294,10 @@ def _boot(io, saved, package):
         for name in reversed(touched):
             io.replace(name, saved.android[name])
             require(io.boot(name) == saved.android[name], "引导恢复失败，请保留备份并停止操作")
+        if io.boot("boot_a") != saved.android["boot_a"]:
+            require(io.boot("boot_a") == plan.boot_a and io.boot("boot_b") == saved.android["boot_b"],
+                    "引导恢复状态异常，请保留备份并停止操作")
+            raise ValueError("启动写入失败，已核对原 B 槽，保留已完成的 A 槽副本。请使用原备份续装。") from error
         raise ValueError("启动写入失败，已回读原引导。Android 数据已清除，请使用原备份续装。") from error
 
 

@@ -205,10 +205,10 @@ def _identity():
     environment = 'uboot-ram' if ram and uboot and mode == 'normal' else 'other-linux'
     session = str(uuid.UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
     return dict(model='OPD2513', slot=slot, boot_environment=environment,
-                boot_session=session, disk_bytes=DISK_BYTES, mode='live')
+                boot_session=session, mode='live')
 
 
-def _devices(*, allow_stock=False):
+def _devices(*, allow_stock=False, survey=False):
     """Find partitions by labels, never by SCSI enumeration order."""
     wanted = {'unixnu', 'userdata', 'boot_a', 'boot_b'}
     parts = {}
@@ -233,7 +233,10 @@ def _devices(*, allow_stock=False):
                 int((disk / 'removable').read_text()) == 0 and
                 any('ufs' in component.lower() for component in disk.parts),
                 'expected a 4 KiB UFS disk')
-    require(_capacity(lun) == DISK_BYTES, 'LUN0 size mismatch')
+    # A survey can read just the two GPT regions of another Android-only
+    # capacity. Existing partitions and all writer paths stay strictly fixed.
+    if not (survey and allow_stock and 'unixnu' not in parts):
+        require(_capacity(lun) == DISK_BYTES, '已有分区或存储容量不受支持，已停止')
     mounted = {line.split()[2] for line in Path('/proc/self/mountinfo').read_text().splitlines()}
     for node in (*parts.values(), lun, boot):
         require((node / 'dev').read_text().strip() not in mounted and not any((node / 'holders').iterdir()),
@@ -286,8 +289,10 @@ def _live():
     identity = _identity()
     parts = _devices()
     lun, boot = parts['unixnu'].parent, parts['boot_b'].parent
+    identity['disk_bytes'] = _capacity(lun)
+    require(identity['disk_bytes'] == DISK_BYTES, '主存储容量已变化')
     primary = _block(lun, 0, 6 * BLOCK)
-    secondary = _block(lun, DISK_BYTES - 5 * BLOCK, 5 * BLOCK)
+    secondary = _block(lun, identity['disk_bytes'] - 5 * BLOCK, 5 * BLOCK)
     gpt = _disk(primary, secondary)
     _check_mapping(gpt, parts, ('unixnu', 'userdata'))
     require(_capacity(parts['unixnu']) == layout.MACOS_BYTES and
