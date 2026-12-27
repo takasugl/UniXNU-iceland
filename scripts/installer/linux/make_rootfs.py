@@ -17,6 +17,8 @@ from urllib.parse import unquote
 HERE = Path(__file__).resolve().parent
 MULTIARCH = 'aarch64-linux-gnu'
 FONT = 'usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc'
+LZFSE_LOCK = ('ad985854d35f0383ce1b2a627c0fdc95d1d646409acfbabc98bcdf8beb605355'
+              '  liblzfse1_1.0-1_arm64.deb')
 MODULES = ('rfkill', 'qcom-rng', 'qcom_stats', 'pwrseq-qcom-wcn', 'pci-pwrctrl-pwrseq',
            'qrtr', 'mhi', 'qrtr-mhi', 'cfg80211', 'mac80211', 'ath12k', 'ath12k_wifi7',
            'hid-generic', 'usbhid', 'exfat', 'qrtr-smd', 'qcom_pd_mapper', 'qcom_glink_smem', 'qcom_common',
@@ -51,11 +53,14 @@ def install(src, dest, mode=0o644):
     dest.chmod(mode)
 
 
-def locked_packages(dest, debs):
+def locked_packages(dest, debs, *, online=False, download=True):
     debs.mkdir(parents=True, exist_ok=True)
     packages = []
     need = []
-    for row in (HERE / 'ubuntu-noble.sha256').read_text().splitlines():
+    rows = (HERE / 'ubuntu-noble.sha256').read_text().splitlines()
+    if online:
+        rows.append(LZFSE_LOCK)
+    for row in rows:
         digest, filename = row.split()
         package = debs / filename
         if not package.is_file():
@@ -63,10 +68,12 @@ def locked_packages(dest, debs):
             need.append(f'{name}={version}')
         packages.append((package, digest))
     if need:
+        check(download, 'missing cached Ubuntu packages: ' + ', '.join(need))
         run('apt-get', '-o', 'Acquire::Retries=2', 'download', *need, cwd=debs)
     for package, digest in packages:
         check(not package.is_symlink() and hashlib.sha256(package.read_bytes()).hexdigest() == digest,
               f'unexpected Ubuntu package: {package}')
+    for package, _ in packages:
         run('dpkg-deb', '-x', package, dest)
 
 
@@ -77,7 +84,7 @@ def first_runtime(root):
         install('/' + name, root / name)
 
 
-def online_runtime(root, args):
+def online_runtime(root, args, pkgs):
     # Only the first-use operator root needs these. Do not copy arbitrary
     # repositories, a site-packages tree or local configuration.
     helper = args.reference / 'tools/apple_aea.py'
@@ -91,13 +98,13 @@ def online_runtime(root, args):
               'use static APFS tools')
         install(src, root / 'opt/iceland/bin' / tool, 0o755)
     module = args.apfs_tools / 'apfs.ko'
-    for field, expected in [('vermagic', args.kernel_release), ('name', 'apfs')]:
+    for field, expected in [('vermagic', args.kernel_release), ('name', 'apfs'), ('version', '03187127')]:
         check(not module.is_symlink() and sp.check_output(['modinfo', '-F', field, module],
               text=True).split()[0] == expected, 'incompatible APFS module')
     check(not sp.check_output(['modinfo', '-F', 'depends', module]).strip(),
           'APFS module has unresolved dependencies, build the dependencies into the kernel')
     # hardware() creates lib/modules. Stage the module afterwards.
-    install('/usr/lib/' + MULTIARCH + '/liblzfse.so.1', root / 'lib/liblzfse.so.1')
+    install(pkgs / 'usr/lib' / MULTIARCH / 'liblzfse.so.1.0', root / 'lib/liblzfse.so.1')
     legacy = 'usr/lib/' + MULTIARCH + '/ossl-modules/legacy.so'
     install('/' + legacy, root / legacy)
     site = Path('usr/lib/python3/dist-packages')
@@ -105,7 +112,7 @@ def online_runtime(root, args):
                     ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'tests'))
     backend, = (Path('/') / site).glob('_cffi_backend.cpython-312-*.so')
     install(backend, root / site / backend.name)
-    for package in ('python3-cffi-backend', 'python3-cryptography', 'liblzfse1'):
+    for package in ('python3-cffi-backend', 'python3-cryptography'):
         doc = 'usr/share/doc/' + package + '/copyright'
         install('/' + doc, root / doc)
     install('/usr/share/common-licenses/GPL-2', root / 'usr/share/doc/apple_aea/GPL-2')
@@ -146,7 +153,7 @@ def userspace(root, pkgs, args):
     if args.first_install:
         first_runtime(root)
     if args.apfs_tools:
-        online_runtime(root, args)
+        online_runtime(root, args, pkgs)
     # ldd is used only with Ubuntu runtime binaries and pinned Ubuntu packages.
     env = dict(os.environ, LD_LIBRARY_PATH=str(pkgs / 'usr/lib' / MULTIARCH), LANG='C')
     elf = list((root / 'usr').rglob('*.so')) + [p for d in ('usr/bin', 'usr/sbin')
@@ -335,6 +342,7 @@ def main():
     parser.add_argument('--unixnu', required=True, type=Path, help='UniXNU core source root')
     parser.add_argument('--public-key', required=True, type=Path, help='Ed25519 public PEM, never a signing key')
     parser.add_argument('--debs', type=Path, help='optional cache of the locked Ubuntu package downloads')
+    parser.add_argument('--no-download', action='store_true', help='require all packages in the local cache')
     parser.add_argument('--offline', type=Path, help='signed update folder to stage and verify, no activation')
     parser.add_argument('--provision', type=Path, help='signed loader and Linux kit to stage and verify')
     parser.add_argument('--operator', action='store_true', help='allow manual confirmation UI, no automatic install')
@@ -352,7 +360,8 @@ def main():
     os.umask(0o022)
     with tempfile.TemporaryDirectory(prefix='iceland-build-') as tmp:
         root, pkgs = Path(tmp) / 'root', Path(tmp) / 'packages'
-        locked_packages(pkgs, args.debs or Path(tmp) / 'debs')
+        locked_packages(pkgs, args.debs or Path(tmp) / 'debs', online=bool(args.apfs_tools),
+                        download=not args.no_download)
         userspace(root, pkgs, args)
         hardware(root, args)
         scripts(root, args)

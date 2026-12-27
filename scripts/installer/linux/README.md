@@ -224,12 +224,32 @@ python3 -B "$L/start.py" "$SETUP/ram" --first-install
 
 ## 打包完整联网工具
 
-在上述 ARM64 构建环境中，使用相同的两个构建函数。联网启动助手还需要 Linux 7.3 对应内核构建树、`CONFIG_NAMESPACES=y`、内置 ext4、至少三个空闲 loop 设备，以及 e2fsprogs、util-linux、python3-cryptography、python3-cffi-backend、liblzfse1、OpenSSL 3 和 Mozilla 根证书。参考工程使用 [v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83)，其路径由 `ERHAI` 指定。`APFS_SOURCES` 是按 [apfs_tools.py](apfs_tools.py) 和该工程 `pins/image-tools.lock.toml` 准备的本地目录，包含 `linux-apfs-rw-03187127.tar.gz` 和 `apfsprogs-1bd1c1c2.tar.gz`。内核工具和四个补丁都要通过摘要检查。不要挪用其他平板的内核或模组。
+在上述 ARM64 构建环境中，使用相同的两个构建函数。联网启动助手还需要 Linux 7.3 对应内核构建树、`CONFIG_NAMESPACES=y`、内置 ext4、至少三个空闲 loop 设备，以及 e2fsprogs、util-linux、python3-cryptography、python3-cffi-backend、OpenSSL 3 和 Mozilla 根证书。参考工程使用 [v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83)，其路径由 `ERHAI` 指定。`APFS_SOURCES` 是按 [apfs_tools.py](apfs_tools.py) 和该工程 `pins/image-tools.lock.toml` 准备的本地目录，包含 `linux-apfs-rw-03187127.tar.gz` 和 `apfsprogs-1bd1c1c2.tar.gz`。内核工具和四个补丁都要通过摘要检查。不要挪用其他平板的内核或模组。
+
+在 GNU/Linux 上从两个本地 Git 仓库的固定提交导出源码。先用 Git 导出 tar，再用 GNU gzip 压缩。直接使用 Git 自带的 gzip 输出会得到不同的摘要。以下命令不读取这两个仓库的工作区改动，也不拉取遗漏的对象。
+
+```sh
+set -eu
+mkdir -p "$APFS_SOURCES"
+export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=''
+for entry in linux-apfs-rw:03187127cd2e62cf78321cdb942eb3a7b17981f9 apfsprogs:1bd1c1c2140d13d1b6d2e03379316572bee70aa3
+do
+    name=${entry%:*}
+    commit=${entry#*:}
+    stem="$name-$(printf '%.8s' "$commit")"
+    git --no-replace-objects -C "$APFS_GIT/$name" fsck --strict --no-reflogs --no-dangling "$commit"
+    git --no-replace-objects -C "$APFS_GIT/$name" archive --format=tar --prefix="$stem/" "$commit" > "$APFS_SOURCES/$stem.tar"
+    gzip -n -9 -c "$APFS_SOURCES/$stem.tar" > "$APFS_SOURCES/$stem.tar.gz"
+done
+unset GIT_NO_LAZY_FETCH GIT_ALLOW_PROTOCOL
+```
+
+`APFS_GIT` 指向本地 [linux-apfs-rw](https://github.com/linux-apfs/linux-apfs-rw) 和 [apfsprogs](https://github.com/linux-apfs/apfsprogs) 两个仓库的父目录。联网版在原有 Ubuntu 包之外，单独校验并解包 `liblzfse1_1.0-1_arm64.deb`，只复制运行库和版权信息，无需在宿主机安装。下面的 `--no-download` 要求所有包已在 `$OUT/deb-cache` 中，缺少时直接退出。构建自检在无设备节点的隔离目录解码合成 LZFSE 数据，并用一次性稀疏文件核对 283 GiB APFS 几何、干净卸载和打包回读。该检查不会挂载卷、创建用户或生成可供首装使用的系统基线。
 
 ```sh
 python3 -B "$L/apfs_tools.py" --kernel-build "$KERNEL_BUILD" --kernel-release "$KERNEL_RELEASE" \
     --sources "$APFS_SOURCES" --reference "$ERHAI" --output "$OUT/apfs"
-build_iceland_rootfs --operator --first-install --reference "$ERHAI" --apfs-tools "$OUT/apfs" \
+build_iceland_rootfs --no-download --operator --first-install --reference "$ERHAI" --apfs-tools "$OUT/apfs" \
     --output "$OUT/online.cpio.lz4"
 build_iceland_ram --initramfs "$OUT/online.cpio.lz4" --output "$OUT/online-ram"
 sha256sum "$OUT/online-ram/manifest.json"

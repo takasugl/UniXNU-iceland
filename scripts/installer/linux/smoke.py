@@ -7,6 +7,7 @@ import runpy
 import ssl
 import socket
 import subprocess
+import tempfile
 from PIL import Image, ImageDraw, ImageFont
 import iceland_layout
 import packed_ramdisk
@@ -37,7 +38,29 @@ if Path('/opt/iceland/tablet.py').exists():
         if iceland_online.available():
             iceland_account.check_tools()
             iceland_apple.preflight()
-            print('PASS APFS and Apple component dependencies')
+            # A synthetic uncompressed LZFSE block exercises the actual loader
+            # and C ABI. No network, system archive or account is needed here.
+            sample = b'Iceland OPD2513'
+            packet = b'bvx-' + len(sample).to_bytes(4, 'little') + sample + b'bvx$'
+            decode = runpy.run_path(str(iceland_apple.HELPER))['_Lzfse']()
+            assert decode(packet, len(sample)) == sample
+            print('PASS APFS and Apple component dependencies, synthetic LZFSE decode')
+            # The chroot has neither /proc nor any devices. Use an explicit
+            # test container UUID, a sparse regular file and no mount calls.
+            import iceland_clean
+            with tempfile.TemporaryDirectory(dir='/tmp') as scratch:
+                raw, dbr = Path(scratch) / 'test.raw', Path(scratch) / 'test.dbr'
+                with raw.open('xb') as stream:
+                    stream.truncate(iceland_layout.DATA_BYTES)
+                subprocess.run([iceland_account.MKAPFS, '-L', 'Data', '-U',
+                                '00000000-0000-4000-8000-000000000001', '-u',
+                                iceland_clean.VOLUME_UUID, raw], check=True, timeout=30)
+                subprocess.run([iceland_account.APFSCK, '-c', raw], check=True, timeout=30)
+                packed_ramdisk.pack(raw, dbr)
+                blob = dbr.read_bytes()
+                iceland_account._verify_pack(raw, blob)
+                iceland_clean._unpack(blob)
+            print('PASS disposable 283 GiB APFS geometry, clean checkpoint and sparse round trip')
         else:
             print('Offline media only. Live installation dependencies not packaged.')
     view = tablet.App(preview=True)

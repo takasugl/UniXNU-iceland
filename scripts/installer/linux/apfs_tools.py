@@ -12,8 +12,9 @@ Linux 7.4 API changes do not apply to Iceland 7.3.
 
 Archive layout follows pins/image-tools.lock.toml in that project. From each
 corresponding github.com/linux-apfs/<name> checkout, with commit and short
-name as pinned below, use git archive --format=tar.gz --prefix=<name>-<short>/
--o <sources>/<name>-<short>.tar.gz <commit>. No network or git is used here.
+name as pinned below, use git archive --format=tar --prefix=<name>-<short>/
+<commit> | gzip -n -9 > <sources>/<name>-<short>.tar.gz on GNU/Linux.
+No network or git is used here.
 """
 import argparse
 import hashlib
@@ -72,6 +73,12 @@ def source(name, directory, sources, reference):
     return tree
 
 
+def check_version(tool, result):
+    expected = (tool + ' ' + PINS['apfsprogs'][0][:8]).encode()
+    if result.returncode or result.stdout.strip() != expected:
+        raise ValueError('APFS tool version check failed')
+
+
 def build(args):
     if platform.system() != 'Linux' or platform.machine() != 'aarch64' or os.geteuid() == 0:
         raise ValueError('use an unprivileged Linux arm64 builder')
@@ -82,7 +89,7 @@ def build(args):
         raise ValueError('expected a matching, built Linux 7.3 kernel')
     config = (target / '.config').read_text().splitlines()
     for key in ('ARM64', 'MODULES', 'NAMESPACES', 'BLK_DEV_LOOP', 'EXT4_FS'):
-        if 'CONFIG_' + key + '=y' not in config and 'CONFIG_' + key + '=m' not in config:
+        if 'CONFIG_' + key + '=y' not in config:
             raise ValueError('missing kernel feature CONFIG_' + key)
     if os.path.lexists(args.output):
         raise ValueError('output must be a new path')
@@ -99,7 +106,7 @@ def build(args):
         shutil.copyfile(module / ko.name, ko)
         if not subprocess.check_output(['modinfo', '-F', 'signer', ko]).strip():
             subprocess.run(['strip', '--strip-debug', ko], check=True)
-        for field, expected in (('name', 'apfs'), ('vermagic', release)):
+        for field, expected in (('name', 'apfs'), ('vermagic', release), ('version', short)):
             if subprocess.check_output(['modinfo', '-F', field, ko], text=True).split()[0] != expected:
                 raise ValueError('wrong module ' + field)
         for tool in ('mkapfs', 'apfsck'):
@@ -112,8 +119,7 @@ def build(args):
                 raise ValueError('expected statically linked APFS tools')
             result = subprocess.run([dest, '-v'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, timeout=10)
-            if result.returncode not in (0, 1) or (tool + ' ').encode() not in result.stdout:
-                raise ValueError('APFS tool version check failed')
+            check_version(tool, result)
         out.rename(args.output)
 
 

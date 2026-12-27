@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline fixtures only. No devices, APFS mounts or credentials."""
 from contextlib import nullcontext
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -49,6 +50,26 @@ class AccountTests(unittest.TestCase):
         self.secret = 'fixture 字符! $ '
         self.record = account._record('fixture', self.secret)
         self.home = self.data / 'Users/fixture'
+        self.flags = {}
+        self.writes = []
+        for op, handler in (('getxattr', self.read_flags), ('setxattr', self.write_flags)):
+            mock = patch.object(account.os, op, create=True, side_effect=handler)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def read_flags(self, path, key, *, follow_symlinks):
+        self.assertEqual(key, 'trusted.apfs.archive_flags')
+        self.assertFalse(follow_symlinks or path.is_symlink())
+        if path not in self.flags:
+            raise OSError(errno.ENODATA, 'no flags')
+        return self.flags[path]
+
+    def write_flags(self, path, key, value, *, follow_symlinks):
+        self.assertEqual(key, 'trusted.apfs.archive_flags')
+        self.assertFalse(follow_symlinks or path.is_symlink())
+        self.assertTrue(path.is_relative_to(self.data))
+        self.writes.append(path)
+        self.flags[path] = value
 
     def populate(self, region='zh_CN'):
         # Numeric owner changes require the Linux installer. Never chown on this host.
@@ -111,6 +132,41 @@ class AccountTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.data / 'private/etc/localtime'))
         global_prefs = plistlib.loads((self.home / 'Library/Preferences/.GlobalPreferences.plist').read_bytes())
         self.assertEqual(global_prefs['AppleLanguages'], ['en-US'])
+
+    def test_preserve_archive_flags_for_real_files_directories_and_updated_preferences(self):
+        # Include all five Darwin flags exposed by the pinned APFS module.
+        marked = {'private': 0x00080000, self.default + '/users/root.plist': 0x00100000,
+                  'Library/Preferences/.GlobalPreferences.plist': 0x8081}
+        for relative, flags in marked.items():
+            self.flags[self.template / relative] = struct.pack('<I', flags)
+        # These become links into the system template. Never set attributes through them.
+        for relative in ('Library/Apple', 'Library/ReadOnly/file'):
+            self.flags[self.template / relative] = struct.pack('<I', 1)
+        self.populate()
+        self.assertEqual(set(self.writes), {self.data / p for p in marked})
+        for relative in marked:
+            self.assertEqual(self.flags[self.data / relative], self.flags[self.template / relative])
+        # _put replaces the inherited preferences file when it sets the locale.
+        self.assertEqual(self.writes.count(self.data / 'Library/Preferences/.GlobalPreferences.plist'), 2)
+
+    def test_never_copy_unknown_or_malformed_archive_flags(self):
+        for raw in (b'', b'abc', struct.pack('<I', 0x20), bytes(5)):
+            self.flags[self.template / 'private'] = raw
+            with self.assertRaises(ValueError):
+                self.populate()
+            self.assertFalse(self.writes)
+            self.data = Path(tempfile.mkdtemp(dir=self.work))
+
+    def test_archive_flags_io_failures_abort_copy(self):
+        for err in (errno.EIO, errno.EOPNOTSUPP, errno.EACCES):
+            with patch.object(account.os, 'getxattr', side_effect=OSError(err, 'flags not readable')):
+                with self.assertRaises(OSError):
+                    self.populate()
+            self.data = Path(tempfile.mkdtemp(dir=self.work))
+        self.flags[self.template / 'private'] = struct.pack('<I', 1)
+        with patch.object(account.os, 'setxattr'):
+            with self.assertRaises((OSError, ValueError)):
+                self.populate()
 
     def test_reject_existing_account_alias(self):
         put(self.template / self.default / 'users/another.plist', {'uid': ['41'], 'name': ['another', 'fixture']})
@@ -249,6 +305,7 @@ class AccountTests(unittest.TestCase):
     def test_native_check_failure_prevents_packing(self):
         def run(tool, *args):
             if tool == account.APFSCK:
+                self.assertEqual(args, ('-c', 'data-ro'))
                 raise ValueError('apfsck failed')
             self.assertEqual(tool, account.MKAPFS)
             self.assertEqual(args, ('-L', 'Data', '-u', clean.VOLUME_UUID, self.work / 'Data.raw'))
@@ -293,7 +350,7 @@ class AccountTests(unittest.TestCase):
             self.assertIn(flag, ('-v', '--version'))
             if tool == account.UNSHARE:
                 return subprocess.CompletedProcess(argv, 0, stdout=b'unshare from util-linux')
-            return subprocess.CompletedProcess(argv, 0, stdout=Path(tool).name.encode() + b' 0.1')
+            return subprocess.CompletedProcess(argv, 0, stdout=Path(tool).name.encode() + b' 1bd1c1c2\n')
         with patch.object(account, 'MODULE', module), patch.object(Path, 'is_file', return_value=True), patch.object(
                 account.os, 'access', return_value=True), patch.object(
                 account.subprocess, 'run', side_effect=version) as run, patch.object(account.fcntl, 'ioctl') as ioctl:
@@ -301,6 +358,16 @@ class AccountTests(unittest.TestCase):
             self.assertEqual({row.args[0][0] for row in run.call_args_list},
                              {account.UNSHARE, account.MKAPFS, account.APFSCK})
             ioctl.assert_not_called()
+            for tool in (account.MKAPFS, account.APFSCK):
+                for status, output in ((1, b'- unknown git commit id'), (1, b'1bd1c1c2'), (0, b'1bd1c1c3')):
+                    def wrong_version(argv, **kw):
+                        if argv[0] == tool:
+                            text = Path(tool).name.encode() + b' ' + output
+                            return subprocess.CompletedProcess(argv, status, stdout=text)
+                        return version(argv, **kw)
+                    run.side_effect = wrong_version
+                    with self.assertRaises(ValueError):
+                        account.check_tools()
             run.side_effect = None
             run.return_value = subprocess.CompletedProcess([], 0, stdout=b'wrong')
             with self.assertRaises(ValueError):

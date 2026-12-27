@@ -31,6 +31,11 @@ from iceland_layout import require
 MODULE = Path('/lib/modules/apfs.ko')
 MKAPFS = '/opt/iceland/bin/mkapfs'
 APFSCK = '/opt/iceland/bin/apfsck'
+APFSPROGS_COMMIT = b'1bd1c1c2'
+# linux-apfs-rw-archive-flags.patch exposes only SF_RESTRICTED, SF_NOUNLINK,
+# UF_HIDDEN, UF_DATAVAULT and UF_NODUMP, never layout or compression flags.
+ARCHIVE_ATTR = 'trusted.apfs.archive_flags'
+ARCHIVE_MASK = 0x00080000 | 0x00100000 | 0x00008000 | 0x00000080 | 0x00000001
 UNSHARE = '/usr/bin/unshare'
 TEMPLATE = 'System/Library/Templates/Data'
 DEFAULT = 'private/var/db/dslocal/nodes/Default'
@@ -83,6 +88,24 @@ def _path(root, relative, *, mkdir=False):
     return path
 
 
+def _archive_flags(path):
+    try:
+        raw = os.getxattr(path, ARCHIVE_ATTR, follow_symlinks=False)
+    except OSError as error:
+        if error.errno == errno.ENODATA:
+            return None
+        raise
+    require(len(raw) == 4 and any(raw) and not int.from_bytes(raw, 'little') & ~ARCHIVE_MASK,
+            'invalid APFS archive flags')
+    return raw
+
+
+def _restore_flags(path, flags):
+    if flags is not None:
+        os.setxattr(path, ARCHIVE_ATTR, flags, follow_symlinks=False)
+        require(_archive_flags(path) == flags, 'APFS archive flags readback failed')
+
+
 def _copy(source, dest, *, slim=False, prefix=''):
     """One-pass form of UniXNU's copy then link. Never stage discarded bundle data."""
     for item in source.iterdir():
@@ -108,6 +131,7 @@ def _copy(source, dest, *, slim=False, prefix=''):
         os.lchown(target, st.st_uid if slim else 501, st.st_gid if slim else 20)
         if not target.is_symlink():
             target.chmod(stat.S_IMODE(st.st_mode))
+            _restore_flags(target, _archive_flags(item))
 
 
 def _read(path):
@@ -124,14 +148,17 @@ def _put(base, relative, value, *, user=False, mode=0o600):
         while parent != base:
             os.chown(parent, 501, 20)
             parent = parent.parent
+    flags = None
     if path.exists():
         require(stat.S_ISREG(path.lstat().st_mode), 'unexpected account file')
+        flags = _archive_flags(path)
         path.unlink()
     data = value if isinstance(value, bytes) else plistlib.dumps(value, fmt=plistlib.FMT_BINARY)
     with path.open('xb') as f:
         require(f.write(data) == len(data), 'short write')
     os.chown(path, 501 if user else 0, 20 if user else 0)
     path.chmod(mode)
+    _restore_flags(path, flags)
 
 
 def _home(template, data, name, region):
@@ -242,9 +269,9 @@ def check_tools():
         progs = tool in (MKAPFS, APFSCK)
         result = subprocess.run([tool, '-v' if progs else '--version'], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
-        require(result.returncode in ((0, 1) if progs else (0,)) and
-                (Path(tool).name.encode() + b' ' if progs else b'util-linux') in result.stdout,
-                '缺少可用的 APFS 或 Linux 工具')
+        valid = (result.stdout.strip() == Path(tool).name.encode() + b' ' + APFSPROGS_COMMIT
+                 if progs else b'util-linux' in result.stdout)
+        require(result.returncode == 0 and valid, '缺少指定版本的 APFS 或 Linux 工具')
 
 
 def preflight(*, workspace=False):
@@ -362,7 +389,7 @@ def _assemble(folder, record, region):
                 _mount(datadev, folder / 'data', readonly=False) as data:
             _populate(system, data, record, region)
     with _loop(raw, 0, layout.DATA_BYTES, readonly=True) as dev:
-        _run(APFSCK, dev)
+        _run(APFSCK, '-c', dev)  # A stale block-zero checkpoint is fatal even on a new volume.
         with _mount(dev, folder / 'data', readonly=True) as data:
             clean._account_records(data, True)
             path = _path(data, DEFAULT + '/users/' + name + '.plist')

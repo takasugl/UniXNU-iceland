@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from linux import make_ram, make_rootfs, start
+from linux import apfs_tools, make_ram, make_rootfs, start
 
 SERIAL = "example-device"
 USB = "usb:1-2.1"
@@ -86,6 +86,33 @@ def images(ram, *, first=False, suffix=None, base=b""):
     for item in (kernel, ram, dtb):
         second.extend(item + bytes(-len(item) % 4096))
     return {start.LOADER: first, start.KIT: bytes(second)}
+
+
+class DependencyTests(unittest.TestCase):
+    def test_no_network_for_incomplete_offline_cache(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(make_rootfs, 'run') as run:
+            with self.assertRaisesRegex(RuntimeError, 'missing cached'):
+                make_rootfs.locked_packages(Path(tmp), Path(tmp), online=True, download=False)
+            run.assert_not_called()
+
+    def test_lzfse_required_only_online_and_checked_before_extraction(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(make_rootfs, 'run') as run, \
+                patch.object(make_rootfs, 'HERE', Path(tmp)):
+            p = Path(tmp)
+            (p / 'ubuntu-noble.sha256').write_text('')
+            (p / 'liblzfse1_1.0-1_arm64.deb').write_bytes(b'corrupt')
+            make_rootfs.locked_packages(p, p, online=False, download=False)
+            with self.assertRaisesRegex(RuntimeError, 'unexpected Ubuntu package'):
+                make_rootfs.locked_packages(p, p, online=True, download=False)
+            run.assert_not_called()
+
+    def test_apfs_programs_must_report_the_exact_pinned_version(self):
+        for name in ('mkapfs', 'apfsck'):
+            for code, version in [(1, '1bd1c1c2'), (0, 'unknown git commit id'), (0, '1bd1c1c2-dirty')]:
+                result = subprocess.CompletedProcess([], code, f'{name} {version}\n'.encode())
+                with self.assertRaises(ValueError):
+                    apfs_tools.check_version(name, result)
+            apfs_tools.check_version(name, subprocess.CompletedProcess([], 0, f'{name} 1bd1c1c2\n'.encode()))
 
 
 class StartTests(unittest.TestCase):
