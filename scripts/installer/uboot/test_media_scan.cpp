@@ -92,6 +92,7 @@ struct IOService : IORegistryEntry {
 
 using namespace iceland_media;
 static IOService ram, scheme, medium, container, volumes[4], clone, replacement;
+static IOService partition, gpt, whole, blockDriver;
 static Snapshot wanted{};
 
 static void fixture() {
@@ -101,7 +102,14 @@ static void fixture() {
     IOService::iter.valid = true;
     ram = {}; scheme = {}; medium = {}; container = {};
     ram.type = "NativeRamBlock"; ram.id = 20;
-    scheme.type = "AppleAPFSContainerScheme"; scheme.id = 21; scheme.up = &ram;
+    blockDriver = {}; whole = {}; gpt = {}; partition = {};
+    blockDriver.type = "IOBlockStorageDriver"; blockDriver.id = 24; blockDriver.up = &ram;
+    whole.type = "IOMedia"; whole.id = 25; whole.up = &blockDriver;
+    gpt.type = "IOGUIDPartitionScheme"; gpt.id = 26; gpt.up = &whole;
+    partition.type = "IOMedia"; partition.id = 27; partition.up = &gpt;
+    scheme.type = "AppleAPFSContainerScheme"; scheme.id = 21; scheme.up = &partition;
+    // Active partition parsers need not register as published services.
+    scheme.published = gpt.published = false;
     medium.type = "AppleAPFSMedia"; medium.id = 22; medium.up = &scheme;
     container.type = "AppleAPFSContainer"; container.id = 23; container.up = &medium;
     const std::string prefix = "00000000-0000-0000-0000-00000000000";
@@ -137,10 +145,26 @@ static void check(bool expected) {
         assert(!volumes[i].refs && !volumes[i].identity.refs && !volumes[i].group.refs);
     }
     assert(!ram.refs && !scheme.refs && !medium.refs && !container.refs && !clone.refs && !replacement.refs);
+    assert(!whole.refs && !partition.refs && !gpt.refs && !blockDriver.refs);
 }
 
 int main() {
     fixture(); check(true); assert(IOService::calls == 2);
+    fixture(); scheme.published = gpt.published = true; check(true);
+    fixture(); scheme.active = false; check(false);
+    fixture(); gpt.active = false; check(false);
+    fixture(); scheme.id = 0; check(false);
+    fixture(); gpt.single = false; check(false);
+    fixture(); gpt.up = &partition; check(false);
+    fixture(); scheme.up = &ram; check(false);
+    fixture(); gpt.type = "OtherScheme"; check(false);
+    fixture(); scheme.type = "OtherScheme"; check(false);
+    for (auto *node : {&container, &medium, &partition, &whole, &blockDriver, &ram}) {
+        fixture(); node->published = false; check(false);
+    }
+    fixture(); replacement = gpt;
+    IOService::change = [] { partition.up = &replacement; }; check(false);
+    fixture(); IOService::change = [] { gpt.active = false; }; check(false);
     fixture(); ram.id = 42; check(false);
     fixture(); medium.identity.text = volumes[2].identity.text; check(false);
     fixture(); container.active = false; check(false);

@@ -24,9 +24,12 @@ struct Ref {
     Ref &operator=(const Ref &) = delete;
 };
 
+inline bool attached(IOService *s) {
+    return s && s->getRegistryEntryID() && s->inPlane(gIOServicePlane) && !s->isInactive();
+}
+
 inline bool live(IOService *s) {
-    return s && s->getRegistryEntryID() && s->inPlane(gIOServicePlane) &&
-           (s->getState() & kIOServiceRegisteredState) && !s->isInactive();
+    return attached(s) && (s->getState() & kIOServiceRegisteredState);
 }
 
 inline IOService *parent(IOService *s, const Ref &candidate) {
@@ -52,12 +55,14 @@ struct Pass {
     Media media[4] = {};
     char names[4][58] = {};
     IOService *volumes[4] = {};
+    IOService *route[5] = {};
     IOService *container = nullptr, *provider = nullptr, *backing = nullptr;
     Pass() = default;
     Pass(const Pass &) = delete;
     Pass &operator=(const Pass &) = delete;
     ~Pass() {
         for (auto *s : volumes) if (s) s->release();
+        for (auto *s : route) if (s) s->release();
         if (container) container->release();
         if (provider) provider->release();
         if (backing) backing->release();
@@ -76,30 +81,38 @@ struct Pass {
             backing = p;
             backing->retain();
         }
-        // GPT and the physical store may introduce intervening services.
-        // Retain each parent before dropping its child. A loop fails closed.
-        p->retain();
-        for (unsigned depth = 0; depth < 32; ++depth) {
-            Ref held(p);
+        // In the unified GPT layout both partition schemes can be active,
+        // unregistered children. Only these two exact hops are structural.
+        // All actual media and the storage provider must be published.
+        const char *const classes[] = {"AppleAPFSContainerScheme", "IOMedia",
+                                       "IOGUIDPartitionScheme", "IOMedia", "IOBlockStorageDriver"};
+        for (unsigned i = 0; i < 5; ++i) {
             Ref next(p->copyParentEntry(gIOServicePlane));
-            IOService *up = parent(p, next);
-            if (!up || (!depth && !up->metaCast("AppleAPFSContainerScheme")) ||
-                up->metaCast("AppleAPFSVolume") || up->metaCast("AppleAPFSContainer")) return false;
-            if (up->metaCast("NativeRamBlock")) {
-                if (up->getRegistryEntryID() != expected || (provider && provider != up)) return false;
-                if (!provider) {
-                    provider = up;
-                    provider->retain();
-                    container = c;
-                    container->retain();
-                }
-                return true;
+            auto *up = OSDynamicCast(IOService, next.value);
+            const bool scheme = i == 0 || i == 2;
+            if (!attached(up) || !up->metaCast(classes[i]) || !p->isParent(up, gIOServicePlane, true) ||
+                (scheme ? !!up->metaCast("IOMedia") : !live(up)) ||
+                up == backing || up == c || up == volume || up->metaCast("AppleAPFSVolume") ||
+                up->metaCast("AppleAPFSMedia") || up->metaCast("AppleAPFSContainer") ||
+                (route[i] && up != route[i])) return false;
+            for (unsigned j = 0; j < i; ++j) if (up == route[j]) return false;
+            if (!route[i]) {
+                route[i] = up;
+                up->retain();
             }
-            if (depth + 1 == 32) return false;
-            up->retain();
             p = up;
         }
-        return false;
+        Ref last(p->copyParentEntry(gIOServicePlane));
+        IOService *up = parent(p, last);
+        if (!up || !up->metaCast("NativeRamBlock") || up->getRegistryEntryID() != expected ||
+            (provider && provider != up)) return false;
+        if (!provider) {
+            provider = up;
+            provider->retain();
+            container = c;
+            container->retain();
+        }
+        return true;
     }
 
     bool add(IOService *s, uint64_t expected, const iceland_volume::Snapshot &wanted,
@@ -198,6 +211,8 @@ inline bool scan(uint64_t expectedProvider, const iceland_volume::Snapshot &want
     observed::Pass a, b;
     if (!a.collect(expectedProvider, wanted) || !b.collect(expectedProvider, wanted) ||
         a.provider != b.provider || a.container != b.container || a.backing != b.backing) return false;
+    for (unsigned i = 0; i < 5; ++i)
+        if (a.route[i] != b.route[i] || !observed::attached(b.route[i])) return false;
     for (unsigned i = 0; i < 4; ++i)
         if (a.volumes[i] != b.volumes[i] || a.media[i].id != b.media[i].id ||
             a.media[i].dev != b.media[i].dev || a.media[i].container != b.media[i].container ||
