@@ -225,6 +225,25 @@ class Pair(unittest.TestCase):
             with self.subTest(pos=pos), self.assertRaises(ValueError):
                 gate.defines(self.raw, self.proof, disk, gate.fb.digest(disk), gate.fb.digest(k))
 
+    def test_volatile_kernel_cannot_reuse_frozen_title(self):
+        files, proof, _ = volume.inputs()
+        files[gate.frozen.CONFIG] = gate.frozen._config(files[gate.frozen.CONFIG])
+        for marker in (b'OPD2513 volatile APFS trial', b'_iceland_trial_ready\0',
+                       b'_iceland_trial_transfer\0', b'_iceland_trial_barrier\0'):
+            kernel = files[gate.frozen.KERNEL] + marker
+            disk = gate.frozen.fat._layout(files | {gate.frozen.KERNEL: kernel})
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, 'volatile'):
+                gate.defines(proof.mapping, proof.signed, disk, gate.fb.digest(disk), gate.fb.digest(kernel))
+
+    def test_volatile_title_cannot_pair_with_frozen_kernel(self):
+        files, proof, _ = volume.inputs()
+        files[gate.frozen.CONFIG] = files[gate.frozen.CONFIG].replace(gate.frozen.OLD_TITLE,
+                                                                      gate.frozen.VOLATILE_TITLE)
+        disk = gate.frozen.fat._layout(files)
+        with self.assertRaisesRegex(ValueError, 'config'):
+            gate.defines(proof.mapping, proof.signed, disk, gate.fb.digest(disk),
+                         gate.fb.digest(files[gate.frozen.KERNEL]))
+
     def test_single_member_and_limits_even_if_repinned(self):
         for corrupt in (self.packed[:-1], self.packed+b'\0', self.packed+member(b''),
                         self.packed[:4]+b'x'+self.packed[5:], bytes(39 << 20), bytes(68 << 20)):

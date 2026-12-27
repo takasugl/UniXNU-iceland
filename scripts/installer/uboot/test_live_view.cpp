@@ -35,7 +35,7 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     uint32_t bytes, count;
     assert(fread(&bytes, 4, 1, stdin) && fread(&count, 4, 1, stdin));
-    assert(bytes == 272 && count == 106);
+    assert(bytes == 272 && count >= 105 && count <= 107);
     std::vector<uint8_t> raw(bytes);
     assert(fread(raw.data(), bytes, 1, stdin));
     VolumeMap m;
@@ -51,6 +51,10 @@ int main(int argc, char **argv) {
         if (p == first || (next != old && next != Page{})) delta[p] = next;
     }
     using View = LiveView<Memory>;
+    static VolumeMap staticMap;
+    static Memory staticIO;
+    constexpr View constant(staticMap, staticIO);
+    assert(!constant.primary());
     uint8_t scratch[kLiveScratch];
     Snapshot s{};
     auto read = [](void *ctx, uint64_t p, uint8_t *out) { return static_cast<Memory *>(ctx)->read(p, out, false); };
@@ -69,7 +73,116 @@ int main(int argc, char **argv) {
         for (auto &e : delta) if (e.first != first) assert(push(v, e.first));
         assert(push(v, first));
     };
-    if (!strcmp(argv[1], "valid")) {
+    auto is = [&](const char *name) { return !strcmp(argv[1], name); };
+    auto advance = [&](View &v, const auto &pages) {
+        for (const auto &e : pages)
+            if (e.first != first && !v.write(e.first, 1, e.second.data())) return false;
+        return true;
+    };
+    auto seal = [&](View &v, const auto &pages) {
+        assert(!v.primary() && v.write(first, 1, pages.at(first).data()) && v.primary());
+        assert(v.finish(result) && !v.primary());
+    };
+    if (is("data") || is("vm") || is("both") || is("idle")) {
+        for (unsigned mode : {0u,1u,2u,3u}) {
+            // 0 = shared Data, 2 = shared Data+VM, 1/3 = single volume.
+            Memory io = base;
+            View v(m, io);
+            if (mode == 1 || mode == 3) assert(v.open(s, mode, scratch, sizeof(scratch)));
+            else assert(v.openShared(s, scratch, sizeof(scratch)));
+            if (mode == 2) assert(v.allowVM());
+            const bool ok = !is("idle") && (mode == 2 || (mode == 3 ? is("vm") : is("data")));
+            assert(advance(v, delta) == ok && !v.primary());
+            if (!ok) {
+                assert(!v.allowVM() && !v.finish(result) && !result.xid);
+                continue;
+            }
+            seal(v, delta);
+            assert(result.xid == s.xid+1 && !v.allowVM());
+            assert((result.slots[1].xid == result.xid) == !is("vm"));
+            assert((result.slots[3].xid == result.xid) == !is("data"));
+        }
+        if (is("both")) {
+            // Neither a half-written checkpoint nor a sealed primary can
+            // authorize a newly added volume.
+            {
+                Memory io = base;
+                View v(m, io);
+                assert(v.openShared(s, scratch, sizeof(scratch)) && push(v, cpm));
+                assert(!v.allowVM() && !v.flush());
+            }
+            {
+                Memory io = base;
+                View v(m, io);
+                assert(v.openShared(s, scratch, sizeof(scratch)) && v.allowVM());
+                fill(v);
+                assert(v.primary() && !v.allowVM() && !v.primary() && !v.finish(result));
+            }
+            Memory io = base;
+            View v(m, io);
+            assert(v.openShared(s, scratch, sizeof(scratch)) && v.allowVM());
+            fill(v);
+            io.pending[first+231][100] ^= 1;
+            assert(v.primary() && !v.finish(result) && !result.xid && !v.primary());
+            assert(!v.reopen(s, 0, scratch, sizeof(scratch)));
+            run([&](View &one, Memory &) { assert(!one.allowVM() && !one.flush()); });
+            View fresh(m, base);
+            assert(!fresh.allowVM() && !fresh.openShared(s, scratch, sizeof(scratch)));
+        }
+    } else if (is("follow") || is("idle-follow") || is("again")) {
+        std::map<uint64_t,Page> next;
+        uint64_t p;
+        while (fread(&p, 8, 1, stdin)) assert(fread(next[p].data(), 4096, 1, stdin));
+        assert(next.size() == (is("idle-follow") ? 5 : 6));
+        if (!is("again")) {
+            Memory io = base;
+            View v(m, io);
+            assert(v.openShared(s, scratch, sizeof(scratch)) && advance(v, delta));
+            assert(!v.primary() && v.allowVM());
+            if (is("idle-follow")) {
+                assert(!advance(v, next) && !v.finish(result));
+            } else {
+                assert(advance(v, next));
+                seal(v, next);
+                assert(result.xid == s.xid+2 && result.slots[1].xid == s.xid+1 &&
+                       result.slots[3].xid == s.xid+2);
+            }
+            return 0;
+        }
+        View fresh(m, base);
+        assert(!fresh.reopen(s, 0, scratch, sizeof(scratch)));
+        for (const auto *name : {"both","data","vm","single","stale","wrong","invalid","active"}) {
+            Memory io = base;
+            View v(m, io);
+            assert(v.openShared(s, scratch, sizeof(scratch)) && v.allowVM() && advance(v, delta));
+            if (!strcmp(name, "active")) {
+                assert(!v.reopen(s, 1, scratch, sizeof(scratch)) && !v.flush());
+                continue;
+            }
+            seal(v, delta);
+            const bool stale = !strcmp(name, "stale"), wrong = !strcmp(name, "wrong");
+            if (!stale) {
+                for (const auto &e : io.pending) io.lower[e.first] = e.second;
+                io.pending.clear();
+            }
+            if (wrong) result.slots[1].xid--;
+            unsigned slot = !strcmp(name, "single") ? 1 : !strcmp(name, "vm") ? 3 :
+                            !strcmp(name, "invalid") ? 2 : 0;
+            if (stale || wrong || slot == 2) {
+                assert(!v.reopen(result, slot, scratch, sizeof(scratch)) && !v.flush());
+                continue;
+            }
+            assert(v.reopen(result, slot, scratch, sizeof(scratch)) && !v.primary());
+            if (!strcmp(name, "both")) assert(v.allowVM());
+            if (slot == 1 || !strcmp(name, "data")) {
+                assert(!advance(v, next) && !v.finish(result));
+                continue;
+            }
+            assert(advance(v, next));
+            seal(v, next);
+            assert(result.xid == s.xid+2);
+        }
+    } else if (!strcmp(argv[1], "valid")) {
         run([&](View &v, Memory &io) {
             assert(v.read(first, 1, sample.data()) && sample == base.lower[first]);
             assert(v.flush());

@@ -106,6 +106,17 @@ done
 # replay 必须使用独立的当前凭据。先预检所有目标，再依次同步内容、位图和主卷头。
 # 保留跨阶段回读和重开检查。中断测试只允许使用新建的私有副本。
 
+# 仅离线验证统一盘的写入顺序。默认只读路径与内存试验必须隔离。
+# 从 rehearse_live.run 跟到 live_native.checked、live_recovery、live_journal。
+# 外部独立保管已确认的记录。退出、重试或损坏时不得自行选择最新记录。
+# TrialDisk.transfer 先查变更再查下层。仅在完整核验后推进共享事务。
+# 复核停用后命中缓存、重复写入、部分扇区、混合事务和中断。
+# 不得由实验结果推导安装、持久写入或启动权限。
+for name in page_delta trial_disk trial_driver live_native live_journal live_recovery rehearse_live
+do
+    python3 -B "uboot/test_$name.py"
+done
+
 # 设备检查与状态转换
 # 从 App.automatic 追踪到 iceland_probe.py 和 iceland_layout.py。
 # iceland_center.py 的 Store.inspect 读取状态，Store._gate 独立检查操作前提。

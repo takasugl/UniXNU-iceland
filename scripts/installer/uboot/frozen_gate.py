@@ -63,7 +63,8 @@ def defines(raw, proof, esp, esp_pin, kernel_pin):
     # first=True checks both /chosen properties, their zero values and their
     # uniqueness in the entire FAT image before we locate either value.
     config, kernel, seed = fb._payload_files(memoryview(esp), first=True)
-    require(config.count(frozen.TITLE) == 1 and
+    frozen.require_frozen(kernel)
+    require(config.count(frozen.TITLE) == 1 and frozen.VOLATILE_TITLE not in config and
             frozen._config(config.replace(frozen.TITLE, frozen.OLD_TITLE, 1)) == config,
             'wrong frozen diagnostic config')
     require(type(kernel_pin) is str and fb.digest(kernel) == kernel_pin and seed == boot.packed(raw, proof),

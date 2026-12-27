@@ -15,6 +15,9 @@
 #include "test_sha384.h"
 #include "IcelandBootAudit.h"
 #include "IcelandFrozenStore.h"
+#ifdef ICELAND_TRIAL_REPLAY
+#include "IcelandTrialDisk.h"
+#endif
 
 namespace {
 using namespace iceland_system;
@@ -65,6 +68,9 @@ uint64_t number() {
     return iceland_volume::checkpoint::u64(data);
 }
 
+#ifdef ICELAND_TRIAL_REPLAY
+#include "test_live_native.inc"
+#endif
 const char *audit(Reader &io) {
     uint8_t digest[48], pin[48], container[16];
     assert(fread(digest, 1, sizeof(digest), stdin) == sizeof(digest));
@@ -78,7 +84,9 @@ const char *audit(Reader &io) {
     index.resize(indexSize);
     assert(fread(map.data(), 1, mapSize, stdin) == mapSize);
     assert(fread(index.data(), 1, indexSize, stdin) == indexSize);
+#ifndef ICELAND_TRIAL_REPLAY
     assert(getchar() == EOF && !ferror(stdin));
+#endif
     if (!io.frozen.load(index.data(), index.size(), digest, pin, container, generation, xid,
                         io.inner.stream())) return "index";
 
@@ -109,7 +117,12 @@ const char *audit(Reader &io) {
     for (unsigned i = 0; i < 4; ++i)
         if (!found.slots[i].page || !found.slots[i].xid || found.slots[i].role != roles[i])
             return "volumes";
+#ifdef ICELAND_TRIAL_REPLAY
+    iceland_audit::Pinned trust{outer.stream(),pin};
+    return replay(io,overlay,map,trust,found);
+#else
     return nullptr;
+#endif
 }
 } // namespace
 

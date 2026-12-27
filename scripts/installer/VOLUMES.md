@@ -179,12 +179,37 @@ python3 -B iceland_volume_prepare.py --reference "$ERHAI" --result "$LAB/unified
 
 - 缓存先保留下载，再创建临时来源和逻辑盘。六卷复查后释放临时来源，才生成稀疏存储。容量按每个阶段重新判断。联网重试需保持原结果名。程序锁住工作区和下载目录，只清理归属明确的未发布临时内容。结果目录已存在时先运行 `check`，不自动覆盖。
 - `uboot/volume_binding.bind` 需要独立保管的本次组装摘要、签发方和精确代次、容器及事务号。复核整盘和两个受保护卷后，由外部签发方分别签署范围表和物理索引。测试签发方不可用于实机。不能从待验目录读取预期值或复用旧盘内核。
-- `IcelandLiveView.h` 在隔离副本上逐次检查 Data 或 VM 的写入及检查点。Linux 实验中两卷分别写入、卸载并在新进程复核。只读底层保持不变。尚未接入 XNU 写路径。
+- `IcelandLiveView.h` 在隔离副本上逐次检查 Data 或 VM 的写入及检查点。Linux 实验中两卷分别写入、卸载并在新进程复核。只读底层保持不变。该阶段未接入 XNU 写路径。
 - `uboot/frozen_stage.rehearse` 使用原厂几何和匿名模拟盘。先复核源文件所有物理区段，依次演练分区、写入内容、提交位图、回读及最后写盘头。模拟中断不会模拟真实擦除、控制器掉电或 Android 重置。
 - `uboot/frozen_gate.defines` 根据已经核验的配对生成五项 UEFI 参数。`verify_pair` 核对构建记录、压缩流、启动内容和 78 处存储采样。诊断版将日志留在内存，拒绝存储写入。模拟检查结束后不执行内核。
 
+## rc17 隔离写入与恢复
+
+原版检查仍强制只读。显式选择 `uboot/rehearse_live.py compile` 后，只有独立核验两份签名、底层全部物理区段、卷分配和原始事务号，才会将内存试验驱动与 XNU 挂载代码做部分链接。此命令不生成安装包。
+
+- `IcelandTrialDriver.h` 串行处理注册表绑定、撤销和读写。先验证 System 和 Preboot 角色，再按 Data、VM 的顺序允许试写。仅查询设备名、摘要或归属不能开放写入。基础盘的写入和同步调用仍然失败。
+- `IcelandTrialDisk.h` 将 512 字节扇区转换为 4 KiB 页。所有读取先查询当前版本，包括原盘位图中的空洞。只允许主容器内未受保护的区域。每次试验上限 16,384 次整页暂存，重复写也计入。同步仅保证内存操作顺序。错误、容量耗尽或撤销都会终止本次试验。
+- `IcelandLiveView.h` 逐一复核描述符、四个卷头和主容器头。共享模式允许同一检查点推进 Data、VM 或两者。离线恢复只接受已经干净卸载的单卷批次，按单卷规则和共享规则分别重放。不可把混合批次标成单卷。
+- `live_journal.py` 为每次尝试创建新记录，依次同步文件和目录，再回读整条历史。只有外部调用方确认的记录才可用于恢复。失败的尝试保留供排查，不自动选取或清理。每批最多 16,384 条，整链最多 64 批、65,536 条。外部记录的校验和只用于发现损坏。
+
+在 `scripts/installer` 下用 Bash 操作私有普通文件。沿用前述只读试编参数。所有输入须来自同一个离线实验，预期值须独立保存。以下示例只演示编译和重开已确认的记录。
+
+```sh
+set -euo pipefail
+umask 077
+args=(--installed "$CLONE" --mapping "$MAP" --manifest "$ENVELOPE"
+      --index "$INDEX" --index-manifest "$INDEX_ENVELOPE"
+      --anchor "$PUBLIC_ANCHOR" --anchor-sha256 "$ANCHOR_SHA256"
+      --generation "$GENERATION" --container "$CONTAINER_UUID" --xid "$EXACT_XID")
+python3 -B uboot/rehearse_live.py "${args[@]}" compile --tree "$TREE" --reference "$ERHAI"
+python3 -B uboot/rehearse_live.py "${args[@]}" check --disk "$LOGICAL" --directory "$LAB/pages" \
+    < "$ACCEPTED" | cmp - "$ACCEPTED"
+```
+
+`append` 用同样的逻辑盘和私有目录，另需 `--role Data` 或 `--role VM`、`--trace` 和独立的 `--trace-sha256`。输入按顺序保存每次写入的 8 字节小端逻辑页号和 4096 字节页内容。首次实验只对全新空目录使用 `--new`，后续从标准输入读取外部保管的已确认记录。标准输出只返回候选，必须单独核验，再由调用方串行比对上一份确认值并持久提交。禁止覆盖唯一可信记录，禁止根据目录内容选择恢复点。
+
 ## 启动仍待接通
 
-试验使用固定事务号及临时测试凭据，无法接受挂载期间的合法写入。XNU 要求 Data 与 VM 可写，故只读候选不能用于启动桌面或安装。设备上的可信来源、跨重启防回退、共享元数据和缓存的持续保护、断电恢复及实际挂载均需另行验证。保持 `boot_authorized=false` 和 `device_tested=false`。
+内存试验只验证已知 Linux 写入顺序。尚未在真机确认 macOS APFS 的事务顺序、卷挂载和缓存行为。断电后内存变化会丢失。离线日志不能自动替代机身存储，还需独立的设备信任来源、跨重启防回退、共享元数据归属和实际断电恢复测试。不能使用未证明归属的尾部空间。保持 `boot_authorized=false` 和 `device_tested=false`。
 
 `uboot/system-disk.patch` 仅应用于固定基线的临时构建副本。配合 `IcelandSystemDisk.h` 和 `iceland-system-ufs.patch` 测试单个 NativeRamBlock 的 UFS 边界和位图重开。禁止与旧版独立 Data 补丁叠加。旧版 XNU 仍按三个只读窗口核对根卷和缓存，使用不同的挂载路径。新盘必须把系统卷、Preboot、设备身份、共享元数据和可信内容绑定，并在整个使用期间执行写保护。不能用固定 UUID、占位摘要或无条件放行代替核验。实际系统启动之前，仍须验证根卷认证、缓存加载、Data 挂载、新版引导配对、备份恢复和机身回退。

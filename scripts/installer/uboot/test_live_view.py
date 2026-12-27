@@ -23,32 +23,51 @@ class LiveTests(unittest.TestCase):
                         '-Werror', '-fno-exceptions', '-fno-rtti', '-O2',
                         HERE / 'test_live_view.cpp', '-o', cls.exe], check=True, timeout=60)
 
-    def check(self, name):
-        old = cp.fixture()
-        new = cp.fixture(cp.XID+1, 2)
-        # Follow the two circular queues, moving the OMAP and Data like
-        # the real single-transaction writer. Preserve prior descriptors.
-        nx, cpm = new[0], new[cp.DESC+2]
-        struct.pack_into('<I', nx, 132, 10)
-        struct.pack_into('<I', nx, 144, 5)
+    @staticmethod
+    def advance(step, changed, previous):
+        # Rotate both circular queues. The old OMAP still describes the
+        # unchanged volumes, including a prior transaction's Data version.
+        xid, cursor = cp.XID+step, 2*step
+        new = cp.fixture(xid, cursor)
+        nx, cpm = new[0], new[cp.DESC+cursor]
+        omap, leaf = cp.OMAP+10*step, cp.LEAF+10*step
+        struct.pack_into('<I', nx, 132, 5*(step+1))
+        struct.pack_into('<I', nx, 144, 5*step)
         for i in range(5):
-            struct.pack_into('<Q', cpm, 72+40*i, cp.DATA+5+i)
-        cp.seal(cpm)
-        struct.pack_into('<Q', nx, 160, 110)
-        new[cp.DESC+3] = cp.seal(nx).copy()
-        for page, target in ((cp.OMAP, 110), (cp.LEAF, 111), (210, 211)):
-            old[target] = bytes(4096)
-            new[target], new[page] = new[page], old[page]
-        struct.pack_into('<Q', new[110], 8, 110)
-        struct.pack_into('<Q', new[110], 48, 111)
-        struct.pack_into('<Q', new[111], 8, 111)
-        struct.pack_into('<Q', new[111], 4032, 211)
-        cp.seal(new[110])
-        cp.seal(new[111])
+            struct.pack_into('<Q', cpm, 72+40*i, cp.DATA+5*step+i)
+        struct.pack_into('<Q', nx, 160, omap)
+        pages = {0: cp.seal(nx), cp.DESC+cursor: cp.seal(cpm), cp.DESC+cursor+1: nx.copy()}
+        struct.pack_into('<Q', new[cp.OMAP], 8, omap)
+        struct.pack_into('<Q', new[cp.OMAP], 48, leaf)
+        pages[omap] = cp.seal(new[cp.OMAP])
+        node = new[cp.LEAF]
+        struct.pack_into('<Q', node, 8, leaf)
+        for slot, original in enumerate(cp.VOLUMES):
+            key, value = 512+16*slot, 4048-16*slot
+            if slot in changed:
+                block = new[original]
+                struct.pack_into('<Q', block, 16, xid)
+                pages[original+step] = cp.seal(block)
+                struct.pack_into('<Q', node, key, xid)
+                struct.pack_into('<Q', node, value, original+step)
+            else:
+                for offset in (key, value):
+                    node[offset:offset+8] = previous[offset:offset+8]
+        pages[leaf] = cp.seal(node)
+        return pages
+
+    def check(self, name, changed=(1,), follow=None):
+        old = cp.fixture()
+        new = self.advance(1, changed, old[cp.LEAF])
+        for n in new:
+            old.setdefault(n, bytes(4096))
         raw = cp.mapping()
         packet = bytearray(struct.pack('<II', len(raw), len(old)) + raw)
         for n in old:
-            packet += struct.pack('<Q', cp.update.FIRST + n) + old[n] + new[n]
+            packet += struct.pack('<Q', cp.update.FIRST + n) + old[n] + new.get(n, old[n])
+        if follow is not None:
+            for n, data in self.advance(2, follow, new[cp.LEAF+10]).items():
+                packet += struct.pack('<Q', cp.update.FIRST+n) + data
         subprocess.run([self.exe, name], input=packet, check=True, timeout=10)
 
     def test_stage_read_flush_verify_and_seal(self):
@@ -65,6 +84,18 @@ class LiveTests(unittest.TestCase):
 
     def test_wrong_volume_incomplete_checkpoint_and_torn_readback(self):
         self.check('reject')
+
+    def test_shared_data_vm_and_both_in_one_checkpoint(self):
+        for name, changed in [('data', (1,)), ('vm', (3,)), ('both', (1, 3)), ('idle', ())]:
+            with self.subTest(name=name):
+                self.check(name, changed)
+
+    def test_vm_opt_in_between_checkpoints_and_empty_second_rejected(self):
+        self.check('follow', follow=(3,))
+        self.check('idle-follow', follow=())
+
+    def test_reopen_only_verified_published_snapshot_and_reset_permissions(self):
+        self.check('again', follow=(3,))
 
 
 if __name__ == '__main__':

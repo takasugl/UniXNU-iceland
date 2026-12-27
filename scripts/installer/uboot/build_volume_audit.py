@@ -221,7 +221,9 @@ def stage(root, raw, pin):
     return board
 
 
-def build(tree, path, digest, output, *, frozen=None):
+def build(tree, path, digest, output, *, frozen=None, volatile_trial=False):
+    require(type(volatile_trial) is bool and (not volatile_trial or frozen is not None),
+            'volatile trial requires a frozen proof')
     raw = read_map(path, digest)
     parent = output.parent.resolve(strict=True)
     require(output.name not in ('', '.', '..', '.git') and not os.path.lexists(output)
@@ -234,6 +236,9 @@ def build(tree, path, digest, output, *, frozen=None):
         if frozen is not None:
             import rehearse_frozen_boot as trial_build
             trial_build.prepare(board / 'package', raw, frozen)
+            if volatile_trial:
+                import build_live_trial
+                build_live_trial.prepare(board / 'package')
         trial = root / 'trial'
         for name in ('refer', 'drivers', 'scripts', '.cache'):
             target = (tree / name).resolve(strict=True)
@@ -244,7 +249,8 @@ def build(tree, path, digest, output, *, frozen=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith('UNIXNU_')}
         env.update(UNIXNU_XNU_ARCH='arm64e', UNIXNU_IOS_VERSION='27.0')
         subprocess.run(['python3', '-B', board / 'package/build-iceland-source-storage.py',
-                        '--device', board, '--tree', trial], env=env, check=True, timeout=240, cwd=root)
+                        '--device', board, '--tree', trial], env=env, check=True, timeout=240, cwd=root,
+                       stdout=subprocess.PIPE if volatile_trial else None)
         dest = trial / 'build/iceland-source-storage'
         unit = dest / 'IcelandSourceStorage.o'
         archive = dest / 'libIcelandSourceStorage.a'
@@ -254,6 +260,8 @@ def build(tree, path, digest, output, *, frozen=None):
         else:
             for path in (unit, archive):
                 trial_build.check_pins(path.read_bytes(), raw, frozen)
+        require((b'OPD2513 volatile APFS trial' in archive.read_bytes()) == volatile_trial,
+                'mixed volatile and read-only storage profiles')
         os.link(archive, output)
     return hashlib.sha256(output.read_bytes()).hexdigest()
 
