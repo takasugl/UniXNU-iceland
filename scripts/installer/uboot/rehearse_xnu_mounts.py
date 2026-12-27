@@ -5,7 +5,7 @@ Run on the local Mac with the original generated tree. Partially link root
 authentication, owner mounts and publication of the owner manifest. Supplying
 a private map and its independent digest also pairs those units with the
 local read-only storage audit. Never produces a linked kernel. The caller
-supplies trusted XNU headers and Xcode. Pin all three sources and recipes.
+supplies trusted XNU headers and Xcode. Pin all four sources and recipes.
 Reference for Preboot and dyld: yzddmr6/onepluspad-2pro-macos v0.16.0.
 The original XNU licence remains applicable to the private transformed copy.
 
@@ -26,6 +26,7 @@ import tempfile
 import uuid
 
 import build_volume_audit as audit
+import frozen_vfs as vfs
 
 
 XNU = Path('.cache/xnu-work')
@@ -36,7 +37,8 @@ OBJ = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT')
 IOOBJ = OBJ.parents[1] / 'iokit/DEVELOPMENT'
 OWNER = Path('build/xnu/owner-data-volume.h')
 RECIPE = OBJ / 'kern_exec.o.json'
-RECIPES = {EXEC: RECIPE, ROOT: OBJ / 'bsd_init.o.json', MANIFEST: IOOBJ / 'IOKitBSDInit.cpo.json'}
+RECIPES = {EXEC: RECIPE, ROOT: OBJ / 'bsd_init.o.json', MANIFEST: IOOBJ / 'IOKitBSDInit.cpo.json',
+           vfs.VFS: vfs.RECIPE}
 BIN = Path('/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin')
 PINS = {
     EXEC: '17d8b1ef76d66e06f41be5fab80491e0ff0e1b5c978de9527bf144cdaab6ef5e',
@@ -48,7 +50,8 @@ PINS = {
     RECIPES[MANIFEST]: '325c890573637892b61b88636c848dfe8794d4422dad470a11483d93fa22651d',
     IOOBJ / 'meta_features.h': 'd157200a4e0481e11d6b148a049da72ade3206a14c6b77e0c69661c78f2c00b8',
     XNU / 'bsd/vm/vm_unix.c': '0a9425b5a1a61140fef995c63dad014ffa351dfef3a06aa22adbbab6c72e2963',
-    XNU / 'bsd/vfs/vfs_syscalls.c': '611c791a79152582812da21380c9b885d4a94f33fd4ecf4ab789b2284f14b21b',
+    vfs.VFS: vfs.VFS_PIN,
+    vfs.RECIPE: vfs.RECIPE_PIN,
     MANIFEST: '5cc55d800c6e141e1f2cf7ed060f4c51b780d79460091c8ae64e68e5a64510fd',
 }
 REQUIRED = ('iceland_verified_apfs_role', 'iceland_observed_apfs_role', 'native_verified_block_volume_device',
@@ -481,6 +484,8 @@ def _compile(tree, inputs, work, unified):
             data = transform(data).encode()
         elif unified and source == ROOT:
             data = _root_source(data)
+        elif unified and source == vfs.VFS:
+            data = vfs.transform(data)
         # IOKitBSDInit.cpp is always the unmodified owner publisher.
         (work / source.name).write_bytes(data)
         args = _arguments(tree, inputs[recipe], work, unified, source)
@@ -492,6 +497,8 @@ def _compile(tree, inputs, work, unified):
             _check_symbols(_symbols(work, recipe.stem), ROOT_CALLS + (ROOT_GUARD if unified else ()), ROOT_DEFS)
         elif source == MANIFEST:
             _check_symbols(_symbols(work, recipe.stem), MANIFEST_CALLS, MANIFEST_DEFS)
+        elif unified and source == vfs.VFS:
+            _check_symbols(_symbols(work, recipe.stem), vfs.CALLS)
         elif unified:
             _check_symbols(_symbols(work, recipe.stem), REQUIRED, ROOT_GUARD)
         # Keep warnings separated by unit. Ignore line-number shifts only.
@@ -531,6 +538,17 @@ def _pair(tree, work, mapping, pin):
     check_pair(_symbols(trial, 'pair.o'))
 
 
+def compile_chain(tree, work):
+    inputs = {key: _input(tree, key) for key in PINS}
+    original = _compile(tree, inputs, work / 'original', False)
+    trial = _compile(tree, inputs, work / 'trial', True)
+    _require(original == trial, 'different compiler diagnostics from plus37')
+    _link(work / 'trial', 'chain.o', *(recipe.stem for recipe in RECIPES.values()))
+    check_chain(_symbols(work / 'trial', 'chain.o'))
+    _require(inputs == {key: _input(tree, key) for key in PINS}, 'build inputs changed')
+    return len(original)
+
+
 def rehearse(tree, *, mapping=None, pin=None):
     _require((mapping is None) == (pin is None), 'supply both mapping and independent pin')
     tree = Path(tree).resolve(strict=True)
@@ -540,18 +558,14 @@ def rehearse(tree, *, mapping=None, pin=None):
              'use TMPDIR outside the source tree and Git')
     with tempfile.TemporaryDirectory(prefix='ice-xnu-mounts-', dir=root) as tmp:
         work = Path(tmp).resolve()
-        original = _compile(tree, inputs, work / 'original', False)
-        trial = _compile(tree, inputs, work / 'trial', True)
-        _require(original == trial, 'different compiler diagnostics from plus37')
-        _link(work / 'trial', 'chain.o', *(recipe.stem for recipe in RECIPES.values()))
-        check_chain(_symbols(work / 'trial', 'chain.o'))
+        warnings = compile_chain(tree, work)
         if mapping is not None:
             _pair(tree, work, mapping, pin)
     _require(inputs == {key: _input(tree, key) for key in PINS}, 'build inputs changed')
     return dict(arm64e_compiled=True, translation_units=[source.name for source in RECIPES],
                 xnu_partial_linked=True, storage_pair_linked=mapping is not None,
                 linked=False, boot_authorized=False, device_tested=False,
-                required_provider=REQUIRED[0], baseline_warnings=len(original), new_warnings=0)
+                required_provider=REQUIRED[0], baseline_warnings=warnings, new_warnings=0)
 
 
 if __name__ == '__main__':

@@ -23,7 +23,7 @@ class GuardTests(unittest.TestCase):
                       mounts.GATES)
         self.assertNotIn('ICE_PREBOOT_ROLE', mounts.ROOT_CHECK)
 
-    def test_three_units_require_real_manifest_and_original_auth(self):
+    def test_four_units_require_real_manifest_and_original_auth(self):
         self.assertIn('native_owner_publish_boot_manifest', mounts.PAIRED)
         self.assertNotIn('native_owner_publish_boot_manifest', mounts.UNRESOLVED)
         self.assertIn('iceland_verified_apfs_role', mounts.UNRESOLVED)
@@ -241,7 +241,8 @@ class Plus37Trial(unittest.TestCase):
         before = [hashlib.sha256(obj.read_bytes()).digest() for obj in objects]
         result = mounts.rehearse(self.tree)
         self.assertEqual(before, [hashlib.sha256(obj.read_bytes()).digest() for obj in objects])
-        self.assertEqual(result['translation_units'], ['kern_exec.c', 'bsd_init.c', 'IOKitBSDInit.cpp'])
+        self.assertEqual(result['translation_units'],
+                         ['kern_exec.c', 'bsd_init.c', 'IOKitBSDInit.cpp', 'vfs_syscalls.c'])
         self.assertTrue(result['xnu_partial_linked'])
         self.assertTrue(result['arm64e_compiled'])
         self.assertEqual(result['new_warnings'], 0)

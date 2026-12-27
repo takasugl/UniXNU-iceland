@@ -138,8 +138,34 @@ python3 -B uboot/rehearse_signed_boot.py --tree "$TREE" --reference "$ERHAI" \
 - `rehearse_signed_boot.py` 固定已打开的只读输入，独立遍历系统卷、Preboot 分配与空闲空间，执行四卷检查。随后将已经验签的同一份范围表用于只读试编。验证前后分别核对主容器头和输入身份。输出只含检查状态。
 - `rehearse_xnu_mounts.py` 对照试编根认证、挂载和启动清单发布代码。保留系统原有认证及拒绝路径。所有者授权还要求实际根设备匹配选定设备，并重新核对只读 System 的文件系统类型、卷 UUID 与角色。原始清单发布者必须在部分链接中提供唯一定义。未完成的角色认证不得以观测接口、弱符号或固定返回值替代。
 
+## rc13b 如何验证只读快照
+
+默认的 `rehearse_xnu_mounts.py` 和 `rehearse_signed_boot.py` 只做部分链接，刻意保留 `iceland_verified_apfs_role` 这个强依赖。用默认路径做最终链接应当失败。显式指定下面的两份签名才能试编提供角色认证的只读驱动。
+
+1. 在隔离副本上用 `frozen_store.build` 生成 `ICESTR01`。参数依次为存储副本路径、已验签范围表的 SHA-384 原始值、代次、容器 UUID 和精确事务号。由可信来源分别签署范围表和物理索引。不要用盘内的值代替独立记录。
+2. 以 4 KiB 为一页，每 32 页核对一次。索引覆盖页号 0 到 78383448，包含盘头、位图、内层 GPT 和容器。缺省区域只能读到零。最后一段按实际长度核对，不读取维护余量。驱动校验完整分段后才返回请求的数据。
+3. 用 DarwinBoot 自带的 `RamdiskLayout` 验证传输格式。保持打包状态时，唯一的区段承载内层空种子和两份校验表。驱动在释放引导内存前复制并核对表，只有 32 字节内层种子进入稀疏盘导入器。未开启 KeepPacked 的引导不能使用这条链。
+4. 四卷必须来自同一个已核验的存储设备。首次发现可以等待。绑定后设备消失、读取校验失败、停止或收到写请求，均撤销本次授权。只有明确验证 System 角色后才能提供不可变卷的清单摘要。受保护文件打开前和取得文件节点后均复查当前根挂载，保留原始拒绝和关闭路径。
+
+从 `scripts/installer` 执行。需要配套的 UniXNU 源码和本机已有的加密库。以下命令只操作隔离副本。
+
+```sh
+for name in frozen_store frozen_reader frozen_session frozen_driver frozen_audit frozen_boot frozen_vfs link_frozen_kernel
+do
+    ICE_PLUS37_TREE="$TREE" python3 -B "uboot/test_$name.py" || exit 1
+done
+python3 -B uboot/rehearse_frozen_boot.py --tree "$TREE" --reference "$ERHAI" \
+  --installed "$CLONE" --mapping "$MAP" --manifest "$ENVELOPE" \
+  --index "$INDEX" --index-manifest "$INDEX_ENVELOPE" \
+  --anchor "$PUBLIC_ANCHOR" --anchor-sha256 "$ANCHOR_SHA256" \
+  --generation "$GENERATION" --container "$CONTAINER_UUID" --xid "$EXACT_XID" \
+  --kernel-sha256 "$BASE_KERNEL" --objects-sha256 "$BASE_OBJECTS" --libraries-sha256 "$BASE_LIBRARIES"
+```
+
+最后三个参数需由可信的原版构建记录一起提供。内核使用原版 SHA-256，另两项按链接顺序串接各文件的 SHA-256 原始值后再计算 SHA-256。对象清单含末尾四项，库清单含 firehose。程序先逐字节复现原版，再替换四个 XNU 单元和只读存储库，拒绝新增警告、未解析依赖或错误的符号提供者。省略最后三个参数只做部分链接。命令结束后清理临时结果。扩展预链接使用另备的本地配套材料单独核验。
+
 ## 启动仍待接通
 
-`rehearse_xnu_mounts.py` 会对照编译原版与调整后的 XNU 挂载代码。新代码要求只读 System 和 Preboot、可写 Data 和 VM，挂载后回查卷身份、系统缓存、Safari 路径和目录映射。即使 `storage_pair_linked` 为真，完整内核链接、启动授权和实机验证仍未完成。旧根卷和清单认证仅识别 IcelandUfsWindow。新布局还需要可信的逐机映射来源、真正的根卷和 Preboot 认证、强制依赖的 `iceland_verified_apfs_role` 和覆盖整个挂载期的共享元数据保护。四卷归属检查不能单独授予挂载许可。
+试验使用固定事务号及临时测试凭据，无法接受挂载期间的合法写入。XNU 要求 Data 与 VM 可写，故只读候选不能用于启动桌面或安装。设备上的可信来源、跨重启防回退、共享元数据和缓存的持续保护、断电恢复及实际挂载均需另行验证。保持 `boot_authorized=false` 和 `device_tested=false`。
 
 `uboot/system-disk.patch` 仅应用于固定基线的临时构建副本。配合 `IcelandSystemDisk.h` 和 `iceland-system-ufs.patch` 测试单个 NativeRamBlock 的 UFS 边界和位图重开。禁止与旧版独立 Data 补丁叠加。旧版 XNU 仍按三个只读窗口核对根卷和缓存，使用不同的挂载路径。新盘必须把系统卷、Preboot、设备身份、共享元数据和可信内容绑定，并在整个使用期间执行写保护。不能用固定 UUID、占位摘要或无条件放行代替核验。实际系统启动之前，仍须验证根卷认证、缓存加载、Data 挂载、新版引导配对、备份恢复和机身回退。

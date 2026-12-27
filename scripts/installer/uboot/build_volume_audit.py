@@ -221,7 +221,7 @@ def stage(root, raw, pin):
     return board
 
 
-def build(tree, path, digest, output):
+def build(tree, path, digest, output, *, frozen=None):
     raw = read_map(path, digest)
     parent = output.parent.resolve(strict=True)
     require(output.name not in ('', '.', '..', '.git') and not os.path.lexists(output)
@@ -231,6 +231,9 @@ def build(tree, path, digest, output):
     with tempfile.TemporaryDirectory(dir=parent) as folder:
         root = Path(folder)
         board = stage(root, raw, digest)
+        if frozen is not None:
+            import rehearse_frozen_boot as trial_build
+            trial_build.prepare(board / 'package', raw, frozen)
         trial = root / 'trial'
         for name in ('refer', 'drivers', 'scripts', '.cache'):
             target = (tree / name).resolve(strict=True)
@@ -246,7 +249,11 @@ def build(tree, path, digest, output):
         unit = dest / 'IcelandSourceStorage.o'
         archive = dest / 'libIcelandSourceStorage.a'
         check_symbols(subprocess.check_output(['xcrun', 'nm', '-j', archive], text=True))
-        require(raw in unit.read_bytes() and raw in archive.read_bytes(), 'map not in compiled archive')
+        if frozen is None:
+            require(raw in unit.read_bytes() and raw in archive.read_bytes(), 'map not in compiled archive')
+        else:
+            for path in (unit, archive):
+                trial_build.check_pins(path.read_bytes(), raw, frozen)
         os.link(archive, output)
     return hashlib.sha256(output.read_bytes()).hexdigest()
 

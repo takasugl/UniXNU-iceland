@@ -189,8 +189,10 @@ struct Pass {
 // all inputs and require identical identities. This is a momentary observation:
 // the caller must independently guard revocation, provider lifetime and storage
 // checkpoint changes. Never cache this result as permission to access a volume.
-inline bool scan(uint64_t expectedProvider, const iceland_volume::Snapshot &wanted, Media (&out)[4]) {
+inline bool scan(uint64_t expectedProvider, const iceland_volume::Snapshot &wanted, Media (&out)[4],
+                 char (*names)[58] = nullptr) {
     for (auto &item : out) item = {};
+    if (names) memset(names, 0, 4*sizeof(*names));
     if (!expectedProvider || iceland_volume::checkpoint::empty(wanted.container, 16)) return false;
     const auto generation = IORegistryEntry::getGenerationCount();
     observed::Pass a, b;
@@ -202,7 +204,10 @@ inline bool scan(uint64_t expectedProvider, const iceland_volume::Snapshot &want
             a.media[i].provider != b.media[i].provider || strcmp(a.names[i], b.names[i]) ||
             memcmp(a.media[i].uuid, b.media[i].uuid, 16)) return false;
     if (generation != IORegistryEntry::getGenerationCount()) return false;
-    for (unsigned i = 0; i < 4; ++i) out[i] = b.media[i];
+    for (unsigned i = 0; i < 4; ++i) {
+        out[i] = b.media[i];
+        if (names) memcpy(names[i], b.names[i], sizeof(*names));
+    }
     return true;
 }
 } // namespace iceland_media
