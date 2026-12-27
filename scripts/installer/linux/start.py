@@ -317,6 +317,8 @@ def describe(files, *, resident, legacy=False):
         "opt/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py",
         *(f"opt/iceland/iceland_{name}.py" for name in COMMON_MODULES),
     }
+    if b"import iceland_clock" in regular.get("opt/iceland/tablet.py", b""):
+        required.add("opt/iceland/iceland_clock.py")
     extended = {f"opt/iceland/iceland_{name}.py" for name in INSTALL_MODULES}
     if ONLINE in entries:
         require(first and regular.get(ONLINE) == b"OPD2513-online-v1", "online tools require first install")

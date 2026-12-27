@@ -68,12 +68,13 @@ class DiagnosticTests(unittest.TestCase):
         self.power = self.stub(diag.center, "battery_percent", 73)
         self.wireless = self.stub(diag.health, "wireless", WIFI)
         self.status = self.stub(diag.wifi, "status", self.app.ip)
+        self.link = self.stub(diag.wifi, "connected_band", "5 GHz")
         self.scan = self.stub(
             diag.wifi,
             "scan",
             [
-                {"ssid": PRIVATE, "security": diag.wifi.WPA2, "signal": -43},
-                {"ssid": PRIVATE, "security": "Open", "signal": -64},
+                {"ssid": PRIVATE, "security": diag.wifi.WPA2, "signal": -43, "freqs": (5180, 5745)},
+                {"ssid": PRIVATE, "security": "Open", "signal": -64, "freqs": (2437,)},
             ],
         )
         self.provision = self.stub(diag.center, "provision_files", (PRIVATE, b"", b""))
@@ -167,6 +168,7 @@ class DiagnosticTests(unittest.TestCase):
                 "busy": False,
                 "ready": False,
                 "ram_copy": True,
+                "clock_synced": False,
                 "slot_b": True,
                 "rows": ["ok", "run", "wait", "unknown"],
                 "events": [],
@@ -179,6 +181,8 @@ class DiagnosticTests(unittest.TestCase):
         self.assertFalse(self.app.recheck.is_set())
 
     def test_status_events_are_bounded_and_allowlisted(self):
+        self.app.clock_synced = True
+        self.assertTrue(self.ask("status")["clock_synced"])
         self.app.history = ("probe-ok",) * 17 + (PRIVATE, "join-failed", "space-occupied", self.app.ip, {})
         self.assertEqual(self.ask("status")["events"], ["probe-ok"] * 7 + ["join-failed", "space-occupied"])
 
@@ -221,7 +225,13 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(self.ask("space"), {"error": "diagnostic-failed"})
 
     def test_e2e_scan_and_package_verification_never_authorize(self):
-        self.assertEqual(self.ask("scan"), {"found": 2, "wpa2": 1, "connected": True, "wifi": WIFI})
+        result = self.ask("scan")
+        self.assertEqual(result, {"found": 2, "wpa2": 1, "connected": True, "wifi": WIFI,
+                                  "by_band": {"2.4 GHz": 1, "5 GHz": 1, "6 GHz": 0, "unknown": 0},
+                                  "connected_band": "5 GHz"})
+        self.assertNotIn("5180", repr(result))
+        self.link.return_value = PRIVATE
+        self.assertEqual(self.ask("scan")["connected_band"], "")
         self.scan.side_effect = diag.wifi.WifiError(PRIVATE)
         self.assertEqual(self.ask("scan"), {"error": "scan-unavailable", "wifi": WIFI})
         self.assertEqual(self.ask("verify"), {"provision": True, "offline": 37})

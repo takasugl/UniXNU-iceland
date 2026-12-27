@@ -16,6 +16,7 @@ import time
 
 from PIL import Image, ImageDraw, ImageFont
 import iceland_center as center
+import iceland_clock as clock
 import iceland_health as health
 import iceland_install_ui as first
 import iceland_update as up
@@ -51,6 +52,20 @@ CHINA = timezone(timedelta(hours=8))
 
 def local_now():
     return datetime.now(CHINA)
+
+
+def sync_network_clock():
+    """Only the join worker in the RAM wizard calls this. Never touch the RTC."""
+    try:
+        if os.geteuid() or center.probe._identity()["boot_environment"] != "uboot-ram":
+            return False
+        timestamp = clock.network_time()
+        if timestamp is None:
+            return False
+        time.clock_settime(time.CLOCK_REALTIME, timestamp)
+        return True
+    except (ValueError, OSError, OverflowError, RuntimeError):
+        return False
 
 
 def local_timestamp(digits):
@@ -138,6 +153,9 @@ class App:
         self.busy = self.confirm = self.network = self.snapshot = self.package = None
         self.model = {}
         self.ssid = ""
+        self.freqs = ()
+        self.link_band = ""
+        self.clock_synced = False
         self.ip = ""
         self.secret = ""
         self.account = {}
@@ -230,9 +248,10 @@ class App:
             self.text(
                 100, 154, self.displayed_usb_state, 23, OK if "就绪" in self.displayed_usb_state else MUTED
             )
-        for i, caption in enumerate(
-            ("检查", "联网", "账户" if self.choice == "direct" else "安装" if self.model.get("fresh") else "选择", "确认", "完成")
-        ):
+        fresh = self.model.get("fresh")
+        third = "方案" if fresh and not self.operator else (
+            "账户" if self.choice == "direct" else "安装" if fresh else "选择")
+        for i, caption in enumerate(("检查", "联网", third, "确认", "完成")):
             x = 556 + i * 130
             c = ACCENT if self.page == i else OK if self.page > i else "#8192ad"
             self.rect((x, 66, x + 64, 74), c if i <= self.page else "#dbe3ee", 4)
@@ -405,10 +424,13 @@ class App:
         wrong_time = not 2026 <= now.year <= 2099
         self.title(
             "连接 Wi-Fi",
-            "连接后，平板将自行获取系统和驱动。请保持供电。"
-            if self.model.get("fresh") and (self.preview or (self.operator and first.online.available())) and not (
-                self.model.get("resume") and not self.model.get("local_resume"))
-            else "可以联网获取驱动，也可以直接使用安装 U 盘。"
+            "上次安装使用了外接安装盘，请继续使用原盘。"
+            if self.model.get("resume") and not self.model.get("local_resume")
+            else "连接后自动校时，可预览联网安装方案。本次不会下载系统或写入机身。"
+            if self.model.get("fresh") and not self.operator
+            else "连接后自动校时，从网上获取系统和驱动。请保持供电。"
+            if self.model.get("fresh") and first.online.available()
+            else "连接后自动校时。联网安装需要完整版启动助手。"
             if self.model.get("fresh")
             else "连接后可以检查更新。也可以跳过，使用本地已验证的版本。"
             if self.package
@@ -417,7 +439,7 @@ class App:
         self.text(
             324,
             400,
-            "已连接   " + self.ip if self.ip else "附近的网络",
+            "已连接  " + (self.link_band or self.ip) if self.ip else "附近的网络",
             26,
             OK if self.ip else INK,
             bold=True,
@@ -426,7 +448,8 @@ class App:
         if self.ip:
             self.button(
                 (720, 355, 1105, 439),
-                "时间异常，请校时" if wrong_time else now.strftime("%Y-%m-%d  %H:%M  校时"),
+                "时间异常，请校时" if wrong_time else now.strftime("%m-%d  %H:%M") +
+                ("  已自动校时" if self.clock_synced else "  手动校时"),
                 "clock",
                 enabled=not self.busy,
             )
@@ -435,7 +458,8 @@ class App:
             self.option(
                 467 + n * 135,
                 net["ssid"],
-                str(net["signal"]) + " dBm" if enabled else "仅支持 WPA2 个人版",
+                "   ·   ".join(filter(None, (wifi.band(net),
+                    str(net["signal"]) + " dBm" if enabled else "仅支持 WPA2 个人版"))),
                 "net" + str(self.offset + n),
                 enabled,
             )
@@ -453,9 +477,7 @@ class App:
                 848,
                 672,
                 "请检查路由器，再点「重新扫描」。" if not self.ip else
-                "当前开发版缺少联网安装工具，请使用安装 U 盘。" if self.model.get("fresh") and self.operator
-                and not self.preview and not first.online.available() and not self.model.get("local_resume")
-                else "已获取网络地址。",
+                "已获取网络地址。",
                 26,
                 MUTED,
                 "mm",
@@ -680,7 +702,11 @@ class App:
 
     def keyboard(self):
         self.rect((250, 157, 1446, 1035))
-        self.text(310, 229, first.FIELDS.get(self.editing, self.ssid), 34, bold=True, limit=1030)
+        radio = wifi.band({"freqs": self.freqs})
+        title = first.FIELDS.get(self.editing, self.ssid)
+        self.text(310, 229, title, 34, bold=True, limit=795 if radio else 1030)
+        if radio:
+            self.text(1382, 229, radio, 27, ACCENT, "rm", bold=True)
         self.rect((306, 283, 1382, 378), "#f3f6fb", 16)
         value = self.secret if self.editing == "name" else "•" * len(self.secret)
         hint = "最多 32 位，小写字母开头，可用数字、下划线和短横线" if self.editing == "name" else (
@@ -778,6 +804,7 @@ class App:
         self.hold = 0
         if cmd == "dismiss":
             self.ssid = self.secret = ""
+            self.freqs = ()
             self.editing = None
             self.clock_input = None
             self.confirm = None
@@ -801,10 +828,10 @@ class App:
                     and center.probe._identity()["boot_environment"] == "uboot-ram",
                     "无法确认启动环境",
                 )
-                # The RTC may boot in 1970. No hwclock, persistent clock write
-                # or network time source. Leave TLS verification unchanged.
+                # Leave the RTC and HTTPS verification unchanged.
                 time.clock_settime(time.CLOCK_REALTIME, timestamp)
-                self.message = "时间已更新，现在可以检查更新。"
+                self.clock_synced = False
+                self.message = "已手动校时。"
             except (ValueError, OSError, OverflowError):
                 self.failure = True
                 self.message = "无法校时，仍可离线继续。"
@@ -815,6 +842,11 @@ class App:
                 self.page = WIFI
                 if not self.ip:
                     self.start("scan")
+        elif cmd == "preview-online":
+            first.clear(self)
+            self.network = self.package = None
+            self.page = REVIEW
+            self.choice = "direct"
         elif cmd == "continue-online":
             first.clear(self)
             self.network = self.package = None
@@ -845,7 +877,10 @@ class App:
             if self.model.get("fresh"):
                 first.clear(self)
                 self.package = None
-            self.page = {WIFI: HOME, VERSIONS: WIFI, REVIEW: VERSIONS}[self.page]
+            if self.page == REVIEW and self.choice == "direct" and not self.writable():
+                self.page = WIFI
+            else:
+                self.page = {WIFI: HOME, VERSIONS: WIFI, REVIEW: VERSIONS}[self.page]
         elif cmd.startswith("pick-"):
             self.choice = cmd[5:]
         elif cmd == "review":
@@ -859,7 +894,9 @@ class App:
         elif cmd in ("next", "prev"):
             self.offset += 3 if cmd == "next" else -3
         elif cmd.startswith("net"):
-            self.ssid = self.networks[int(cmd[3:])]["ssid"]
+            net = self.networks[int(cmd[3:])]
+            self.ssid = net["ssid"]
+            self.freqs = net.get("freqs", ())
             self.secret = ""
             self.shift = False
         elif cmd == "shift":
@@ -900,8 +937,9 @@ class App:
     def start(self, cmd):
         if self.busy:
             return
-        ssid, password = self.ssid, self.secret
+        args = (cmd, self.ssid, self.secret, self.freqs)
         self.ssid = self.secret = ""
+        self.freqs = ()
         self.dirty = True
         if self.preview:
             self.message = "离线演示，未执行操作。"
@@ -925,15 +963,16 @@ class App:
         if cmd == "check":
             self.network = None
         if cmd == "join":
-            self.ip = ""
+            self.ip = self.link_band = ""
+            self.clock_synced = False
         if cmd == "external":
             self.snapshot = None
         self.busy = BUSY.get(cmd, "正在处理，请勿断电或移除设备…")
-        threading.Thread(target=self.execute, args=(cmd, ssid, password), daemon=True).start()
+        threading.Thread(target=self.execute, args=args, daemon=True).start()
 
-    def execute(self, cmd, ssid, password):
+    def execute(self, cmd, ssid, password, freqs=()):
         try:
-            message, changes = self.work(cmd, ssid, password)
+            message, changes = self.work(cmd, ssid, password, freqs)
             self.results.put((False, message, changes))
         except Exception as exc:
             # Never expose subprocess output, argument lists, SSIDs or credentials.
@@ -1152,7 +1191,7 @@ class App:
         changes.update(rows=rows, model=m, checked=True)
         return "", changes
 
-    def work(self, cmd, ssid="", password=""):
+    def work(self, cmd, ssid="", password="", freqs=()):
         if self.preview or (cmd in WRITES | {"external"} and not (self.writable() and self.checked)):
             raise ValueError("当前模式不允许该操作")
         if cmd == "probe":
@@ -1238,11 +1277,15 @@ class App:
                 model=m, package=None, network=None
             )
         if cmd == "scan":
-            return "已更新附近网络列表。", dict(networks=wifi.scan(), ip=wifi.status(), offset=0)
+            networks, ip = wifi.scan(), wifi.status()
+            return "已更新附近网络列表。", dict(networks=networks, ip=ip, offset=0,
+                                              link_band=wifi.connected_band() if ip else "")
         if cmd == "join":
-            return "无线网络已连接，仅本次启动有效。", dict(
-                ip=wifi.connect(ssid, password, wifi.WPA2), page=WIFI
-            )
+            ip = wifi.connect(ssid, password, wifi.WPA2, freqs=freqs)
+            self.results.put((None, "已连接，正在自动校时…", {}))
+            synced = self.checked and sync_network_clock()
+            message = "已连接，时间已同步。" if synced else "已连接，自动校时未完成。可点上方时间手动校时。"
+            return message, dict(ip=ip, page=WIFI, link_band=wifi.connected_band(), clock_synced=synced)
         if cmd == "reboot":
             identity = center.probe._identity()
             center.require(

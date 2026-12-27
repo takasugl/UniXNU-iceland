@@ -65,6 +65,7 @@ def report(app, number):
             busy=bool(app.busy),
             ready=bool(app.checked),
             ram_copy=bool(app.ram_backup),
+            clock_synced=getattr(app, "clock_synced", False) is True,
             slot_b=app.model.get("slot") == "b",
             rows=[state if state in STATES else "unknown" for _, state, _ in app.rows[:4]],
             events=[
@@ -90,10 +91,17 @@ def report(app, number):
             nets = wifi.scan()
         except wifi.WifiError:
             return dict(error="scan-unavailable", wifi=health.wireless())
+        connected = bool(wifi.status())
+        radio = wifi.connected_band() if connected else ''
+        counts = dict.fromkeys((*wifi.BANDS, "unknown"), 0)
+        for net in nets:
+            counts[wifi.band(net) or "unknown"] += 1
         return dict(
+            by_band=counts,
+            connected_band=radio if radio in wifi.BANDS else "",
             found=len(nets),
             wpa2=sum(n["security"] == wifi.WPA2 for n in nets),
-            connected=bool(wifi.status()),
+            connected=connected,
             wifi=health.wireless(),
         )
     if number == 4:

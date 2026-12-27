@@ -356,7 +356,7 @@ def scripts(root, args):
                 (dest / name).write_bytes(data)
                 (dest / name).chmod(0o600)
     for name in ('tablet', 'iceland_layout', 'iceland_probe', 'iceland_backup', 'iceland_center',
-                 'iceland_screen', 'iceland_update', 'iceland_usb', 'iceland_wifi',
+                 'iceland_screen', 'iceland_update', 'iceland_usb', 'iceland_wifi', 'iceland_clock',
                  'iceland_diag', 'iceland_health', 'iceland_ncm', *INSTALL_MODULES):
         script = HERE.parent / (name + '.py')
         install(script, root / 'opt/iceland' / script.name)

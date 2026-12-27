@@ -15,6 +15,7 @@ import iceland_center
 import iceland_update
 import iceland_screen
 import iceland_wifi
+import iceland_clock
 import iceland_diag
 assert not (iceland_diag.PUBLIC.exists() and iceland_diag.OPERATOR.exists())
 assert hasattr(socket, 'SO_BINDTODEVICE') and socket.has_ipv6

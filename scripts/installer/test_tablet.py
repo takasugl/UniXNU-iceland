@@ -54,6 +54,9 @@ class InterfaceTests(unittest.TestCase):
         self.now = self.mock(ui, "local_now", ui.datetime(2026, 12, 26, tzinfo=ui.CHINA))
         self.charge = self.mock(ui.center, "battery_percent", 82)
         self.status = self.mock(ui.wifi, "status", "")
+        self.link = self.mock(ui.wifi, "connected_band", "")
+        self.real_sync = ui.sync_network_clock
+        self.sync_time = self.mock(ui, "sync_network_clock", False)
         self.scan = self.mock(ui.wifi, "scan", [])
         self.connect = self.mock(ui.wifi, "connect", "192.0.2.7")
         self.check = self.mock(ui.up, "check", {"status": "unpublished"})
@@ -454,7 +457,7 @@ class InterfaceTests(unittest.TestCase):
         a.tap(*accept, held=2, origin=accept)
         a.tap(*accept, held=2, origin=accept)
         self.drain()
-        worker.assert_called_once_with("reboot", "", "")
+        worker.assert_called_once_with("reboot", "", "", ())
         self.assertIsNone(a.confirm)
         self.assert_no_writes()
 
@@ -479,6 +482,22 @@ class InterfaceTests(unittest.TestCase):
         self.route("net3", "typea", "dismiss")
         self.assertEqual((a.secret, a.ssid), ("", ""))
 
+    def test_same_ssid_select_and_cancel_band(self):
+        a = self.mock_mode(operator=False)
+        self.scan.return_value = [dict(ssid="Example", security=ui.wifi.WPA2, signal=-40, freqs=f)
+                                  for f in [(2412,), (5180, 5745)]]
+        self.route("advance")
+        with patch.object(a, "option", wraps=a.option) as option:
+            self.visible()
+            self.assertIn("2.4 GHz", option.call_args_list[0].args[2])
+            self.assertIn("5 GHz", option.call_args_list[1].args[2])
+        self.route("net0", "dismiss", "net1")
+        self.link.return_value = "5 GHz"
+        self.route(*("type" + c for c in "password"), "join")
+        self.connect.assert_called_once_with("Example", "password", ui.wifi.WPA2, freqs=(5180, 5745))
+        self.assertEqual(a.link_band, "5 GHz")
+        self.assertEqual((a.ssid, a.secret, a.freqs), ("", "", ()))
+
     def test_no_raw_credential_error(self):
         a = self.mock_mode(operator=False)
         self.scan.return_value = [{"ssid": "Mock network", "signal": -42, "security": ui.wifi.WPA2}]
@@ -487,6 +506,44 @@ class InterfaceTests(unittest.TestCase):
         self.assertTrue(a.failure)
         self.assertNotIn("secret", a.message)
         self.assertEqual((a.secret, a.ssid, a.ip), ("", "", ""))
+
+    def test_stock_readonly_join_previews_online_without_media_or_credentials(self):
+        a = self.mock_mode(operator=False, model=dict(self.base, fresh=True, resume=False))
+        self.scan.return_value = [dict(ssid="Example", security=ui.wifi.WPA2, signal=-40, freqs=(5180,))]
+        self.sync_time.return_value = True
+        self.route("advance")
+        self.sync_time.assert_not_called()
+        self.assertNotIn("preview-online", self.visible())
+        self.route("net0", *("type" + c for c in "password"), "join")
+        self.sync_time.assert_called_once_with()
+        self.assertTrue(a.clock_synced)
+        self.assertNotIn("continue-online", self.visible())
+        self.route("preview-online")
+        self.assertEqual((a.page, a.choice), (ui.REVIEW, "direct"))
+        self.assertFalse(a.package or a.account or a.erasure)
+        self.assertNotIn("first", self.visible())
+        self.assertNotIn("verify-direct", self.visible())
+        self.route("back")
+        self.assertEqual(a.page, ui.WIFI)
+        self.route("preview-online", "finish")
+        self.assertEqual(a.page, ui.DONE)
+        self.assert_no_writes()
+
+    def test_automatic_clock_only_changes_ram_session_on_good_sample(self):
+        with (patch.object(ui.os, "geteuid", return_value=0),
+              patch.object(ui.center.probe, "_identity", return_value={"boot_environment": "other-linux"}) as identity,
+              patch.object(ui.time, "clock_settime", create=True) as setter,
+              patch.object(ui.clock, "network_time", return_value=None) as sample):
+            self.assertFalse(self.real_sync())
+            sample.assert_not_called()
+            identity.return_value = {"boot_environment": "uboot-ram"}
+            self.assertFalse(self.real_sync())
+            setter.assert_not_called()
+            sample.return_value = 1800000000.5
+            self.assertTrue(self.real_sync())
+            setter.assert_called_once_with(ui.time.CLOCK_REALTIME, sample.return_value)
+            setter.side_effect = PermissionError
+            self.assertFalse(self.real_sync())
 
     def test_wrong_clock_requires_explicit_correction_before_https(self):
         a = self.mock_mode(operator=False)

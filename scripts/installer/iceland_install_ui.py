@@ -19,20 +19,28 @@ def clear(app):
 
 
 def wireless(app, wrong_time):
-    if app.model.get("resume") and not app.model.get("local_resume"):
+    local_resume = app.model.get("local_resume")
+    if app.model.get("resume") and not local_resume:
         app.footer("使用原安装盘", "skip")
-    elif app.ip and (app.preview or (app.operator and online.available())):
-        app.footer("先校时" if wrong_time else "继续", "correct" if wrong_time else "continue-online",
-                   extra="" if app.model.get("local_resume") else "使用 U 盘", extra_key="skip")
-    elif app.model.get("local_resume"):
-        if not app.busy:
-            app.button((296, 968, 569, 1066), "上一步", "back")
-            message = "请使用包含原本机组件的启动助手" if app.ip else "请连接 Wi-Fi 继续上次安装"
-            app.text(848, 1017, message, 28, GRAY, "mm")
+        return
+    if app.busy:
+        return
+    if app.ip:
+        writable = app.writable()
+        if not writable and not local_resume:
+            app.footer("预览安装方案", "preview-online", extra="离线安装", extra_key="skip")
+            return
+        if writable and online.available():
+            app.footer("先校时" if wrong_time else "继续联网安装", "correct" if wrong_time else "continue-online",
+                       extra="" if local_resume else "离线安装", extra_key="skip")
+            return
+    app.button((296, 968, 569, 1066), "上一步", "back")
+    if local_resume:
+        message = "请使用包含原本机组件的启动助手" if app.ip else "请连接 Wi-Fi 继续上次安装"
     else:
-        app.footer("使用安装 U 盘", "skip")
-        if app.ip and app.operator and app.networks and not app.busy and not app.message:
-            app.text(848, 1128, "缺少联网工具或本机组件，仍可使用已制作的安装 U 盘。", 25, GRAY, "mm")
+        message = "联网安装需要完整版启动助手" if app.ip else "请在上方选择 Wi-Fi"
+        app.button((1127, 968, 1400, 1066), "离线安装", "skip")
+    app.text(848, 1017, message, 26, GRAY, "mm", limit=500)
 
 
 def account(app):
@@ -122,6 +130,20 @@ def review(app):
     ready = app.writable() and app.checked and app.package is not None
     direct = app.choice == "direct"
     plan = (app.package or {}).get("layout") or app.model["layout"]
+    if direct and not ready:
+        app.title("预览安装方案", "本次不下载系统、不写入机身，也无需填写账户信息。")
+        app.summary(
+            [
+                ("联网安装", "info", "需要完整版启动助手、Wi-Fi 和至少 50% 电量"),
+                ("下载内容", "info", "从 Apple 和 GitHub 获取系统和驱动，约 14 GB"),
+                ("分配容量", "info", allocation(plan)),
+                ("个人数据", "bad", "正式安装会清空 Android 用户数据，请先另行备份"),
+            ],
+            365,
+        )
+        app.text(848, 854, "正式联网安装时，在平板上创建 macOS 管理员账户，无需 U 盘。", 26, GRAY, "mm")
+        app.footer("完成只读检查", "finish")
+        return
     app.title(
         "确认安装" if ready else "查看安装方案",
         allocation(plan) + "   ·   默认启动 macOS"

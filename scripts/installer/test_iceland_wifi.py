@@ -134,6 +134,33 @@ class WifiTest(unittest.TestCase):
         ])
         wifi._spawn.assert_not_called()
 
+    def test_same_name_per_band_and_security(self):
+        def radio(freq, signal, auth='PSK'):
+            return bss('Example', signal, auth).replace(b'capability:', f'freq: {freq}\n\tcapability:'.encode())
+
+        rows = wifi._parse_scan(radio(2412, -33) + radio('5745.0', -56) + radio(5180, -50) +
+                                radio(5180, -66) + radio(5220, -53, 'SAE'))
+        self.assertEqual([(wifi.band(n), n['signal'], n['security']) for n in rows],
+                         [('2.4 GHz', -33, wifi.WPA2), ('5 GHz', -50, wifi.WPA2),
+                          ('5 GHz', -53, 'WPA3-Personal')])
+        self.assertEqual(rows[1]['freqs'], (5180, 5745))
+        cfg = wifi._config('Example', 'test-only', wifi.WPA2, rows[1]['freqs'])
+        self.assertIn(b'    freq_list=5180 5745\n', cfg)
+        self.assertNotIn(b'2412', cfg.split(b'freq_list=')[1])
+        self.assertNotIn(b'freq_list', wifi._config('Example', 'test-only', wifi.WPA2))
+
+    def test_invalid_selection_fails_before_io(self):
+        for values in [(2412, 5180), (0,), (None,), ('5180\nfoo=1',), (True,), ('5745',), (12345,)]:
+            with self.assertRaises(wifi.WifiError):
+                wifi.connect('Example', 'test-only', wifi.WPA2, freqs=values)
+        wifi._interface.assert_not_called()
+
+    def test_link_only_reports_connected_band(self):
+        wifi._run.side_effect = [b'Connected to (example)\n\tfreq: 5805.0\n',
+                                 b'Connected to (example)\n\tfreq: 2437\n', b'Not connected.\n',
+                                 b'Connected to (example)\n\tSSID: freq: 5805\n']
+        self.assertEqual([wifi.connected_band() for _ in range(4)], ['5 GHz', '2.4 GHz', '', ''])
+
     def test_no_open_legacy_enterprise_or_sae_fallback(self):
         data = (bss('same', -41, '', private=False) + bss('same', -60) +
                 bss('enterprise', -51, 'IEEE 802.1X') + bss('sae', -55, 'SAE') +

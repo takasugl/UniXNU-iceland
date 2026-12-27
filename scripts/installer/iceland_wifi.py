@@ -136,6 +136,40 @@ def _security(lines):
     return 'Open'
 
 
+BANDS = ('2.4 GHz', '5 GHz', '6 GHz')
+
+
+def _band(mhz):
+    if type(mhz) is int:
+        if 2412 <= mhz <= 2484:
+            return BANDS[0]
+        if 4900 <= mhz < 5925:
+            return BANDS[1]
+        if 5925 <= mhz <= 7125:
+            return BANDS[2]
+    return ''
+
+
+def _frequency(raw):
+    match = re.search(rb'(?m)^[ \t]*freq: ([0-9]{4})(?:\.0+)?[ \t]*(?:MHz)?[ \t]*$', raw)
+    return int(match[1]) if match else 0
+
+
+def band(net):
+    return _band(net['freqs'][0]) if net.get('freqs') else ''
+
+
+def connected_band():
+    """Read the associated frequency rather than assuming the selected radio won."""
+    try:
+        link = _run([IW, 'dev', _interface(), 'link'])
+        if link.startswith(b'Connected to '):
+            return _band(_frequency(link))
+    except (WifiError, OSError, subprocess.SubprocessError):
+        pass
+    return ''
+
+
 def _parse_scan(data):
     networks = {}
     for block in re.split(rb'(?m)^BSS ', data)[1:]:
@@ -147,10 +181,14 @@ def _parse_scan(data):
         name = _ssid(names[0])
         if not name:
             continue
-        key = name, _security(lines)
-        networks[key] = max(networks.get(key, -999), int(strength[1]))
-    return sorted([dict(ssid=name, security=kind, signal=level)
-                   for (name, kind), level in networks.items()], key=lambda item: -item['signal'])
+        freq = _frequency(block)
+        radio = _band(freq)
+        kind = _security(lines)
+        net = networks.setdefault((name, kind, radio), dict(ssid=name, security=kind, signal=-999))
+        net['signal'] = max(net['signal'], int(strength[1]))
+        if radio:
+            net['freqs'] = tuple(sorted({*net.get('freqs', ()), freq}))
+    return sorted(networks.values(), key=lambda item: -item['signal'])
 
 
 def scan():
@@ -187,7 +225,7 @@ def status():
     return ''
 
 
-def _config(ssid, password, security):
+def _config(ssid, password, security, freqs=()):
     if security != WPA2:
         raise WifiError('仅支持 WPA2 个人版（PSK + CCMP），不能连接此网络')
     if not isinstance(ssid, str) or not ssid.isprintable() or not 1 <= len(ssid.encode()) <= 32:
@@ -200,9 +238,17 @@ def _config(ssid, password, security):
         psk = hashlib.pbkdf2_hmac('sha1', password.encode('ascii'), ssid.encode(), 4096, 32).hex()
     else:
         raise WifiError('WPA2 密码须为 8 至 63 个可打印 ASCII 字符或 64 位十六进制密钥')
+    # Keep roaming within the selected band's observed channels. Never feed
+    # text from a beacon, command line or user field to the frequency parser.
+    limit = ''
+    if freqs:
+        bands = {_band(n) for n in freqs}
+        if len(bands) != 1 or '' in bands:
+            raise WifiError('频段无效，请重新扫描')
+        limit = '    freq_list=' + ' '.join(map(str, sorted(set(freqs)))) + '\n'
     # Hex SSID prevents config injection; only a derived PSK ever reaches tmpfs.
     return ('update_config=0\nnetwork={\n'
-            f'    ssid={ssid.encode().hex()}\n    psk={psk}\n'
+            f'{limit}    ssid={ssid.encode().hex()}\n    psk={psk}\n'
             '    proto=RSN\n    key_mgmt=WPA-PSK\n    pairwise=CCMP\n'
             '    group=CCMP\n    ieee80211w=1\n}\n').encode('ascii')
 
@@ -272,10 +318,10 @@ def _stop():
         _active = None
 
 
-def connect(ssid, password, security):
+def connect(ssid, password, security, *, freqs=()):
     """Join one explicitly selected WPA2-Personal network for this RAM session."""
     global _active
-    config = _config(ssid, password, security)
+    config = _config(ssid, password, security, freqs)
     with _LOCK:
         try:
             nic = _interface()
