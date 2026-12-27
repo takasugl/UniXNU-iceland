@@ -103,6 +103,11 @@ protect() {
         blockdev --setro "$node" && [ "$(blockdev --getro "$node")" = 1 ] || hold 'read-only protection'
     done
 }
+if [ -e /etc/iceland/volume-tools ] || [ -L /etc/iceland/volume-tools ]; then
+    # A laboratory ramdisk must stay inert even if started outside start.py.
+    protect all
+    hold 'offline volume rehearsal only'
+fi
 if [ -s /opt/iceland/tablet.py ] && [ -c /dev/fb0 ] && [ -f /etc/iceland/operator-enabled ] && [ "$(cat /etc/iceland/operator-enabled)" = v0.2 ]; then
     protect partitions
 else

@@ -327,6 +327,13 @@ def _loop(path, offset, size, *, readonly):
                                0, 0, flags) and fcntl.ioctl(fd, 0x80081272, bytes(8)) == struct.pack('<Q', size),
                     'APFS loop identity, size or mode changed')
             yield device
+            if not readonly:
+                # The APFS module dirties block zero as the last volume is
+                # unmounted. Flush that block device, then its backing file,
+                # while we still hold both verified descriptors. A successful
+                # file fsync inside the mounted volume is insufficient.
+                os.fsync(fd)
+                os.fsync(source_fd)
         finally:
             os.close(fd)
         _await_release(device)

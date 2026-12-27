@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline OPD2513 installation rehearsal. No physical destination or device writer."""
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -91,6 +92,12 @@ def _encode(report):
 
 def prepare(root, out, ref, mkapfs, apfsck, *, record=None, region='zh_CN', progress=None):
     """Use only caller-owned, offline files. Account records stay inside the worker."""
+    return _prepare(nullcontext(root), out, ref, mkapfs, apfsck,
+                    record=record, region=region, progress=progress)
+
+
+def _prepare(source, out, ref, mkapfs, apfsck, *, record, region, progress, before_pack=None, scratch=None):
+    """Keep the input alive through all mount checks. Never remove a caller's input."""
     dest = _destination(out)
     emit = progress or (lambda _: None)
     fill = mount.filler(apfsck, record=record, region=region, progress=emit)
@@ -99,13 +106,16 @@ def prepare(root, out, ref, mkapfs, apfsck, *, record=None, region='zh_CN', prog
         trial = Path(probe) / 'a'
         trial.mkdir()
         _publish(trial, trial.with_name('b'))
-    with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.ice-work-') as tmp:
+    with tempfile.TemporaryDirectory(dir=scratch or dest.parent, prefix='.ice-work-') as tmp:
         work = Path(tmp) / 'result'
         work.mkdir(mode=0o700)
         disk, packed = work / 'disk', work / 'store'
-        emit('assemble')
-        layout = volume.build(root, disk, ref, mkapfs, fill=fill)
-        emit('volumes-complete')
+        with source as root:
+            emit('assemble')
+            layout = volume.build(root, disk, ref, mkapfs, fill=fill)
+            emit('volumes-complete')
+        if before_pack is not None:
+            before_pack(disk)
         with volume.reference(ref) as sd:
             sd.empty_seed(work / 'seed', volume.DISK)
         _check_seed(work / 'seed')

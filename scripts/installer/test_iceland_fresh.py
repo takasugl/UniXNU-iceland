@@ -53,6 +53,7 @@ class Fixture(unittest.TestCase):
         self.flag.write_bytes(b"OPD2513-stock-v1")
         self.operator = self.flag.with_name("operator-enabled")
         self.operator.write_bytes(b"v0.2")
+        self.enterContext(patch.object(fresh.center, "OPERATOR", self.operator))
         self.enterContext(patch.object(fresh, "FLAG", self.flag))
         self.mock(fresh, "Path", side_effect=lambda p: self.root / str(p).lstrip("/"))
         self.os = self.mock(fresh, "os", spec=os)
@@ -94,6 +95,29 @@ class Fixture(unittest.TestCase):
 
 
 class LinuxTests(Fixture):
+    def test_offline_marker_blocks_legacy_install_and_maintenance(self):
+        # Simulate a mixed image with all of the legacy authorizations present.
+        marker = self.operator.with_name("volume-tools")
+        store = fresh.center.Store(armed=True)
+        self.mock(store, "_admit", return_value=(self.current, None))
+        self.mock(fresh.center.os, "geteuid", return_value=0)
+        for data in (b"OPD2513-volume-offline-v1", b"", None):
+            if data is None:
+                marker.symlink_to("missing")
+            else:
+                marker.write_bytes(data)
+            self.assertFalse(fresh.armed())
+            with self.assertRaises(ValueError):
+                store._gate()
+            with self.assertRaises(ValueError), store._file("unixnu", writable=True):
+                self.fail("offline rehearsal admitted a writer")
+            with self.assertRaises(ValueError):
+                self.io.guard()
+            marker.unlink()
+        self.assertTrue(fresh.armed())
+        self.assertEqual(store._gate(), (self.current, None))
+        self.os.open.assert_not_called()
+
     def test_first_install_ignores_efi_and_never_chooses_between_two_data_volumes(self):
         pick = fresh.iceland_usb.choose_volume
         efi = ("efi", "8:100", "vfat")

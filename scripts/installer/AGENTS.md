@@ -60,6 +60,17 @@ python3 -B -m unittest test_iceland_volume_update test_iceland_volume_transactio
 python3 -B uboot/test_system_disk.py
 python3 -B uboot/test_volume_map.py
 
+# 从 iceland_volume_cache.prepare_from_apple 追踪到 _workspace 和 _prepare。
+# 恢复时先核对所有权、目录身份、锁和完整集合。不可清理不明内容。
+# 从 volume_binding.bind 追踪到 frozen_gate.verify_pair。使用独立期望值。
+# frozen_stage.rehearse 仅处理匿名模拟。保持诊断与实际操作入口隔离。
+python3 -B -m unittest test_iceland_volume_cache test_iceland_volume_esp
+python3 -B linux/test_mac_launcher.py
+for name in volume_binding live_view frozen_stage frozen_gate ram_log link_frozen_ram
+do
+    python3 -B "uboot/test_$name.py"
+done
+
 # 统一盘的只读启动检查
 # 保持顺序为校验来源、检查当前卷位置、逐段核对、再查卷位置。
 # 校验过程中冻结视图，任何一步失败均不得靠旧状态继续。

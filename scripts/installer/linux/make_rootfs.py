@@ -273,6 +273,19 @@ def check_mode(args):
           'first install requires a non-resident operator image with USB diagnostics disabled')
 
 
+def mode_markers(args):
+    # FIRST selects the loader ABI. Only a stock profile may arm the installer.
+    if getattr(args, 'volume_tools', False):
+        return {start.FIRST: start.VOLUME_MODE, start.VOLUME: start.VOLUME_MODE,
+                start.ONLINE: b'OPD2513-online-v1'}
+    flags = {start.OPERATOR: b'v0.2'} if args.operator else {}
+    if args.first_install:
+        flags[start.FIRST] = b'OPD2513-stock-v1'
+        if args.apfs_tools:
+            flags[start.ONLINE] = b'OPD2513-online-v1'
+    return flags
+
+
 def volume_sources(root, reference):
     """Stage only the five pinned reference modules, their notices and local tooling."""
     import iceland_volume as volume
@@ -303,13 +316,10 @@ def scripts(root, args):
           'expected an Ed25519 update key')
     (root / 'etc/iceland').mkdir()
     (root / 'etc/iceland/update.pub').write_bytes(encoded)
-    if args.operator:
-        (root / 'etc/iceland/operator-enabled').write_bytes(b'v0.2')
-    if args.first_install:
-        (root / 'etc/iceland/first-install').write_bytes(b'OPD2513-stock-v1')
-        if args.apfs_tools:
-            install(args.apfs_tools / 'apfs.ko', root / 'lib/modules/apfs.ko')
-            (root / 'etc/iceland/online-tools').write_bytes(b'OPD2513-online-v1')
+    for name, data in mode_markers(args).items():
+        (root / name).write_bytes(data)
+    if args.first_install and args.apfs_tools:
+        install(args.apfs_tools / 'apfs.ko', root / 'lib/modules/apfs.ko')
     if args.usb_host_public:
         host = args.usb_host_public
         check(not args.operator and args.provision and args.offline,
@@ -340,11 +350,13 @@ def scripts(root, args):
         install(args.unixnu / link.TOOLS / 'LICENSE', root / 'usr/share/doc/XnuPrelink/LICENSE')
         if getattr(args, 'volume_tools', False):
             volume_sources(root, args.reference)
+            for name in ('scripts/unixnu/udif.py', 'scripts/unixnu/util.py'):
+                install(args.unixnu / name, root / 'opt/UniXNU' / name)
+            install(args.unixnu / 'LICENSE', root / 'usr/share/doc/UniXNU/LICENSE')
             for name, digest in start.VOLUME_PINS.items():
                 target = root / name
                 check(not target.is_symlink() and target.is_file() and start.sha(target.read_bytes()) == digest,
                       f'missing or changed volume dependency: {name}')
-            (root / start.VOLUME).write_bytes(start.VOLUME_MODE)
         if args.local_parts:
             kind = 'first' if args.first_install else 'boot'
             keys = {p.name for p in args.local_parts.iterdir()}

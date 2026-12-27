@@ -31,6 +31,7 @@ SELECT = struct.Struct("<8sQIIII32sIII32s")
 ANCHOR = struct.Struct("<8sII32s32s")
 BOOT = probe.BOOT_BYTES
 ZERO = bytes(BLOCK)
+OPERATOR = Path("/etc/iceland/operator-enabled")
 require(
     START // BLOCK == 78512128 and START >= BLOCK * (ROOT_BLOCKS + METADATA_BLOCKS + DATA_PAGES),
     "maintenance overlaps a volume",
@@ -43,6 +44,16 @@ require(
     and RECORD + 16 * M < REGION,
     "incompatible area sizes",
 )
+
+
+def operator_enabled():
+    """Both live writers and the UI reject mixed or damaged rehearsal profiles."""
+    return (
+        not os.path.lexists(OPERATOR.with_name("volume-tools"))
+        and not os.path.lexists(OPERATOR.with_name("usb-host.pub"))
+        and OPERATOR.is_file() and not OPERATOR.is_symlink()
+        and OPERATOR.read_bytes().strip() == b"v0.2"
+    )
 
 
 def battery_percent():
@@ -168,6 +179,7 @@ class Store:
         require(kind in ("unixnu", "boot_b"), "protected volume")
         real = self.sim is None
         if real:
+            require(not writable or operator_enabled(), "本次仅允许只读检测")
             node = probe._devices()[kind]
             dev = tuple(map(int, (node / "dev").read_text().split(":")))
             path = Path("/dev") / node.name
@@ -381,7 +393,7 @@ class Store:
         )
         if self.sim is None:
             require(
-                Path("/etc/iceland/operator-enabled").read_text().strip() == "v0.2" and os.geteuid() == 0,
+                operator_enabled() and os.geteuid() == 0,
                 "本次仅允许只读检测",
             )
             charge = battery_percent()

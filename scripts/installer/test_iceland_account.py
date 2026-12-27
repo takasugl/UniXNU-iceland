@@ -192,6 +192,36 @@ class AccountTests(unittest.TestCase):
             self.populate()
         self.assertFalse((self.data / 'private/var/db/.AppleSetupDone').exists())
 
+    def test_block_and_backing_file_barriers_follow_unmount(self):
+        fixture = self.os / 'sbin/launchd'
+        fixture.write_bytes(bytes(4096))
+        file = fixture.stat()
+        node = Path('/dev/loop8')
+        dev = os.makedev(7, 8)
+        block = type('Device', (), dict(st_mode=0o060000, st_rdev=dev))
+        for ro, fault in [(True, None), (False, None), (False, 432), (False, 431)]:
+            events = []
+            info = local.INFO.pack(file.st_dev, file.st_ino, file.st_rdev, 0, 4096,
+                                   8, 0, 0, local.AUTOCLEAR | int(ro))
+            def sync(fd):
+                events.append(('sync', fd))
+                if fd == fault:
+                    raise OSError(errno.EIO, 'barrier failed')
+
+            with patch.object(local, '_unused', return_value=(node, dev)), patch.object(
+                    account.os, 'open', side_effect=[431, 432]), patch.object(
+                    account.os, 'fstat', side_effect=[file, block]), patch.object(
+                    account.os, 'close', side_effect=lambda fd: events.append(('close', fd))), patch.object(
+                    account.fcntl, 'ioctl', side_effect=[0, info, struct.pack('<Q', 4096)]), patch.object(
+                    account.os, 'fsync', side_effect=sync), patch.object(account, '_await_release'):
+                with self.assertRaises(OSError) if fault else nullcontext():
+                    with account._loop(fixture, 0, 4096, readonly=ro):
+                        events.append('unmounted')
+            syncs = [] if ro else [('sync', 432)]
+            if not ro and fault != 432:
+                syncs.append(('sync', 431))
+            self.assertEqual(events, ['unmounted', *syncs, ('close', 432), ('close', 431)])
+
     def test_mount_failure_closes_loop_without_detaching_outer_device(self):
         fixture = self.os / 'sbin/launchd'
         first, count = 4 << 10, 8 << 10

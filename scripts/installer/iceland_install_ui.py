@@ -25,11 +25,12 @@ def wireless(app, wrong_time):
         return
     if app.busy:
         return
+    if not local_resume and not app.writable():
+        app.footer("预览安装方案" if app.ip else "暂不联网，查看方案",
+                   "preview-online" if app.ip else "preview-offline")
+        return
     if app.ip:
         writable = app.writable()
-        if not writable and not local_resume:
-            app.footer("预览安装方案", "preview-online", extra="离线安装", extra_key="skip")
-            return
         if writable and online.available():
             app.footer("先校时" if wrong_time else "继续联网安装", "correct" if wrong_time else "continue-online",
                        extra="" if local_resume else "离线安装", extra_key="skip")
@@ -131,17 +132,17 @@ def review(app):
     direct = app.choice == "direct"
     plan = (app.package or {}).get("layout") or app.model["layout"]
     if direct and not ready:
-        app.title("预览安装方案", "本次不下载系统、不写入机身，也无需填写账户信息。")
+        app.title("安装方案预览", "本次只做检查，不下载系统、不写入机身。正式首装需要 Wi-Fi，无需 U 盘。")
         app.summary(
             [
-                ("联网安装", "info", "需要完整版启动助手、Wi-Fi 和至少 50% 电量"),
-                ("下载内容", "info", "从 Apple 和 GitHub 获取系统和驱动，约 14 GB"),
+                ("系统来源", "info", "从 Apple 获取系统，从 GitHub 获取驱动组件"),
                 ("分配容量", "info", allocation(plan)),
+                ("macOS 系统盘", "info", "299 GiB 逻辑盘，系统和个人文件共享空间"),
                 ("个人数据", "bad", "正式安装会清空 Android 用户数据，请先另行备份"),
             ],
             365,
         )
-        app.text(848, 854, "正式联网安装时，在平板上创建 macOS 管理员账户，无需 U 盘。", 26, GRAY, "mm")
+        app.text(848, 854, "正式安装将保留 Android，添加开机菜单，默认进入 macOS。", 26, GRAY, "mm")
         app.footer("完成只读检查", "finish")
         return
     app.title(

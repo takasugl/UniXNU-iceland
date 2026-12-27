@@ -34,7 +34,8 @@ FIRST = "etc/iceland/first-install"
 ONLINE = "etc/iceland/online-tools"
 VOLUME = "etc/iceland/volume-tools"
 VOLUME_MODE = b"OPD2513-volume-offline-v1"
-VOLUME_MODULES = ("store", "volume", "volume_mount", "volume_files", "volume_update", "volume_prepare", "volume_map")
+VOLUME_MODULES = ("store", "volume", "volume_mount", "volume_files", "volume_update", "volume_prepare",
+                  "volume_map", "volume_cache")
 # This verifier also runs in a standalone zip application without the checkout.
 # Keep these independent pins in sync with iceland_volume.sources and TOOLS.
 VOLUME_NOTICES = {
@@ -45,6 +46,9 @@ VOLUME_NOTICES = {
        for name in ("apfs-add-volumes", "data_store", "grow-data-store")},
 }
 VOLUME_PINS = {
+    "opt/UniXNU/scripts/unixnu/udif.py": "c3a2111c2188fb8a9bf0bfdf3675662520688233ba3bbf0ebf9ccb900de10e19",
+    "opt/UniXNU/scripts/unixnu/util.py": "15622a2ed37edd9314836841f702d302dff01d7fd7799e10da182587d2b236cf",
+    "usr/share/doc/UniXNU/LICENSE": "5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b",
     "opt/iceland/image/system_disk.py": "778080ad9d77c97beb18fa221d9da020ec1f240131d07e81af84cb46afaba2c3",
     "opt/iceland/image/packed_ramdisk.py": "1ff29ca0e85eedf103b1ab870736b5bf0013588c26d0a410b02aa4c84c0a8d7e",
     "opt/iceland/image/apfs-tools/scripts/apfs-add-volumes.py":
@@ -307,7 +311,10 @@ def describe(files, *, resident, legacy=False):
     operator, first, diagnostics = (key in entries for key in (OPERATOR, FIRST, DIAG))
     version = _loader_version(files[LOADER], first)
     require(not operator or (regular.get(OPERATOR) == b"v0.2" and not diagnostics), "invalid operator mode")
-    if first:
+    if VOLUME in entries:
+        require(regular.get(FIRST) == VOLUME_MODE and not (operator or diagnostics or resident),
+                "offline volume profile cannot enable operations")
+    elif first:
         require(
             regular.get(FIRST) == b"OPD2513-stock-v1" and operator and not resident,
             "first install requires a non-resident operator image",
@@ -399,8 +406,9 @@ def check(directory, expected=None, *, first_install=False):
             files[name] = blob
     del blob
     actual = describe(files, resident=False, legacy=legacy)
+    offline = VOLUME in actual["sources"]
     require(
-        actual["first_install"] is first_install and actual["operator_prerequisite"] is first_install,
+        actual["first_install"] is first_install and actual["operator_prerequisite"] is (first_install and not offline),
         "select the read-only profile or explicitly request a stock first install",
     )
     if legacy:
@@ -431,7 +439,7 @@ def check(directory, expected=None, *, first_install=False):
         "first_install": first_install,
         "images": actual["sha256"],
         "loader_version": actual["loader_version"],
-        **({"volume_offline": True} if VOLUME in actual["sources"] else {}),
+        **({"volume_offline": True} if offline else {}),
     }
 
 

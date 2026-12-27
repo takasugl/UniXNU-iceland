@@ -77,14 +77,9 @@ def _dots(cluster, parent):
 
 def build_esp(files: dict[str, bytes], *, first=True) -> bytes:
     """Build a 200 MiB superfloppy. first=False selects the fixed legacy Data seed."""
-    require(type(first) is bool and type(files) is dict and files.keys() == FILES.keys()
-            and all(type(data) is bytes and data for data in files.values()),
-            'expected exactly six nonempty Iceland boot files')
+    require(type(first) is bool and type(files) is dict, 'expected Iceland files and a boolean boot profile')
     files = files.copy()
-    counts = {name: (len(files[name]) + CLUSTER - 1) // CLUSTER for name in FILES}
-    used = 4 + sum(counts.values())
-    require(used <= CLUSTERS and (CLUSTERS + 2) * 4 <= FAT_SECTORS * SECTOR,
-            'Iceland ESP capacity exceeded')
+    _counts(files)
     config, kernel, seed = files['unixnu.toml'], files['kernel.macho'], files['scratch-data.img']
     require(len(config) <= 65536, 'oversized boot configuration')
     fb._check_config(config)
@@ -96,6 +91,26 @@ def build_esp(files: dict[str, bytes], *, first=True) -> bytes:
         import iceland_origin
         iceland_origin.validate_legacy_files(kernel, seed)
 
+    result = _layout(files)
+    require(fb._payload_files(memoryview(result), first=first) == (config, kernel, seed),
+            'Iceland ESP readback failed')
+    return result
+
+
+def _counts(files):
+    require(type(files) is dict and files.keys() == FILES.keys()
+            and all(type(data) is bytes and data for data in files.values()),
+            'expected exactly six nonempty Iceland boot files')
+    counts = {name: (len(files[name]) + CLUSTER - 1) // CLUSTER for name in FILES}
+    require(4 + sum(counts.values()) <= CLUSTERS and (CLUSTERS + 2) * 4 <= FAT_SECTORS * SECTOR,
+            'Iceland ESP capacity exceeded')
+    return counts
+
+
+def _layout(files):
+    """Pure FAT layout only. Each caller must verify its profile before and after."""
+    counts = _counts(files)
+    used = 4 + sum(counts.values())
     fat = bytearray(FAT_SECTORS * SECTOR)
     struct.pack_into('<6I', fat, 0, 0x0ffffff8, END, END, END, END, END)
     directories = {
@@ -129,10 +144,7 @@ def build_esp(files: dict[str, bytes], *, first=True) -> bytes:
     require(image.tell() == DATA + used * CLUSTER, 'wrong Iceland FAT allocation')
     image.seek(fb.ESP - 1)
     image.write(b'\0')
-    result = image.getvalue()
-    require(fb._payload_files(memoryview(result), first=first) == (config, kernel, seed),
-            'Iceland ESP readback failed')
-    return result
+    return image.getvalue()
 
 
 def pack(shim: bytes, uefi: bytes, files: dict[str, bytes], *, first=True) -> bytes:

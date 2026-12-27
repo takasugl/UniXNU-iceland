@@ -10,6 +10,21 @@
 
 ## 单文件临时启动助手
 
+### Apple Silicon Mac 自用版
+
+设备所有者在可信 Mac 上准备本机只读启动目录、Android 平台工具、Xcode 命令行工具、Python 3.11+ 和 lz4。预先从独立记录取得清单和工具的 SHA-256。在仓库根目录执行，使用仅本人可访问的私有目录，放在 Git 和同步目录之外。
+
+```sh
+umask 077
+TMPDIR="$PRIVATE" python3 -B scripts/installer/linux/mac_launcher.py "$RAM" "$PRIVATE/Iceland" \
+  --manifest-sha256 "$RAM_PIN" --fastboot "$FASTBOOT" --fastboot-sha256 "$TOOL_PIN"
+"$PRIVATE/Iceland" --check
+```
+
+`--check` 仅验证内置内容，不枚举 USB 设备。使用前另外核对完整助手的构建摘要。双击会出现本机确认框，默认取消。确认临时启动后才查找唯一的原厂 Fastboot 设备、检查 B 槽并完成两次内存传输。无需安装 U 盘。此版本只适用于已解锁且分区匹配的 OPD2513。局部签名和内部校验不能证明发行者身份。成品含所有者本地材料，禁止上传。
+
+### Python 版与旧布局
+
 完整版联网安装的用户操作见[首装流程](../README.md)。一个助手包含经过构建端核对的 U-Boot 和 Linux。对用户只有一次启动操作，内部仍有两次 Fastboot RAM 传输，无需制作 U 盘或在宿主机新建账户。电脑需要 Python 3.11+ 和可执行的 `fastboot`。不需要 Git、编译器或 lz4。使用前核对整个助手的独立可信 SHA-256，内置校验不能认证可执行代码本身。
 
 开发包提示缺少联网工具或本机专用组件时，平板不会显示联网创建账户入口。签名组件未发布或 Apple 下载预检失败时不能确认清除。任何版本的助手都不能当作 `fastboot flash` 的输入。

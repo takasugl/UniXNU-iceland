@@ -162,18 +162,26 @@ class InterfaceTests(unittest.TestCase):
             getattr(self.store, op).assert_not_called()
         self.assertFalse(any(c.kwargs.get("write") for c in self.mount.call_args_list))
 
-    def stock_wizard(self, operator):
+    def stock_wizard(self, operator, *, usb_resume=False):
         a = self.mock_mode(operator=operator)
         a.live_inventory = True
         a.checked = False
-        model = dict(fresh=True, slot="b", unlocked=True, mirror=True, boot_environment="uboot-ram",
+        model = dict(fresh=True, slot="b", unlocked=True, mirror=True, boot_environment="uboot-ram", resume=usb_resume,
                      layout=self.base["layout"])
         self.mock(ui.first.fresh, "inspect", model)
         self.mock(ui.first.fresh, "armed", operator)
         backend = self.mock(
             ui.first.fresh, "process", dict(identity="fixture", online=False, usb="disk", mirror=True, code="123456ABCD")
         )
-        self.route("probe", "advance", "skip")
+        self.route("probe", "advance")
+        if not operator and not usb_resume:
+            self.assertNotIn("skip", self.visible())
+            self.route("preview-offline")
+            self.assertEqual((a.page, a.choice), (ui.REVIEW, "direct"))
+            self.visible()
+            backend.assert_not_called()
+            return a, backend
+        self.route("skip")
         self.assertEqual(a.page, ui.VERSIONS)
         self.assertEqual(a.choice, "local")
         self.assertFalse(self.store.mock_calls)
@@ -237,7 +245,7 @@ class InterfaceTests(unittest.TestCase):
         self.assert_no_writes()
 
     def test_first_install_readonly_and_disjoint_routes(self):
-        a, backend = self.stock_wizard(False)
+        a, backend = self.stock_wizard(False, usb_resume=True)
         self.assertNotIn("erase-consent", self.visible())
         for cmd in ui.WRITES | {"external", "offline", "online", "check"}:
             with self.assertRaises(ValueError):
@@ -245,6 +253,21 @@ class InterfaceTests(unittest.TestCase):
         self.route("finish")
         self.assertEqual(a.page, ui.DONE)
         self.assertEqual(backend.call_count, 1)
+        self.assert_no_writes()
+
+    def test_stock_readonly_offline_stays_on_the_unified_plan(self):
+        a, backend = self.stock_wizard(False)
+        a.text.reset_mock()
+        self.visible()
+        steps = [(c.args[2], c.kwargs["bold"]) for c in a.text.call_args_list if c.args[1] == 104]
+        self.assertEqual(steps, [("检查", False), ("联网", False), ("方案", True), ("完成", False)])
+        self.assertIn("299 GiB", repr(a.text.call_args_list))
+        self.assertNotIn("使用安装 U 盘", repr(a.text.call_args_list))
+        self.assertFalse(a.account or a.package or a.erasure)
+        self.assertNotIn("first", self.visible())
+        self.route("back", "preview-offline", "finish")
+        self.assertEqual(a.page, ui.DONE)
+        backend.assert_not_called()
         self.assert_no_writes()
 
     def online_wizard(self, resume=False):
@@ -518,6 +541,7 @@ class InterfaceTests(unittest.TestCase):
         self.sync_time.assert_called_once_with()
         self.assertTrue(a.clock_synced)
         self.assertNotIn("continue-online", self.visible())
+        self.assertNotIn("skip", self.visible())
         self.route("preview-online")
         self.assertEqual((a.page, a.choice), (ui.REVIEW, "direct"))
         self.assertFalse(a.package or a.account or a.erasure)

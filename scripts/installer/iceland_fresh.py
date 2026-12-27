@@ -27,16 +27,12 @@ LOCAL_TAG = b"ICELOCAL"
 
 
 def armed():
-    operator = Path("/etc/iceland/operator-enabled")
     return (
         os.geteuid() == 0
         and FLAG.is_file()
         and not FLAG.is_symlink()
         and FLAG.read_text().strip() == "OPD2513-stock-v1"
-        and operator.is_file()
-        and not operator.is_symlink()
-        and operator.read_text().strip() == "v0.2"
-        and not Path("/etc/iceland/usb-host.pub").exists()
+        and center.operator_enabled()
     )
 
 

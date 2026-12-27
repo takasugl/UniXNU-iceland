@@ -90,6 +90,34 @@ def images(ram, *, first=False, suffix=None, base=b""):
 
 
 class DependencyTests(unittest.TestCase):
+    def test_offline_init_protects_luns_and_stops_before_ui(self):
+        # Exercise only the real decision block. Neither the device loop nor
+        # tablet.py is reachable. A regular file stands in for the framebuffer.
+        source = (make_rootfs.HERE / 'init').read_text()
+        gate = source.split('protect() {', 1)[1].split('\n}', 1)[1].split('cd /opt/iceland', 1)[0]
+        self.assertNotIn('blockdev', gate)
+        self.assertNotIn('python3', gate)
+        gate = gate.replace('/etc/iceland/', './').replace('/opt/iceland/tablet.py', './tablet.py')
+        gate = gate.replace('-c /dev/fb0', '-f ./tablet.py')
+        script = 'protect() { echo "$1"; }\nhold() { echo stopped; exit 0; }\n' + gate + '\necho ui'
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'tablet.py').write_text('fixture')
+            def run():
+                return subprocess.check_output(['/bin/sh', '-c', script], cwd=folder, text=True).splitlines()
+            self.assertEqual(run(), ['all', 'ui'])
+            operator = folder / 'operator-enabled'
+            operator.write_bytes(b'v0.2')
+            self.assertEqual(run(), ['partitions', 'ui'])
+            marker = folder / 'volume-tools'
+            marker.write_bytes(start.VOLUME_MODE)
+            self.assertEqual(run(), ['all', 'stopped'])
+            operator.unlink()
+            self.assertEqual(run(), ['all', 'stopped'])
+            marker.unlink()
+            marker.symlink_to('missing')
+            self.assertEqual(run(), ['all', 'stopped'])
+
     def test_no_network_for_incomplete_offline_cache(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(make_rootfs, 'run') as run:
             with self.assertRaisesRegex(RuntimeError, 'missing cached'):
@@ -154,8 +182,8 @@ class StartTests(unittest.TestCase):
         self.enterContext(patch.object(start, "_inflate", side_effect=lambda data: self.raw))
         self.build()
 
-    def build(self, *, first=False, legacy=False):
-        if first:
+    def build(self, *, first=False, legacy=False, volume=False):
+        if first and not volume:
             self.archive[start.OPERATOR] = b"v0.2"
             self.archive[start.FIRST] = b"OPD2513-stock-v1"
         for name in make_rootfs.INSTALL_MODULES:
@@ -328,7 +356,12 @@ class StartTests(unittest.TestCase):
             self.build(first=True)
         fixture = {name: start.sha(data) for name, data in pinned.items()}
         with patch.object(start, 'VOLUME_PINS', fixture):
-            self.build(first=True)
+            with self.assertRaises(ValueError):  # Old dual-purpose images carried both markers.
+                self.build(first=True)
+            self.archive.pop(start.OPERATOR)
+            self.archive[start.FIRST] = start.VOLUME_MODE
+            self.build(first=True, volume=True)
+            self.assertFalse(self.manifest['operator_prerequisite'])
             self.assertIn(start.VOLUME, self.manifest['sources'])
             _, result = start.check(self.root, first_install=True)
             self.assertTrue(result['volume_offline'])
@@ -346,11 +379,15 @@ class StartTests(unittest.TestCase):
                     portable.launch(app, info)
                 self.assertIn('离线演练', messages.getvalue())
                 self.assertNotIn('现在临时启动', messages.getvalue())
-            for path in [*modules, *pinned, start.VOLUME, start.ONLINE]:
+            for path in [*modules, *pinned, start.VOLUME, start.ONLINE, start.FIRST]:
                 with self.subTest(missing=path):
                     self.raw = cpio({k: v for k, v in self.archive.items() if k != path})
                     with self.assertRaises(ValueError):
                         start.describe(self.files, resident=False)
+            for flags in ({start.OPERATOR: b'v0.2'}, {start.DIAG: b'usb'}, {start.FIRST: b'OPD2513-stock-v1'}):
+                self.raw = cpio(self.archive | flags)
+                with self.assertRaises(ValueError):
+                    start.describe(self.files, resident=False)
             for path in [*pinned, start.VOLUME, 'opt/iceland/image/extra.py',
                          'opt/iceland-private/first/KernelCache', 'opt/provision/manifest.sig', 'opt/offline/boot.img']:
                 with self.subTest(changed=path):
@@ -361,13 +398,20 @@ class StartTests(unittest.TestCase):
 
     def test_volume_tools_pins_and_modes(self):
         import iceland_volume as volume
+        self.assertIn('volume_cache', start.VOLUME_MODULES)
         self.assertEqual({f'opt/iceland/{k}': v for k, v in volume.PINS.items()},
-                         {k: v for k, v in start.VOLUME_PINS.items() if k.endswith('.py')})
+                         {k: v for k, v in start.VOLUME_PINS.items() if k.startswith('opt/iceland/image/') and k.endswith('.py')})
         for name, expected in volume.TOOLS.items():
             self.assertEqual(start.VOLUME_PINS['opt/iceland/bin/' + name], expected)
         opts = dict(first_install=True, operator=True, resident=False, usb_host_public=None,
                     apfs_tools='tools', reference='reference', volume_tools=True)
         make_rootfs.check_mode(SimpleNamespace(**opts))
+        flags = make_rootfs.mode_markers(SimpleNamespace(**opts))
+        self.assertEqual(flags, {start.FIRST: start.VOLUME_MODE, start.VOLUME: start.VOLUME_MODE,
+                                 start.ONLINE: b'OPD2513-online-v1'})
+        self.assertEqual(make_rootfs.mode_markers(SimpleNamespace(**(opts | dict(volume_tools=False)))),
+                         {start.OPERATOR: b'v0.2', start.FIRST: b'OPD2513-stock-v1',
+                          start.ONLINE: b'OPD2513-online-v1'})
         for change in (dict(apfs_tools=None, reference=None), dict(offline='release'), dict(local_parts='parts'),
                        dict(provision='deployment'), dict(resident=True), dict(usb_host_public='diag')):
             with self.subTest(**change), self.assertRaises(RuntimeError):

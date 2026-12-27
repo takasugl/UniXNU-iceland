@@ -37,22 +37,30 @@ if Path('/opt/iceland/tablet.py').exists():
     if Path('/opt/UniXNU/kits/XnuPrelink').exists():
         iceland_rebuild.link.sources()
         print('PASS pinned local kernel linker and profile')
-    if Path('/etc/iceland/first-install').exists():
+    first = Path('/etc/iceland/first-install')
+    marker = Path('/etc/iceland/volume-tools')
+    if marker.exists():
+        assert first.read_bytes() == marker.read_bytes() == b'OPD2513-volume-offline-v1'
+        assert not iceland_diag.OPERATOR.exists() and not iceland_diag.PUBLIC.exists()
+        assert not iceland_center.operator_enabled()
+    if first.exists():
         import iceland_online, iceland_local, iceland_apple, iceland_account
         iceland_local.check_tools()
+        assert not marker.exists() or iceland_online.tools()
         if iceland_online.tools():
             iceland_account.check_tools()
             iceland_apple.preflight()
-            marker = Path('/etc/iceland/volume-tools')
             if marker.exists():
                 import iceland_store as store
                 import iceland_volume as volume
                 import iceland_volume_files
                 import iceland_volume_map
                 import iceland_volume_mount
+                import iceland_volume_cache
                 import iceland_volume_prepare
+                from unixnu import udif
+                assert callable(udif.Image) and callable(iceland_volume_cache.prepare_from_apple)
                 import iceland_volume_update
-                assert marker.read_bytes() == b'OPD2513-volume-offline-v1'
                 assert not iceland_online.available()
                 assert callable(iceland_volume_files.verify_preboot)
                 assert iceland_volume_map.HEADER[:8] == b'ICEMAP01'

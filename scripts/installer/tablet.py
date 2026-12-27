@@ -138,8 +138,7 @@ class App:
         self.preview = preview
         self.live_inventory = not preview
         self.erasure = False
-        marker = Path("/etc/iceland/operator-enabled")
-        self.operator = not preview and marker.is_file() and marker.read_text().strip() == "v0.2"
+        self.operator = not preview and center.operator_enabled()
         self.store = None if preview else center.Store(armed=self.operator, checkpoint=self.write_progress)
         self.page = HOME
         self.choice = "keep"
@@ -251,11 +250,14 @@ class App:
         fresh = self.model.get("fresh")
         third = "方案" if fresh and not self.operator else (
             "账户" if self.choice == "direct" else "安装" if fresh else "选择")
-        for i, caption in enumerate(("检查", "联网", third, "确认", "完成")):
-            x = 556 + i * 130
-            c = ACCENT if self.page == i else OK if self.page > i else "#8192ad"
-            self.rect((x, 66, x + 64, 74), c if i <= self.page else "#dbe3ee", 4)
-            self.text(x + 32, 104, caption, 23, c, "mm", bold=i == self.page)
+        steps = ((HOME, "检查"), (WIFI, "联网"), (VERSIONS, third), (REVIEW, "确认"), (DONE, "完成"))
+        if fresh and not self.operator and not self.model.get("resume"):
+            steps = ((HOME, "检查"), (WIFI, "联网"), (REVIEW, "方案"), (DONE, "完成"))
+        for i, (page, caption) in enumerate(steps):
+            x = 556 + (5 - len(steps)) * 65 + i * 130
+            c = ACCENT if self.page == page else OK if self.page > page else "#8192ad"
+            self.rect((x, 66, x + 64, 74), c if page <= self.page else "#dbe3ee", 4)
+            self.text(x + 32, 104, caption, 23, c, "mm", bold=page == self.page)
         if self.charge is None:
             self.text(1340, 89, "电量未知", 23, ORANGE, "rm")
         else:
@@ -426,7 +428,7 @@ class App:
             "连接 Wi-Fi",
             "上次安装使用了外接安装盘，请继续使用原盘。"
             if self.model.get("resume") and not self.model.get("local_resume")
-            else "连接后自动校时，可预览联网安装方案。本次不会下载系统或写入机身。"
+            else "连接后自动校时。也可以暂不联网，直接查看分区和双系统方案。"
             if self.model.get("fresh") and not self.operator
             else "连接后自动校时，从网上获取系统和驱动。请保持供电。"
             if self.model.get("fresh") and first.online.available()
@@ -842,7 +844,7 @@ class App:
                 self.page = WIFI
                 if not self.ip:
                     self.start("scan")
-        elif cmd == "preview-online":
+        elif cmd in ("preview-online", "preview-offline"):
             first.clear(self)
             self.network = self.package = None
             self.page = REVIEW
