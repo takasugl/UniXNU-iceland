@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import build_volume_audit as build
 import test_checkpoint as cp
@@ -28,13 +29,15 @@ def binary(folder):
     return path
 
 
-def invoke(test, installed, raw, pin, *, late=False, changes=None):
+def invoke(test, installed, raw, pin, *, late=False, changes=None, fault=None):
     mode = 'late' if late else 'read'
     packet = struct.pack('<48sI', pin, len(raw)) + raw
     if changes is not None:
         if late or not 0 < len(changes) <= 8192 or any(len(p) != 4096 for p in changes.values()):
             raise ValueError('unsupported change set')
-        mode = 'replay'
+        if fault not in (None, 'fail-payload', 'fail-bitmap', 'lost-data'):
+            raise ValueError('unexpected simulated fault')
+        mode = fault or 'replay'
         packet += struct.pack('<I', len(changes)) + b''.join(
             struct.pack('<Q', i) + changes[i] for i in sorted(changes))
     with store._source(installed, store.STORE_BYTES) as (fd, _):
@@ -61,7 +64,7 @@ class Audit(unittest.TestCase):
                                                     for at in range(page, page+count))) for i in (0, 2))
         self.pin = hashlib.sha384(self.data).digest()
 
-    def audit(self, expected, *, pin=None, late=False, stale=False, changes=None):
+    def audit(self, expected, *, pin=None, late=False, stale=False, changes=None, fault=None):
         logical, installed = self.tmp / 'logical', self.tmp / 'store'
         fixture = disk.fixture()[32+4096:]
         with logical.open('xb') as handle:
@@ -79,7 +82,8 @@ class Audit(unittest.TestCase):
                 handle.seek(store.PAYLOAD_OFFSET+(update.FIRST+401)*4096)
                 handle.write(b'z' * 4096)
         changes = None if changes is None else {update.FIRST+p: data for p, data in changes.items()}
-        self.assertEqual(invoke(self.test, installed, self.data, pin or self.pin, late=late, changes=changes),
+        self.assertEqual(invoke(self.test, installed, self.data, pin or self.pin, late=late,
+                                changes=changes, fault=fault),
                          (int(expected != 'read-only audit complete'), expected))
 
     def test_hole_hides_physical_residue(self):
@@ -107,11 +111,50 @@ class Audit(unittest.TestCase):
         self.audit('read-only audit complete')
 
     def test_reopen_valid_changed_data(self):
-        new = cp.fixture(cp.XID+1, index=2)
+        new = cp.fixture(cp.XID+3, index=6)
         new[300] = new.pop(cp.VOLUMES[1])
         struct.pack_into('<Q', new[cp.LEAF], 4040-16+8, 300)
         cp.seal(new[cp.LEAF])
         self.audit('read-only audit complete', changes={
+            p: page for p, page in new.items() if self.pages.get(p) != page})
+
+    def test_replay_refuses_reused_transaction(self):
+        self.audit('transition', changes={300: bytes([1])+bytes(4095)})
+
+    def test_interrupted_payload_discards_staged_state(self):
+        self.audit('restored', changes={1: bytes([1])*4096, 2: bytes([2])*4096}, fault='fail-payload')
+
+    def test_interrupted_bitmap_discards_staged_state(self):
+        self.audit('restored', changes={1: bytes([1])*4096, 2: bytes([2])*4096}, fault='fail-bitmap')
+
+    def test_changed_page_readback_rejects_lost_data(self):
+        self.audit('readback', changes={1: bytes([1])*4096, 2: bytes([2])*4096}, fault='lost-data')
+
+    def test_file_extent_recheck_precedes_replay(self):
+        a, b = self.tmp / 'source', self.tmp / 'updated'
+        for p in (a, b):
+            with p.open('xb') as f:
+                f.truncate(store.DISK_BYTES)
+        with patch.object(store, 'verify'), patch.object(maps, 'inventory', return_value=(b'changed', {})), \
+                patch.object(maps, 'verify_store'), patch(__name__+'.difference') as diff:
+            with self.assertRaisesRegex(ValueError, 'allocation'):
+                checked_changes(a, b, None, self.tmp, None, self.data, self.pin.hex())
+            diff.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'independent'):
+            checked_changes(a, a, None, self.tmp, None, self.data, self.pin.hex())
+
+    def test_replay_refuses_rollback(self):
+        self.pages.update(cp.fixture(cp.XID+3, index=6))
+        old = cp.fixture()
+        self.audit('transition', changes={
+            p: page for p, page in old.items() if self.pages.get(p) != page})
+
+    def test_replay_refuses_replaced_container(self):
+        new = cp.fixture(cp.XID+3, index=6)
+        for n in (0, cp.DESC+7):
+            new[n][72] ^= 1
+            cp.seal(new[n])
+        self.audit('transition', changes={
             p: page for p, page in new.items() if self.pages.get(p) != page})
 
     def test_replay_rejects_protected_hole(self):
@@ -131,6 +174,16 @@ class Audit(unittest.TestCase):
         self.assertNotIn('opd_ufs_unixnu_write(', driver)
         self.assertNotIn('opd_ufs_enable_system_store(', driver)
         self.assertIn('iceland_audit::check(', driver)
+        self.assertIn('iceland_media::scan(', driver)
+        self.assertIn('iceland_observed_apfs_role(', driver)
+        self.assertNotIn('iceland_verified_apfs_role(', driver)
+        self.assertIn('g_binding.begin(', driver)
+        begin = driver.index('g_binding.begin(')
+        self.assertLess(driver.index('__atomic_store_n(&g_observable, true', begin),
+                        driver.index('iceland_ufs_io_unlock();', begin))
+        forget = driver[driver.index('void iceland_forget_media('):driver.index('int iceland_observed_apfs_role(')]
+        self.assertNotIn('__atomic_load_n', forget)
+        self.assertIn('__atomic_store_n(&g_observable, false', forget)
         self.assertNotIn('opd2513_ufs_heartbeat_flush(', driver)
         self.assertNotIn('opd2513_psci_reset_now(', driver)
         window = (root / 'package/IcelandUfs.cpp').read_text()
@@ -146,6 +199,10 @@ class Audit(unittest.TestCase):
         self.assertNotIn('native_data_write_back = 1;', code)
         self.assertLess(code.index('return kIOReturnNotWritable;'), code.index('const uint64_t bytes = count * 512;'))
         self.assertLess(code.index('if (!iceland_system_resume('), code.index('  registerService();'))
+        self.assertIn('stage, getRegistryEntryID()', code)
+        self.assertIn('iceland_forget_media(getRegistryEntryID());', code)
+        self.assertLess(code.index('iceland_forget_media(getRegistryEntryID());'),
+                        code.index('IOBlockStorageDevice::stop(provider);'))
 
     def test_reject_other_archive_member_io(self):
         symbols = ('\nIcelandSourceStorage.o:\n_opd_ufs_unixnu_read\n_opd_ufs_unixnu_init\n'
@@ -190,19 +247,35 @@ def difference(original, updated):
     return changes
 
 
+def checked_changes(original, updated, installed, reference, mapping, raw, pin):
+    # Keep identity, size and timestamps stable across the independent walks.
+    with store._source(original, store.DISK_BYTES) as (_, old), \
+            store._source(updated, store.DISK_BYTES) as (_, new):
+        if os.path.samestat(old, new):
+            raise ValueError('expected an independent changed disk')
+        store.verify(original, installed)
+        if reference is not None:
+            maps.verify_store(reference, mapping, pin, installed)
+            if maps.inventory(reference, updated)[0] != raw:
+                raise ValueError('changed protected allocation or content')
+        return difference(original, updated)
+
+
 def check_files():
     parser = argparse.ArgumentParser()
     parser.add_argument('--check', type=Path, required=True)
     parser.add_argument('--mapping', type=Path, required=True)
     parser.add_argument('--pin', required=True)
     parser.add_argument('--compare', nargs=2, type=Path, metavar=('ORIGINAL', 'UPDATED'))
+    parser.add_argument('--reference', type=Path, help='rewalk file extents and free space for both endpoints')
     args = parser.parse_args()
+    if args.reference and not args.compare:
+        parser.error('--reference requires --compare')
     raw = build.read_map(args.mapping, args.pin)
     with tempfile.TemporaryDirectory() as tmp:
         changes = None
         if args.compare:
-            store.verify(args.compare[0], args.check)
-            changes = difference(*args.compare)
+            changes = checked_changes(*args.compare, args.check, args.reference, args.mapping, raw, args.pin)
         code, stage = invoke(binary(tmp), args.check, raw, bytes.fromhex(args.pin), changes=changes)
         print(stage)
         return code

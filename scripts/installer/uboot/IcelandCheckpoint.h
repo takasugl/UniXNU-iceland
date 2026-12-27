@@ -9,6 +9,31 @@ namespace iceland_volume {
 constexpr size_t kCheckpointScratch = 8192;
 using ReadPage = bool (*)(void *, uint64_t absoluteDiskPage, uint8_t *out);
 
+// Coordinates are absolute logical 4096-byte disk pages. A snapshot records
+// one inspected checkpoint, never authority to mount or change the store.
+struct Slot {
+    uint64_t oid, xid, page;
+    uint8_t uuid[16], group[16];
+    uint32_t role;
+};
+struct Snapshot {
+    uint8_t container[16];
+    uint64_t xid, omap, leaf;
+    Slot slots[4];
+};
+
+inline bool sameSnapshot(const Snapshot &a, const Snapshot &b) {
+    if (!a.xid || a.xid != b.xid || a.omap != b.omap || a.leaf != b.leaf ||
+        memcmp(a.container, b.container, sizeof(a.container))) return false;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto &s = a.slots[i], &t = b.slots[i];
+        if (s.oid != t.oid || s.xid != t.xid || s.page != t.page || s.role != t.role ||
+            memcmp(s.uuid, t.uuid, sizeof(s.uuid)) || memcmp(s.group, t.group, sizeof(s.group)))
+            return false;
+    }
+    return true;
+}
+
 namespace checkpoint {
 constexpr uint64_t mainPage = 262400, blocks = 78380800 - mainPage;
 // Main container layout of the pinned image. Never let a modified block
@@ -17,7 +42,7 @@ constexpr uint64_t desc = 3538320, dataStart = 3529017;
 constexpr unsigned descriptors = 96, dataBlocks = 8976;
 static_assert(dataStart+dataBlocks <= desc && desc+descriptors < blocks, "ring geometry");
 
-inline uint16_t u16(const uint8_t *p) { return uint16_t(p[0]) | uint16_t(p[1]) << 8; }
+inline uint16_t u16(const uint8_t *p) { return uint16_t(p[0] | uint16_t(p[1]) << 8); }
 inline uint32_t u32(const uint8_t *p) { return uint32_t(u16(p)) | uint32_t(u16(p+2)) << 16; }
 inline uint64_t u64(const uint8_t *p) { return uint64_t(u32(p)) | uint64_t(u32(p+4)) << 32; }
 inline bool empty(const uint8_t *p, size_t n) {
@@ -56,7 +81,7 @@ inline bool geometry(const uint8_t *nx, uint64_t xid) {
         return false;
     for (unsigned i = 0; i < 4; ++i) {
         const uint64_t oid = u64(nx+184+8*i);
-        if (!oid || oid >= u64(nx+88)) return false;
+        if (oid < 1024 || oid >= u64(nx+88)) return false;
         for (unsigned j = 0; j < i; ++j) if (u64(nx+184+8*j) == oid) return false;
     }
     return true;
@@ -69,9 +94,11 @@ inline bool checkpointMap(const uint8_t *p, const uint8_t *nx, uint64_t address,
     for (unsigned i = 0; i < count; ++i) {
         const auto *m = p+40+40*i;
         const uint64_t oid = u64(m+24);
-        if (!oid || u32(m+8) != 4096 || u32(m+12) || u64(m+16) ||
+        if (oid < 1024 || oid >= u64(nx+88) || u32(m+8) != 4096 || u32(m+12) || u64(m+16) ||
             u64(m+32) != dataStart+(u32(nx+144)+i)%dataBlocks) return false;
         for (unsigned j = 0; j < i; ++j) if (u64(p+64+40*j) == oid) return false;
+        // The container allocates both ephemeral and virtual object IDs.
+        for (unsigned j = 0; j < 4; ++j) if (oid == u64(nx+184+8*j)) return false;
         switch (u32(m)) {
         case 0x80000005:
             if (space || u32(m+4) || oid != u64(nx+152)) return false;
@@ -144,9 +171,11 @@ inline bool volume(const uint8_t *p, const Location &v, unsigned slot, const Vol
 // zero-fill sparse holes. read() returns true only for a full page. The map
 // and its immutable backing, scratch, reader state and output are disjoint.
 // The caller separately checks content and any trusted minimum transaction.
+// On failure result is cleared and the legacy xid output stays unchanged.
 inline bool checkpointMatches(const VolumeMap &map, ReadPage read, void *context, void *scratch,
-                              size_t bytes, uint64_t *xid = nullptr) {
+                              size_t bytes, uint64_t *xid = nullptr, Snapshot *result = nullptr) {
     using namespace checkpoint;
+    if (result) memset(result, 0, sizeof(*result));
     if (!map.valid() || !read || !scratch || bytes < kCheckpointScratch ||
         bytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(scratch) ||
         !map.permitsWrite(mainPage+desc, descriptors) ||
@@ -180,8 +209,24 @@ inline bool checkpointMatches(const VolumeMap &map, ReadPage read, void *context
     Location refs[4] = {};
     if (!ordinary(leaf) || leaf == omap || !map.permitsWrite(mainPage+leaf, 1) ||
         !read(context, mainPage+leaf, p) || !locations(p, nx, leaf, current, refs)) return false;
-    for (unsigned i = 0; i < 4; ++i)
-        if (!read(context, mainPage+refs[i].page, p) || !volume(p, refs[i], i, map)) return false;
+    Snapshot candidate{};
+    memcpy(candidate.container, nx+72, 16);
+    candidate.xid = current;
+    candidate.omap = mainPage+omap;
+    candidate.leaf = mainPage+leaf;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto &ref = refs[i];
+        if (!read(context, mainPage+ref.page, p) || !volume(p, ref, i, map) ||
+            !memcmp(candidate.container, p+240, 16)) return false;
+        auto &slot = candidate.slots[i];
+        slot.oid = ref.oid;
+        slot.xid = ref.xid;
+        slot.page = mainPage+ref.page;
+        slot.role = u16(p+964);
+        memcpy(slot.uuid, p+240, 16);
+        memcpy(slot.group, p+1008, 16);
+    }
+    if (result) *result = candidate;
     if (xid) *xid = current;
     return true;
 }

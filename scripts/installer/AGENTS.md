@@ -68,7 +68,13 @@ python3 -B uboot/test_volume_map.py
 python3 -B uboot/test_volume_verifier.py
 python3 -B uboot/test_checkpoint.py
 python3 -B uboot/test_boot_audit.py
+python3 -B uboot/test_transition.py
+python3 -B uboot/test_binding.py
+python3 -B uboot/test_media_scan.py
 python3 -B uboot/test_xnu_mounts.py
+# iceland_observed_apfs_role 仅核对设备归属。不得用它代替 iceland_verified_apfs_role。
+# 保持 begin 与 stop 串行。scan 必须在锁外进行，返回后检查是否已撤销。
+# 核对共享元数据的前后状态时，不得推断中间写入顺序或断电恢复结果。
 
 # 设备检查与状态转换
 # 从 App.automatic 追踪到 iceland_probe.py 和 iceland_layout.py。

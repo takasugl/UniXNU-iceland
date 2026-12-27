@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,54 @@ import rehearse_xnu_mounts as mounts
 
 
 class GuardTests(unittest.TestCase):
+    def test_firmlink_rows_and_errors(self):
+        program = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <string.h>
+''' + mounts.LINK_POLICY + r'''
+int main(void) {
+    assert(ice_link_path("/private", "private"));
+    assert(ice_link_path("/a b/d", "a b/d"));
+    assert(!ice_link_path("/private", "Users"));
+    assert(!ice_link_path("/../private", "../private"));
+    assert(!ice_link_path("/a//b", "a//b"));
+    assert(!ice_link_path("/a/.", "a/."));
+    assert(!ice_link_path("/dir/", "dir/"));
+    assert(ice_optional_source("/AppleInternal", ENOENT));
+    assert(!ice_optional_source("/Applications", ENOENT));
+    assert(!ice_optional_source("/private", ENOENT));
+    assert(!ice_optional_source("/AppleInternal", EIO));
+    assert(!ice_optional_source("/AppleInternal", ELOOP));
+    assert(!ice_optional_source("/AppleInternal", ENOTDIR));
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / 'links'
+            subprocess.run(['cc', '-std=c11', '-Werror', '-Wall', '-x', 'c', '-', '-o', exe],
+                           cwd=folder, input=program, text=True, check=True, timeout=45)
+            subprocess.run([exe], cwd=folder, check=True, timeout=5)
+
+    def test_pair_requires_real_observation_and_unresolved_authority(self):
+        expected = ['0000000000000010 (__TEXT,__text) external _' + n for n in mounts.PAIRED]
+        expected += ['(undefined) external _' + n for n in mounts.UNRESOLVED]
+        mounts.check_pair('\n'.join(expected))
+        for i, name in enumerate(expected):
+            for replacement in ('', name.replace(' external ', ' weak external '), name + '\n' + name):
+                with self.subTest(name=name, bad=replacement), self.assertRaises(ValueError):
+                    mounts.check_pair('\n'.join(expected[:i]+[replacement]+expected[i+1:]))
+        for extra in ('_opd_ufs_unixnu_write', '_iceland_create_ufs_window', '_opd2513_ufs_checkpoint',
+                      '_opd2513_ufs_heartbeat_flush', '_iceland_verified_apfs_role'):
+            with self.assertRaises(ValueError):
+                mounts.check_pair('\n'.join(expected + ['0000000000000020 (__TEXT,__text) external '+extra]))
+
+    def test_pair_requires_map_and_digest_together(self):
+        with self.assertRaisesRegex(ValueError, 'both'):
+            mounts.rehearse(Path('/missing'), mapping=Path('/missing'))
+        with self.assertRaisesRegex(ValueError, 'both'):
+            mounts.rehearse(Path('/missing'), pin='0'*96)
+
     def test_foreign_inputs(self):
         with self.assertRaises(ValueError):
             mounts.transform(b'int main(void) { return 0; }')
@@ -44,6 +93,8 @@ class GuardTests(unittest.TestCase):
 
     def test_refuses_nonlocal_identity(self):
         self.assertIn('iceland_verified_apfs_role(root, target, identifier, role) == 1', mounts.GATES)
+        self.assertIn('iceland_observed_apfs_role', mounts.REQUIRED)
+        self.assertIn('iceland_observed_apfs_role(root, target, identifier, role) == 1 &&', mounts.GATES)
         self.assertIn('actual != expected', mounts.GATES)
         self.assertIn('VFSATTR_IS_SUPPORTED(&attrs, f_uuid)', mounts.GATES)
         self.assertIn('link == file', mounts.GATES)
@@ -88,6 +139,12 @@ class Plus37Trial(unittest.TestCase):
         self.assertIn('ice_recheck(', data)
         self.assertIn('if (cache_error) panic(', code)
         self.assertIn('if (data_error) panic(', code)
+        self.assertNotIn('opd2513_ufs_checkpoint(', code)
+        self.assertIn('"/sbin/launchd", init_envp', code)
+        link = code[code.index('native_owner_data_firmlinks(vfs_context_t'):code.index('ice_seed(uint64_t')]
+        self.assertLess(link.index('ice_optional_source(line, result)'), link.index('vnode_lookup(target_path'))
+        self.assertLess(link.index('if (source) vnode_put(source)'), link.index('if (result) { error = result;'))
+        self.assertEqual(link.count('skipped++; continue;'), 1)
 
     def test_owner_and_compiler(self):
         header = mounts._header(self.inputs[mounts.OWNER])
@@ -113,6 +170,7 @@ class Plus37Trial(unittest.TestCase):
         self.assertTrue(result['arm64e_compiled'])
         self.assertEqual(result['new_warnings'], 0)
         self.assertEqual(result['required_provider'], 'iceland_verified_apfs_role')
+        self.assertFalse(result['storage_pair_linked'])
         for flag in ('linked', 'boot_authorized', 'device_tested'):
             self.assertIs(result[flag], False)
 

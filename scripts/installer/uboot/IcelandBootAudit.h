@@ -73,7 +73,8 @@ struct Pinned {
 template <class Reader>
 Result check(const iceland_system::Window &window, const persist::Overlay &layout, Reader &reader,
              const uint8_t *data, size_t length, const uint8_t (&pin)[48],
-             const Sha384Stream &sha, void *scratch, size_t scratchBytes) {
+             const Sha384Stream &sha, void *scratch, size_t scratchBytes, Snapshot *result = nullptr) {
+    if (result) *result = {};
     if (!window.opened || !window.ready || !window.installed || window.installed > layout.present ||
         layout.present > iceland_system::kMaxPresent || !scratch || scratchBytes != kScratch ||
         !sha.begin || !sha.update || !sha.finish) return Result::Invalid;
@@ -81,13 +82,14 @@ Result check(const iceland_system::Window &window, const persist::Overlay &layou
     VolumeMap map;
     if (!map.load(data, length, Pinned::match, &trusted)) return Result::Map;
     Disk<Reader> disk(layout, reader);
-    uint64_t before = 0, after = 0;
-    if (!checkpointMatches(map, Disk<Reader>::single, &disk, scratch, scratchBytes, &before) ||
-        !before) return Result::Before;
+    Snapshot before{}, after{};
+    if (!checkpointMatches(map, Disk<Reader>::single, &disk, scratch, scratchBytes, nullptr, &before))
+        return Result::Before;
     if (!VolumeVerifier::verify(data, length, pin, sizeof(pin), sha, Disk<Reader>::read,
                                 &disk, scratch, scratchBytes)) return Result::Contents;
-    if (!checkpointMatches(map, Disk<Reader>::single, &disk, scratch, scratchBytes, &after) ||
-        before != after) return Result::After;
+    if (!checkpointMatches(map, Disk<Reader>::single, &disk, scratch, scratchBytes, nullptr, &after) ||
+        !sameSnapshot(before, after)) return Result::After;
+    if (result) *result = after;
     return Result::Complete;
 }
 

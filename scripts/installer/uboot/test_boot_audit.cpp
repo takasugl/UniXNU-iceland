@@ -16,6 +16,7 @@
 #include <vector>
 #include "test_sha384.h"
 #include "IcelandBootAudit.h"
+#include "IcelandBinding.h"
 
 using namespace iceland_system;
 using iceland_audit::Result;
@@ -26,6 +27,8 @@ struct Reader {
     std::map<uint64_t, Page> pending = {};
     iceland_volume::VolumeMap policy;
     unsigned bitmaps = 0;
+    unsigned payloads = 0;
+    bool loseSecond = false, failPayload = false, failBitmap = false, stopped = false;
     unsigned pass = 0;
     bool interrupt = false;
     bool read(uint64_t b, uint32_t n, void *out) {
@@ -40,13 +43,25 @@ struct Reader {
     // The physical input is permanently read-only. Stage a bounded delta
     // in memory for one final-state rehearsal, never forward a disk write.
     bool write(uint64_t b, uint32_t count, const void *data) {
+        assert(!stopped);
         if (!window.permits(b, count, true) || !policy.valid() || count != 1 || !data) return false;
         if (b < kPayload) {
             Page previous;
             if (!read(b, 1, previous.data()) ||
                 !policy.permitsBitmapChange(b-1, previous.data(), data, 4096)) return false;
             ++bitmaps;
-        } else if (!policy.permitsWrite(b-kPayload, 1)) return false;
+            if (bitmaps == 2 && failBitmap) {
+                stopped = true;
+                return false;
+            }
+        } else {
+            if (!policy.permitsWrite(b-kPayload, 1)) return false;
+            if (++payloads == 2 && failPayload) {
+                stopped = true;
+                return false;
+            }
+            if (payloads == 2 && loseSecond) return true;
+        }
         memcpy(pending[b].data(), data, 4096);
         return true;
     }
@@ -60,6 +75,9 @@ int main(int argc, char **argv) {
     assert(io.fd > 2 && !fstat(io.fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
            st.st_size == (300LL<<30) && (fcntl(io.fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
     io.interrupt = !strcmp(argv[2], "late");
+    io.failPayload = !strcmp(argv[2], "fail-payload");
+    io.failBitmap = !strcmp(argv[2], "fail-bitmap");
+    io.loseSecond = !strcmp(argv[2], "lost-data");
     uint8_t pin[48];
     uint32_t size;
     assert(fread(pin, 1, sizeof(pin), stdin) == sizeof(pin) && fread(&size, 4, 1, stdin) == 1);
@@ -74,10 +92,15 @@ int main(int argc, char **argv) {
         return 1;
     }
     Hash sha;
+    iceland_volume::Snapshot before{}, after{};
     Result result = iceland_audit::check(io.window, overlay, io, map.data(), map.size(), pin,
-                                        sha.stream(), scratch.data(), scratch.size());
-    if (!strcmp(argv[2], "replay")) {
+                                        sha.stream(), scratch.data(), scratch.size(), &before);
+    assert((result == Result::Complete) == (before.xid != 0));
+    if (!strcmp(argv[2], "replay") || io.failPayload || io.failBitmap || io.loseSecond) {
         if (result != Result::Complete) return 1;
+        iceland_audit::Disk<Reader> view(overlay, io);
+        Reader::Page oldNX, newNX;
+        assert(view.single(&view, kMain, oldNX.data()));
         const auto stream = sha.stream();
         iceland_audit::Pinned trusted{stream, pin};
         assert(io.policy.load(map.data(), map.size(), iceland_audit::Pinned::match, &trusted));
@@ -85,10 +108,22 @@ int main(int argc, char **argv) {
         assert(fread(&steps, 4, 1, stdin) == 1 && steps && steps <= 8192);
         uint64_t previous = 0;
         Reader::Page data;
+        std::map<uint64_t, Reader::Page> expected;
+        const auto initial = overlay.present;
         for (unsigned i = 0; i < steps; ++i) {
             uint64_t page;
             assert(fread(&page, 8, 1, stdin) == 1 && fread(data.data(), 1, 4096, stdin) == 4096);
+            if (io.failPayload || io.failBitmap) {
+                assert(view.single(&view, page, expected[page].data()));
+            } else expected[page] = data;
             if (page <= previous || !overlay.writePage(io, page, data.data())) {
+                if (io.stopped) {
+                    // Only the private staging area is discarded. This test
+                    // cannot roll back writes to actual persistent storage.
+                    assert(i == 1 && i+1 == steps && !io.pending.empty());
+                    io.pending.clear();
+                    break;
+                }
                 puts("protected write");
                 return 1;
             }
@@ -102,9 +137,27 @@ int main(int argc, char **argv) {
         assert(io.window.open(kFirst, kLast, kBlocks, kPages*4096, kIdentity) &&
                overlay.open(io, kPages, kIdentity, false, bits.data()) == persist::Open::Resumed &&
                io.window.resume(overlay, true, 2, 1, 1, io, scratch.data()));
+        for (const auto &item : expected) {
+            if (!view.single(&view, item.first, data.data()) || data != item.second) {
+                puts("readback");
+                return 1;
+            }
+        }
         result = iceland_audit::check(io.window, overlay, io, map.data(), map.size(), pin,
-                                     sha.stream(), scratch.data(), scratch.size());
+                                     sha.stream(), scratch.data(), scratch.size(), &after);
         if (result == Result::Complete) {
+            if (io.stopped) {
+                assert(overlay.present == initial && iceland_volume::sameSnapshot(before, after));
+                puts("restored");
+                return 1;
+            }
+            if (!view.single(&view, kMain, newNX.data()) ||
+                !iceland_volume::validContainerAdvance(before, after, oldNX.data(), newNX.data(), oldNX.size())) {
+                puts("transition");
+                return 1;
+            }
+            fprintf(stderr, "checked transition %llu -> %llu\n",
+                    (unsigned long long)before.xid, (unsigned long long)after.xid);
             fprintf(stderr, "memory-only replay pages=%u bitmap writes=%u\n", steps, io.bitmaps);
         }
     }

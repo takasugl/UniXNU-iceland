@@ -143,6 +143,33 @@ class CheckpointTests(unittest.TestCase):
             seal(pages[LEAF])
             self.check(pages)
 
+    def test_moved_omap_and_leaf_use_absolute_snapshot_pages(self):
+        pages = fixture()
+        pages[310] = pages.pop(OMAP)
+        pages[315] = pages.pop(LEAF)
+        for index, offset, address in ((0, 160, 310), (310, 8, 310), (310, 48, 315), (315, 8, 315)):
+            struct.pack_into('<Q', pages[index], offset, address)
+            seal(pages[index])
+        pages[DESC+1] = pages[0].copy()
+        self.check(pages, True)
+
+    def test_volume_identity_cannot_alias_container_or_ephemeral_object(self):
+        for index in VOLUMES:
+            pages = fixture()
+            pages[0][72:88] = pages[index][240:256]
+            pages[DESC+1] = seal(pages[0]).copy()
+            self.check(pages)
+        for oid in (1, 1026, 1027, 1028, 1029, 4096, (1 << 64)-1):
+            pages = fixture()
+            struct.pack_into('<Q', pages[DESC], 40+40+24, oid)
+            seal(pages[DESC])
+            self.check(pages)
+        for index in VOLUMES:
+            pages = fixture()
+            pages[index][40] ^= 16
+            seal(pages[index])
+            self.check(pages)
+
     def test_corrupt_or_ambiguous_checkpoint(self):
         pages = fixture()
         pages[DESC+10] = pages[0].copy()

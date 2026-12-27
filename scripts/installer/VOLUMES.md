@@ -67,7 +67,7 @@ ICE_VOLUME_REFERENCE="$ERHAI" ICE_VOLUME_MKAPFS="$MKAPFS" \
 只读实验构建把与该次组装匹配的映射放进私有存储驱动。构建者须从独立可信记录取得整图摘要，不能从待验证盘取得。主机可用相同的 C++ 代码读取测试存储文件，模拟启动阶段的检查。
 
 1. `IcelandSystemDisk.h` 限制外层存储和 GPT 边界。读取存在位图时跳过未分配页，未置位的旧内容不会参与认证。
-2. `IcelandCheckpoint.h` 扫描全部 96 个描述块，校验最新检查点与容器首块是否一致。逐卷核对对象映射、角色和卷组。即使内容一样，也拒绝把 System 或 Preboot 改指向其他位置。当前只支持已验证的单叶对象映射和固定几何参数。
+2. `IcelandCheckpoint.h` 扫描全部 96 个描述块，校验最新检查点与容器首块是否一致。逐卷核对对象映射、角色和卷组。即使内容一样，也拒绝把 System 或 Preboot 改指向其他位置。四卷都通过后才返回完整快照。当前只支持已验证的单叶对象映射和固定几何参数。
 3. `IcelandVolumeVerifier.h` 核对整图及两个卷的 SHA-384。`IcelandBootAudit.h` 通过实际存在位图读取保护区间。读完再次核对检查点和事务号。调用方必须在整个检查期间保持视图不变。
 4. `build_volume_audit.py` 在临时构建目录中处理固定版本的存储代码，强制只读并在注册设备前执行上述检查。试编时移除旧窗口的创建、写入与同步路径，关闭写缓存、日志刷盘和定时重启。检查整个存储库中引用的板级接口，仅接受初始化、读盘和 GPT 检查。此检查没有覆盖完整内核，也不为 XNU 授予挂载许可。
 
@@ -77,17 +77,29 @@ ICE_VOLUME_REFERENCE="$ERHAI" ICE_VOLUME_MKAPFS="$MKAPFS" \
 python3 -B uboot/test_volume_verifier.py
 python3 -B uboot/test_checkpoint.py
 python3 -B uboot/test_boot_audit.py
+python3 -B uboot/test_transition.py
+python3 -B uboot/test_binding.py
+python3 -B uboot/test_media_scan.py
 python3 -B uboot/test_boot_audit.py --check "$LAB/trial/store" \
   --mapping "$LAB/trial.map" --pin "$MAP_SHA384"
 ICE_PLUS37_TREE="$TREE" python3 -B uboot/test_xnu_mounts.py
+python3 -B uboot/rehearse_xnu_mounts.py "$TREE" --mapping "$LAB/trial.map" --pin "$MAP_SHA384"
 python3 -B uboot/build_volume_audit.py --tree "$TREE" --out "$LAB/StorageAudit.a" \
   --mapping "$LAB/trial.map" --pin "$MAP_SHA384"
 ```
 
-可在 `test_boot_audit.py --check` 的参数末尾加 `--compare "$LAB/trial/disk" "$LAB/changed"`。第二份盘须为第一份的独立测试副本。先校验原始存储，再比较最多 8,192 个变化页。测试使用真实的 PersistOverlay 在内存中重放最终差异，检查写入和位图边界，丢弃内存位图后重开并完整复验。两个输入都只读。这项演练不包含真实写入顺序、同时访问、掉电或设备缓存行为。
+可在 `test_boot_audit.py --check` 的参数末尾加 `--compare "$LAB/trial/disk" "$LAB/changed" --reference "$ERHAI"`。第二份盘须为第一份的独立测试副本。提供参考实现时还会重新遍历两个状态的文件分配区间、卷范围和空闲区。比较最多 8,192 个变化页。使用 PersistOverlay 在内存中重放最终差异，检查写入和位图边界，丢弃内存位图后重开并逐页回读。输入文件均只读。
+
+`IcelandTransition.h` 比较两次已完成校验的检查点，要求事务号前进，容器、卷组、角色、对象身份和受保护卷保持一致。单次提交和跨多次提交的判断不同，多次写入后同一个对象可以重新使用旧页。测试会注入写入失败、位图更新失败和静默丢页。丢弃内存暂存区可以恢复原始视图，不能据此推断实际写入顺序、并发安全、掉电恢复或跨启动防回滚。
+
+## rc11 如何核对同一块盘
+
+在只读试编中，NativeRamBlock 注册前把本次设备的注册表编号和磁盘快照一起登记。XNU 调用 `iceland_observed_apfs_role` 时，`IcelandMediaScan.h` 在存储锁外连续两次遍历已发布的 IOMedia，核对四卷、所属容器、物理介质的父链与设备编号。`IcelandBinding.h` 还会核对请求的根设备、目标设备、卷标识和角色。首次绑定后若缺卷、换盘或驱动停止，旧结果立即失效。设备编号只在当前启动中使用。模拟注册表不能证明真机会按相同顺序和属性发布所有卷。
+
+可选的部分链接使用本地构建的 arm64e 只读驱动和 XNU 挂载代码。在临时目录核对两部分之间的接口和必要的外部依赖，然后删除中间结果。试编保留挂载身份验证，额外移除启动 launchd 前的日志刷盘。只允许在查找源目录时跳过缺失的 `/AppleInternal`，已有源的目标缺失、链接冲突或读盘错误均中止。仅适用于本次验证的 26C5035r 目录表。
 
 ## 启动仍待接通
 
-`rehearse_xnu_mounts.py` 仅在临时目录中对原版和调整后的 XNU 挂载代码做对照编译。新代码要求只读 System 和 Preboot、可写 Data 和 VM，挂载后回查卷身份、系统缓存、Safari 路径和目录映射。它强制依赖 `iceland_verified_apfs_role`。该运行时接口尚未接通，必须在整个挂载期间验证同一设备、当前卷角色、可信来源和共享元数据。只读检查完成不代表此条件已满足。两份试编结果不能直接链接成可用的启动内核。
+`rehearse_xnu_mounts.py` 会对照编译原版与调整后的 XNU 挂载代码。新代码要求只读 System 和 Preboot、可写 Data 和 VM，挂载后回查卷身份、系统缓存、Safari 路径和目录映射。即使 `storage_pair_linked` 为真，完整内核链接、启动授权和实机验证仍未完成。旧根卷和清单认证仅识别 IcelandUfsWindow。新布局还需要可信的逐机映射来源、真正的根卷和 Preboot 认证、强制依赖的 `iceland_verified_apfs_role` 和覆盖整个挂载期的共享元数据保护。四卷归属检查不能单独授予挂载许可。
 
 `uboot/system-disk.patch` 仅应用于固定基线的临时构建副本。配合 `IcelandSystemDisk.h` 和 `iceland-system-ufs.patch` 测试单个 NativeRamBlock 的 UFS 边界和位图重开。禁止与旧版独立 Data 补丁叠加。旧版 XNU 仍按三个只读窗口核对根卷和缓存，使用不同的挂载路径。新盘必须把系统卷、Preboot、设备身份、共享元数据和可信内容绑定，并在整个使用期间执行写保护。不能用固定 UUID、占位摘要或无条件放行代替核验。实际系统启动之前，仍须验证根卷认证、缓存加载、Data 挂载、新版引导配对、备份恢复和机身回退。

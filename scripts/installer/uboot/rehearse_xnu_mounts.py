@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Compile one disposable plus37 kern_exec.o. Never links, boots or installs.
+"""Compile a disposable plus37 mount trial. Never boots or installs.
 
-Run on the local Mac with the original generated tree as the sole argument.
+Run on the local Mac with the original generated tree. Supplying a private
+map and its independent digest also exercises a relocatable partial link
+against the locally built storage audit. Never produces a linked kernel.
 The caller supplies trusted local XNU headers and Xcode. Only the audited
 translation unit, generated owner definitions and compile command are accepted.
 Reference for Preboot and dyld: yzddmr6/onepluspad-2pro-macos v0.16.0.
@@ -23,6 +25,8 @@ import subprocess
 import tempfile
 import uuid
 
+import build_volume_audit as audit
+
 
 XNU = Path('.cache/xnu-work')
 EXEC = XNU / 'bsd/kern/kern_exec.c'
@@ -40,10 +44,15 @@ PINS = {
     XNU / 'bsd/vfs/vfs_syscalls.c': '611c791a79152582812da21380c9b885d4a94f33fd4ecf4ab789b2284f14b21b',
     XNU / 'iokit/bsddev/IOKitBSDInit.cpp': '5cc55d800c6e141e1f2cf7ed060f4c51b780d79460091c8ae64e68e5a64510fd',
 }
-REQUIRED = ('iceland_verified_apfs_role', 'native_verified_block_volume_device',
+REQUIRED = ('iceland_verified_apfs_role', 'iceland_observed_apfs_role', 'native_verified_block_volume_device',
             'native_verified_block_root_authorized', 'native_owner_publish_boot_manifest',
             'native_ram_block_volume_seed', 'vfs_getattr', 'vfs_devvp', 'kernel_mount',
             'vfs_isswapmount', 'vfs_setmntsystem', 'vnode_lookup', 'vnode_getfirmlink', 'mount')
+PAIRED = ('iceland_observed_apfs_role', 'iceland_forget_media', 'iceland_system_resume',
+          'native_verified_block_volume_device', 'native_verified_block_root_authorized',
+          'native_verified_block_manifest_sha384', 'native_ram_block_volume_seed')
+UNRESOLVED = ('iceland_verified_apfs_role', 'native_owner_publish_boot_manifest',
+              'opd_ufs_unixnu_init', 'opd_ufs_unixnu_gpt_check', 'opd_ufs_unixnu_read')
 
 
 def _require(ok, reason):
@@ -99,11 +108,13 @@ enum { ICE_SYSTEM_ROLE = 1, ICE_VM_ROLE = 8, ICE_PREBOOT_ROLE = 16, ICE_DATA_ROL
  * lifetime protection of all metadata needed to maintain those bindings.
  * Data and VM are mutable. Neither can grant read-only root authority. */
 extern int iceland_verified_apfs_role(dev_t root, dev_t target, const char *uuid, uint32_t role);
+extern int iceland_observed_apfs_role(dev_t root, dev_t target, const char *uuid, uint32_t role);
 
 static bool
 ice_role(dev_t root, dev_t target, const char *identifier, uint32_t role)
 {
 	return root != NODEV && target != NODEV && ((target == root) == (role == ICE_SYSTEM_ROLE)) &&
+	    iceland_observed_apfs_role(root, target, identifier, role) == 1 &&
 	    iceland_verified_apfs_role(root, target, identifier, role) == 1;
 }
 
@@ -219,6 +230,30 @@ ice_recheck(dev_t root)
 '''
 
 
+LINK_POLICY = r'''
+/* Fixed 26C5035r profile. No absolute target or cross-directory alias. */
+static bool
+ice_link_path(const char *source, const char *relative)
+{
+	if (source[0] != '/' || strcmp(source + 1, relative)) return false;
+	for (const char *p = relative; ; ) {
+		const char *next = strchr(p, '/');
+		size_t n = next ? (size_t)(next - p) : strlen(p);
+		if (!n || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) return false;
+		if (!next) break;
+		p = next + 1;
+	}
+	return true;
+}
+
+static bool
+ice_optional_source(const char *path, int lookup_error)
+{
+	return lookup_error == ENOENT && !strcmp(path, "/AppleInternal");
+}
+'''
+
+
 FIRMLINK = r'''
 		/* Resolve the source on System itself even if APFS has already
 		 * paired the directories. Never retarget an existing firmlink. */
@@ -227,6 +262,7 @@ FIRMLINK = r'''
 		    CAST_USER_ADDR_T(line), ctx);
 		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
 		int result = namei(&nd);
+		if (ice_optional_source(line, result)) { skipped++; continue; }
 		if (!result) {
 			source = nd.ni_vp;
 			nameidone(&nd);
@@ -252,7 +288,7 @@ def transform(source):
     """Use inclusive line numbers of exactly one pinned translation unit."""
     lines = _check(EXEC, source).decode().splitlines(keepends=True)
     edits = [
-        (8072, 8071, 'extern int native_verified_block_root_authorized(dev_t);\n' + GATES),
+        (8072, 8071, 'extern int native_verified_block_root_authorized(dev_t);\n' + GATES + LINK_POLICY),
         (8080, 8084, 'static dev_t ice_root_device = NODEV;\n'),
         (8094, 8094, ''),
         (8108, 8122, '''
@@ -292,8 +328,12 @@ def transform(source):
         (9246, 9245, '''
 	if (vnode_mount(list) != vnode_mount(rootvnode) || vnode_vtype(list) != VREG) { error = EAUTH; goto done; }
 '''),
+        (9259, 9259, '\t\tif (!relative) { error = EAUTH; goto done; }\n'),
+        (9261, 9260, '\t\tif (!ice_link_path(line, relative)) { error = EAUTH; goto done; }\n'),
+        (9262, 9262, lines[9261].replace('skipped++; continue;', 'error = ENAMETOOLONG; goto done;')),
         (9264, 9268, FIRMLINK),
-        (9271, 9270, '\t\tif (result == EAUTH) { error = result; goto done; }\n'),
+        (9271, 9276, '\t\tif (result) { error = result; goto done; }\n'),
+        (9280, 9280, '\tif (!has_private || skipped > 1 || linked + skipped != 19) error = EAUTH;\n'),
         (9292, 9443, WRITABLE),
         (9594, 9620, ''),  # drop apfs_boot_util overlay
         (9669, 9669, '\tchar device_path[64] = {0};\n'),
@@ -320,6 +360,7 @@ def transform(source):
         (9725, 9730, ''),
         (9733, 9733, '\tif (!error && !ice_recheck(root)) error = EAUTH;\n'),
         (9886, 9889, ''.join(lines[9885:9889]).replace('SystemOS', 'Preboot')),
+        (9934, 9934, ''),  # Omit the pre-launchd UFS log flush from this read-only trial only.
     ]
     for start, stop, text in reversed(edits):
         lines[start-1:stop] = [text]
@@ -374,7 +415,42 @@ def _compile(tree, inputs, work, unified):
             for i, line in enumerate(lines) if 'warning:' in line]
 
 
-def rehearse(tree):
+def check_pair(lines):
+    # Require strong definitions exactly once. The legacy native_verified
+    # functions still only understand old windows. Their presence is not
+    # evidence that they would authenticate any unified volume.
+    symbols = {}
+    for line in lines.splitlines():
+        if line.strip():
+            symbols.setdefault(line.split()[-1], []).append(line.strip())
+    audit.check_symbols('\n'.join(symbols))
+    for name in PAIRED + UNRESOLVED:
+        matches = symbols.get('_'+name, [])
+        _require(len(matches) == 1, 'ambiguous paired symbol: '+name)
+        if name in PAIRED:
+            _require(re.fullmatch(r'[0-9a-fA-F]{16} \(__TEXT,__text\) external _'+name, matches[0]),
+                     'missing provider: '+name)
+        else:
+            _require(matches[0] == '(undefined) external _'+name, 'unexpected substitute: '+name)
+
+
+def _pair(tree, work, mapping, pin):
+    archive = work / 'StorageAudit.a'
+    audit.build(tree, Path(mapping), pin, archive)
+    trial = work / 'trial'
+    settings = dict(cwd=trial, env={'PATH': '/usr/bin:/bin', 'TMPDIR': str(trial),
+                                    'HOME': str(trial), 'LC_ALL': 'C'},
+                    stdin=subprocess.DEVNULL, timeout=90)
+    subprocess.run([BIN / 'ld', '-r', '-arch', 'arm64e', '-platform_version', 'ios', '27.0', '27.0',
+                    '-o', 'pair.o', 'kern_exec.o', '-force_load', archive], check=True, **settings)
+    obj = (trial / 'pair.o').read_bytes()
+    _require(obj[:16] == bytes.fromhex('cffaedfe0c000001020000c001000000')
+             and audit.read_map(Path(mapping), pin) in obj, 'wrong architecture, object type or audit map')
+    check_pair(subprocess.check_output([BIN / 'nm', '-m', 'pair.o'], text=True, **settings))
+
+
+def rehearse(tree, *, mapping=None, pin=None):
+    _require((mapping is None) == (pin is None), 'supply both mapping and independent pin')
     tree = Path(tree).resolve(strict=True)
     inputs = {key: _input(tree, key) for key in PINS}
     root = Path(tempfile.gettempdir()).resolve()
@@ -385,12 +461,19 @@ def rehearse(tree):
         original = _compile(tree, inputs, work / 'original', False)
         trial = _compile(tree, inputs, work / 'trial', True)
         _require(original == trial, 'different compiler diagnostics from plus37')
+        if mapping is not None:
+            _pair(tree, work, mapping, pin)
     _require(inputs == {key: _input(tree, key) for key in PINS}, 'build inputs changed')
-    return dict(arm64e_compiled=True, linked=False, boot_authorized=False, device_tested=False,
+    return dict(arm64e_compiled=True, storage_pair_linked=mapping is not None,
+                linked=False, boot_authorized=False, device_tested=False,
                 required_provider=REQUIRED[0], baseline_warnings=len(original), new_warnings=0)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tree', type=Path)
-    print(json.dumps(rehearse(parser.parse_args().tree)))
+    parser.add_argument('--mapping', type=Path)
+    parser.add_argument('--pin')
+    args = parser.parse_args()
+    os.umask(0o077)
+    print(json.dumps(rehearse(args.tree, mapping=args.mapping, pin=args.pin)))

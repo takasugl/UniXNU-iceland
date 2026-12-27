@@ -26,7 +26,8 @@ PINS = {
     'IcelandUfsApi.h': '34feddaa50ad476bdac4cf9d9bf8840663ce5e37877683fa2d5a0ba3d0b7b50c',
 }
 HEADERS = ('IcelandSystemDisk.h', 'IcelandVolumeMap.h', 'IcelandVolumeVerifier.h',
-           'IcelandCheckpoint.h', 'IcelandBootAudit.h')
+           'IcelandCheckpoint.h', 'IcelandBootAudit.h', 'IcelandTransition.h',
+           'IcelandBinding.h', 'IcelandMediaScan.h')
 RECORD = 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 
 CHECK = r'''    SHA384_CTX stateStorage{};
@@ -42,15 +43,47 @@ CHECK = r'''    SHA384_CTX stateStorage{};
             return true;
         }
     };
+    iceland_volume::Snapshot snapshot{};
     const auto verdict = iceland_audit::check(g_system, overlay, io, iceland_audit_map,
-        sizeof(iceland_audit_map), iceland_audit_pin, sha, scratch, iceland_audit::kScratch);
-    if (verdict != iceland_audit::Result::Complete) {
+        sizeof(iceland_audit_map), iceland_audit_pin, sha, scratch, iceland_audit::kScratch, &snapshot);
+    iceland_ufs_io_lock();
+    const bool ready = verdict == iceland_audit::Result::Complete && g_binding.begin(registryID, snapshot);
+    if (ready) __atomic_store_n(&g_observable, true, __ATOMIC_RELEASE);
+    iceland_ufs_io_unlock();
+    if (!ready) {
         g_system.ready = false;
         IOLog("IcelandUfs: volume audit rejected at stage %u\n", unsigned(verdict));
         return false;
     }
-    // No UFS write enable, even after a successful audit.
+    // This publishes only the immutable audit identity. APFS has yet to
+    // discover the four volumes. There is no write enable or grant here.
     return true;
+}
+
+void iceland_forget_media(uint64_t registryID)
+{
+    iceland_ufs_io_lock();
+    if (g_binding.stop(registryID)) __atomic_store_n(&g_observable, false, __ATOMIC_RELEASE);
+    iceland_ufs_io_unlock();
+}
+
+int iceland_observed_apfs_role(dev_t root, dev_t target, const char *uuid, uint32_t role)
+{
+    if (!__atomic_load_n(&g_observable, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t provider = 0;
+    iceland_volume::Snapshot snapshot{};
+    iceland_ufs_io_lock();
+    const bool started = g_binding.request(provider, snapshot);
+    iceland_ufs_io_unlock();
+    if (!started) return 0;
+    iceland_media::Media media[4]{};
+    const bool complete = iceland_media::scan(provider, snapshot, media);
+    // stop() during scan retires the observation before it can be used.
+    iceland_ufs_io_lock();
+    const bool observed = g_binding.observe(provider, snapshot, complete, media,
+        static_cast<uint32_t>(root), static_cast<uint32_t>(target), uuid, role);
+    iceland_ufs_io_unlock();
+    return observed ? 1 : 0;
 }
 
 int native_ufs_store_write(uint64_t, uint32_t, const void *) { return 0; }
@@ -134,6 +167,9 @@ def stage(root, raw, pin):
     trim_window(pkg / 'IcelandUfs.cpp')
     for name in HEADERS:
         shutil.copyfile(HERE / name, pkg / name)
+    system = pkg / 'IcelandSystemDisk.h'
+    system.write_text(once(system.read_text(), 'unsigned, uint8_t *);',
+                           'unsigned, uint8_t *, uint64_t);\nextern "C" void iceland_forget_media(uint64_t);'))
     # Generate only in this expendable build directory. Avoid passing map
     # contents to the shell, compiler command line, log or source checkout.
     with (pkg / 'PrivateVolumeMap.h').open('x') as output:
@@ -144,7 +180,11 @@ def stage(root, raw, pin):
             output.write('};\n')
     driver = pkg / 'IcelandSourceStorage.cpp'
     src = once(driver.read_text(), '#include "IcelandSystemDisk.h"',
-               '#include "IcelandBootAudit.h"\n#include "PrivateVolumeMap.h"')
+               '#include "IcelandBootAudit.h"\n#include "IcelandMediaScan.h"\n#include "PrivateVolumeMap.h"')
+    src = once(src, 'static iceland_system::Window g_system = {};',
+               'static iceland_system::Window g_system = {};\nstatic iceland_media::Binding g_binding = {};\n'
+               'static bool g_observable = false;')
+    src = once(src, 'unsigned after, uint8_t *scratch)', 'unsigned after, uint8_t *scratch, uint64_t registryID)')
     # A standalone read-only verifier must not flush diagnostic records or
     # schedule a platform reset. Leave the normal boot driver unchanged.
     src = omit(src, 'static thread_call_t g_hb_call', 'static int verified_volume_query(')
@@ -163,6 +203,9 @@ def stage(root, raw, pin):
     if 'writeBack = true;' in code or 'native_data_write_back = 1;' in code:
         raise SystemExit('Unexpected write cache in audit mode')
     for old, new in (
+        ('native_data_persist_gpt_after, stage))', 'native_data_persist_gpt_after, stage, getRegistryEntryID()))'),
+        ('void NativeRamBlock::stop(IOService *provider)\\n{',
+         'void NativeRamBlock::stop(IOService *provider)\\n{\\n  iceland_forget_media(getRegistryEntryID());'),
         ('reportWriteProtection(bool *value) override { *value = false;',
          'reportWriteProtection(bool *value) override { *value = true;'),
         ('  const uint64_t bytes = count * 512;',
