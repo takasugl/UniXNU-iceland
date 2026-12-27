@@ -9,12 +9,12 @@
 // decision. Recheck the session on *every* request, even a delta hit.
 // Only the observed descriptor order is supported. Reject other writers.
 namespace iceland_volume {
-class TrialDisk {
+template<class Rows> class TrialStorage {
     static constexpr uint64_t sectors = 78381056ULL*8;
     static constexpr size_t scratch = kLiveScratch+4096;
     VolumeMap map_{};
-    PageDelta delta_{};
-    LiveView<TrialDisk> view_{map_,*this};
+    Rows delta_{};
+    LiveView<TrialStorage> view_{map_,*this};
     Snapshot current_{};
     using Run = size_t (*)(void *, uint64_t, uint32_t, void *);
     ReadPage lower_ = nullptr;
@@ -24,7 +24,7 @@ class TrialDisk {
     size_t size_ = 0;
     bool failed_ = false, active_ = false, shared_ = false, vm_ = false;
 
-    friend class LiveView<TrialDisk>;
+    friend class LiveView<TrialStorage>;
     bool read(uint64_t p, uint8_t *out, bool staged) {
         const uint8_t *data;
         if (failed_ || !delta_.lookup(p,staged,data)) return false;
@@ -64,11 +64,11 @@ class TrialDisk {
     }
 
 public:
-    constexpr TrialDisk() = default;
-    TrialDisk(const TrialDisk &) = delete;
-    TrialDisk &operator=(const TrialDisk &) = delete;
+    constexpr TrialStorage() = default;
+    TrialStorage(const TrialStorage &) = delete;
+    TrialStorage &operator=(const TrialStorage &) = delete;
     static constexpr size_t bytesFor(uint32_t rows) {
-        return rows && rows <= 65536 ? scratch+PageDelta::bytesFor(rows) : 0;
+        return rows && rows <= 65536 ? scratch+Rows::bytesFor(rows) : 0;
     }
     bool retire() {
         failed_ = true;
@@ -139,4 +139,6 @@ public:
     size_t count() const { return xid() ? delta_.count() : 0; }
     const uint8_t *records() const { return count() ? delta_.records() : nullptr; }
 };
+using TrialDisk = TrialStorage<PageDelta>;
+using RamTrialDisk = TrialStorage<RamPageDelta>;
 } // namespace iceland_volume

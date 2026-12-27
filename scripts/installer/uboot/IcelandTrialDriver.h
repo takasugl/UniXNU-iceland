@@ -7,10 +7,10 @@
 #include "IcelandTrialDisk.h"
 
 namespace {
-using iceland_volume::TrialDisk;
-static TrialDisk trialDisk{};
+using iceland_volume::RamTrialDisk;
+static RamTrialDisk trialDisk{};
 constexpr uint32_t trialLimit = 16384;
-constexpr size_t trialBytes = TrialDisk::bytesFor(trialLimit);
+constexpr size_t trialBytes = RamTrialDisk::bytesFor(trialLimit);
 static bool trialSystem, trialPreboot, trialData;
 
 static size_t trialRun(void *ctx, uint64_t page, uint32_t n, void *out) {

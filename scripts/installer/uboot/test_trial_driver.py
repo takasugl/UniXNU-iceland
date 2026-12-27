@@ -49,7 +49,7 @@ static std::vector<uint8_t> trialMemory(trialBytes);''')
                        cwd=folder, check=True, timeout=60)
 
     def test_bound_roles_and_barriers(self):
-        for mode in ('early', 'owner', 'data', 'vm', 'resolve', 'wrong', 'loss', 'stop', 'immutable', 'corrupt'):
+        for mode in ('early', 'owner', 'data', 'vm', 'resolve', 'wrong', 'loss', 'stop', 'immutable', 'corrupt', 'reuse'):
             with self.subTest(mode=mode):
                 subprocess.run([self.exe, 'trial-'+mode], cwd=self.exe.parent, input=self.stream,
                                check=True, timeout=20)

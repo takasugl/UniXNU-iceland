@@ -10,7 +10,10 @@ namespace iceland_volume {
 // and locks every operation, including uses of borrowed pointers. A commit
 // publishes to this object only. No persistence, map permission, authentication
 // or checkpoint validation is implied. Enforce those above this layer.
-class PageDelta {
+// Ordered replay must retain every write. The disposable RAM profile
+// instead keeps one pending and one committed row per logical page.
+// End all borrowed reads before staging, aborting or committing.
+template<bool Coalesce> class DeltaStorage {
     static constexpr uint64_t kFirst = 262400, kEnd = 78380800;
     static constexpr size_t kPage = 4096, kRecord = 8+kPage;
     // One-based record numbers. Store the page independently to validate a
@@ -77,6 +80,12 @@ class PageDelta {
         return corrupt();
     }
 
+    bool reject() {
+        finish(false);
+        rejected_ = true;
+        return false;
+    }
+
     // Use the saved bucket numbers, not fresh probes. On rollback a new
     // bucket may become vacant before a colliding entry is restored. Entries
     // predating this batch never depended on those previously vacant slots.
@@ -86,21 +95,32 @@ class PageDelta {
         // A superseded row must still belong to the same bucket and key.
         for (size_t i = committed_; i < used_; ++i) {
             Slot slot;
-            if (!checked(bucketFor(i), slot) || slot.latest <= i || page(record(i)) != slot.key)
+            if (!checked(bucketFor(i), slot) || slot.latest <= i ||
+                (Coalesce && slot.latest != i+1) || page(record(i)) != slot.key)
                 return corrupt();
         }
+        // Validate the entire transaction above before overwriting a prior
+        // version. In RAM mode each bucket occurs just once in this suffix.
+        // Copies only move toward the front, never into an unread row.
+        uint32_t keep = committed_;
         for (size_t i = committed_; i < used_; ++i) {
             size_t bucket = bucketFor(i);
             Slot slot;
             if (!load(bucket, slot)) return false;
-            if (publish) slot.committed = slot.latest;
+            if (publish && Coalesce) {
+                const uint32_t to = slot.committed ? slot.committed-1 : keep++;
+                if (to != i) {
+                    memcpy(record(to), record(i), kRecord);
+                    memcpy(journal_ + size_t(to)*sizeof(bucket), &bucket, sizeof(bucket));
+                }
+                slot.latest = slot.committed = to+1;
+            } else if (publish) slot.committed = slot.latest;
             else if (slot.committed) slot.latest = slot.committed;
             else slot = {};
             save(bucket, slot);
         }
-        if (publish) {
-            committed_ = used_;
-        } else if (used_ != committed_) {
+        if (publish) committed_ = Coalesce ? keep : used_;
+        if (used_ != committed_) {
             memset(record(committed_), 0, size_t(used_-committed_)*kRecord);
             used_ = committed_;
         }
@@ -108,9 +128,9 @@ class PageDelta {
     }
 
 public:
-    constexpr PageDelta() = default;
-    PageDelta(const PageDelta &) = delete;
-    PageDelta &operator=(const PageDelta &) = delete;
+    constexpr DeltaStorage() = default;
+    DeltaStorage(const DeltaStorage &) = delete;
+    DeltaStorage &operator=(const DeltaStorage &) = delete;
 
     static constexpr size_t bytesFor(uint32_t maxWrites) {
         return size_t(maxWrites) > SIZE_MAX/kCost ? 0 : size_t(maxWrites)*kCost;
@@ -136,13 +156,15 @@ public:
         if (!records_ || rejected_ || corrupt_) return false;
         size_t bucket;
         Slot slot;
-        if (!in || kPage > UINTPTR_MAX-reinterpret_cast<uintptr_t>(in) ||
-            !valid(p) || used_ == limit_) {
-            finish(false);
-            rejected_ = true;
-            return false;
-        }
+        if (!in || kPage > UINTPTR_MAX-reinterpret_cast<uintptr_t>(in) || !valid(p) ||
+            (!Coalesce && used_ == limit_)) return reject();
         if (!locate(p, bucket, slot)) return false;
+        // A committed row remains the immutable lower for this checkpoint.
+        if (Coalesce && slot.latest > committed_) {
+            memmove(record(slot.latest-1)+8, in, kPage);
+            return true;
+        }
+        if (Coalesce && used_ == limit_) return reject();
         uint8_t *row = record(used_);
         memmove(row+8, in, kPage);
         for (unsigned i = 0; i < 8; ++i) row[i] = uint8_t(p >> (8*i));
@@ -180,10 +202,13 @@ public:
         return true;
     }
 
-    // Exactly count() rows of [little-endian u64 logical page | 4096 bytes]
-    // in write order, including repeated pages and the current pending batch.
+    // PageDelta exports ordered rows, including repeats and pending writes.
+    // RAM mode counts resident versions only and cannot export a replay log.
     size_t count() const { return corrupt_ ? 0 : used_; }
-    const uint8_t *records() const { return corrupt_ ? nullptr : records_; }
+    const uint8_t *records() const { return Coalesce || corrupt_ ? nullptr : records_; }
 };
+
+using PageDelta = DeltaStorage<false>;
+using RamPageDelta = DeltaStorage<true>;
 
 } // namespace iceland_volume
