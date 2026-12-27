@@ -60,9 +60,13 @@ public:
     // The caller owns the scratch area and the hash state. Both must be
     // separate from the inputs. Each begin() must reset all hash state.
     // No retained pointers or partial success when a volume check fails.
+    // A nonzero payload offset opts into physical 32-page groups for the
+    // immutable boot audit. This reader must permit adjacent logical pages
+    // within the main container and synthesize zeroes for sparse holes.
     static bool verify(const void *mapData, size_t mapSize, const uint8_t *trustedPin, size_t pinSize,
-                       const Sha384Stream &sha, Read read, void *readCtx, void *scratch, size_t scratchBytes) {
-        if (!read || !sha.begin || !sha.update || !sha.finish ||
+                       const Sha384Stream &sha, Read read, void *readCtx, void *scratch, size_t scratchBytes,
+                       uint64_t payloadPages = 0) {
+        if ((payloadPages && scratchBytes != 32*kPage) || !read || !sha.begin || !sha.update || !sha.finish ||
             pinSize != kPin || scratchBytes < kPage || !validBuffer(scratch, scratchBytes) ||
             !validBuffer(mapData, mapSize) || !validBuffer(trustedPin, pinSize) ||
             overlaps(mapData, mapSize, trustedPin, pinSize) ||
@@ -87,15 +91,30 @@ public:
                 !append(sha, raw+offset, kDescriptor) ||
                 !append(sha, raw+offset+kEntry, tableSize)) return false;
             offset += kEntry + tableSize;
+            // Scope the window to this volume. Checkpoints and subsequent
+            // verifications always fetch their own bytes from the reader.
+            uint64_t base = 0, end = 0;
             for (uint64_t i = 0; i < v.range_count; ++i) {
                 Range run;
                 if (!map.range(slot, i, run) || run.start <= kMain || run.start >= kEnd ||
                     !run.count || run.count > kEnd-run.start) return false;
                 while (run.count) {
-                    const uint32_t take = uint32_t(run.count > chunk ? chunk : run.count);
-                    const size_t bytes = take*kPage;
-                    if (read(readCtx, run.start, take, scratch) != bytes ||
-                        !sha.update(sha.ctx, buffer, bytes)) return false;
+                    if (run.start >= end) {
+                        base = run.start;
+                        end = base + (run.count > chunk ? chunk : run.count);
+                        if (payloadPages) {
+                            base -= (base + payloadPages%chunk)%chunk;
+                            end = base + chunk;
+                            if (base <= kMain) base = kMain+1;
+                            if (end > kEnd) end = kEnd;
+                        }
+                        const uint32_t pages = uint32_t(end-base);
+                        if (read(readCtx, base, pages, scratch) != pages*kPage) return false;
+                    }
+                    // Ranges are disjoint and sorted. Skip all unclaimed bytes.
+                    if (run.start < base) return false;
+                    const uint64_t take = run.count < end-run.start ? run.count : end-run.start;
+                    if (!sha.update(sha.ctx, buffer+(run.start-base)*kPage, take*kPage)) return false;
                     run.start += take;
                     run.count -= take;
                 }

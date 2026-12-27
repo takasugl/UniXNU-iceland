@@ -86,7 +86,7 @@ Result check(const iceland_system::Window &window, const persist::Overlay &layou
     if (!checkpointMatches(map, Disk<Reader>::single, &disk, scratch, scratchBytes, nullptr, &before))
         return Result::Before;
     if (!VolumeVerifier::verify(data, length, pin, sizeof(pin), sha, Disk<Reader>::read,
-                                &disk, scratch, scratchBytes)) return Result::Contents;
+                                &disk, scratch, scratchBytes, iceland_system::kPayload)) return Result::Contents;
     if (!checkpointMatches(map, Disk<Reader>::single, &disk, scratch, scratchBytes, nullptr, &after) ||
         !sameSnapshot(before, after)) return Result::After;
     if (result) *result = after;

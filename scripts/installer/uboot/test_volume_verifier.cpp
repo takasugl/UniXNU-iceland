@@ -12,7 +12,7 @@
 
 struct Disk {
     unsigned reads = 0, failed = 0, shortRead = 0, corrupted = 0, peak = 0;
-    uint64_t pages = 0;
+    uint64_t pages = 0, badPage = 0;
     static size_t read(void *ctx, uint64_t first, uint32_t count, void *dst) {
         auto &d = *static_cast<Disk *>(ctx);
         assert(first > 262400 && first < 78380800 && count && count <= 1024 && count <= 78380800-first);
@@ -24,6 +24,8 @@ struct Disk {
             for (unsigned j = 0; j < 4096; j += 8) {
                 for (unsigned k = 0; k < 8; ++k) *p++ = uint8_t(i >> (k*8));
             }
+        if (d.badPage >= first && d.badPage < first+count)
+            static_cast<uint8_t *>(dst)[(d.badPage-first)*4096] ^= 1;
         if (d.reads == d.corrupted) p[-1] ^= 1;
         return count*4096 - (d.reads == d.shortRead);
     }
@@ -55,6 +57,36 @@ int main(int argc, char **argv) {
         assert(!run(h, d, 4096) && !d.reads);
     } else if (!strcmp(argv[1], "bad-entry")) {
         assert(!run(h, d, 4096) && d.reads);
+    } else if (!strcmp(argv[1], "aligned")) {
+        auto check = [&](Hash &sha, Disk &disk) {
+            return VolumeVerifier::verify(raw.data(), raw.size(), pin.data(), pin.size(), sha.stream(),
+                                          Disk::read, &disk, scratch.data(), 32*4096, 2393);
+        };
+        // System: [1,7), [7,39). Preboot: a fresh [7,39), then the last 25 pages.
+        assert(check(h,d) && h.finishes == 3 && d.reads == 4 && d.peak == 32 && d.pages == 95);
+        assert(check(h,d) && h.finishes == 6 && d.reads == 8 && d.pages == 190);
+        for (unsigned n = 1; n <= 4; ++n) {
+            Disk failed, partial;
+            failed.failed = partial.shortRead = n;
+            assert(!check(h,failed) && failed.reads == n);
+            assert(!check(h,partial) && partial.reads == n);
+        }
+        for (size_t bytes : {31*4096, 32*4096-1, 32*4096+1, 33*4096}) {
+            Disk wrong;
+            assert(!VolumeVerifier::verify(raw.data(), raw.size(), pin.data(), pin.size(), h.stream(),
+                                           Disk::read, &wrong, scratch.data(), bytes, 2393));
+            assert(!wrong.reads);
+        }
+        const uint64_t claimed[] = {262404, 262405, 262406, 262407, 262408, 262409, 262410, 262411,
+                                    262412, 262413, 262414, 262415, 262425, 262426, 78380798, 78380799};
+        for (uint64_t page : claimed) {
+            Disk bad;
+            bad.badPage = page;
+            assert(!check(h,bad));
+        }
+        Disk skipped;
+        skipped.badPage = 262416;
+        assert(check(h,skipped) && skipped.reads == 4);
     } else if (!strcmp(argv[1], "large")) {
         assert(run(h, d, scratch.size()) && d.pages == 1043 && d.peak == 1024 && h.finishes == 3);
     } else if (!strcmp(argv[1], "faults")) {

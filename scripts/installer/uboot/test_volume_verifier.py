@@ -14,11 +14,16 @@ sys.path.insert(0, str(HERE.parent))
 import iceland_volume_map as maps
 
 
-def fixture(large=False):
+def fixture(large=False, aligned=False):
     def read(first, count):
         return b''.join(struct.pack('<Q', maps.FIRST + p) * 512 for p in range(first, first+count))
     system = [(1, 1), (10, 1031 if large else 6), (1200, 2)]
     preboot = [(2, 2), (2000, 5), (maps.COUNT-2, 2)]
+    if aligned:
+        # The first two physical groups are clipped at main+1 and split
+        # after page 6. The second group is shared by both volume maps.
+        system = [(4, 8), (14, 2)]
+        preboot = [(12, 2), (25, 2), (maps.COUNT-2, 2)]
     return (maps.HEADER + maps.entry(0, 11, system, read) +
             maps.entry(2, maps.COUNT-1, preboot, read))
 
@@ -45,6 +50,9 @@ class VerifierTests(unittest.TestCase):
 
     def test_large_range_chunk_limit(self):
         self.check(fixture(True), 'large')
+
+    def test_content_windows_are_local_to_one_volume(self):
+        self.check(fixture(aligned=True), 'aligned')
 
     def test_hash_read_and_content_failures(self):
         self.check(fixture(), 'faults')
