@@ -73,6 +73,12 @@ python3 -B uboot/test_write_batch.py
 python3 -B uboot/test_binding.py
 python3 -B uboot/test_media_scan.py
 python3 -B uboot/test_xnu_mounts.py
+# signed_map.verify 先验证来源、代次和容器，再验证每一块和完整结构。
+# rehearse_signed_boot.rehearse 复核卷分配和实时检查点后才能试编。无未签名降级。
+# 保留原始根认证。额外检查选定设备、实际挂载设备、只读 System 身份与撤销状态。
+# 三个编译单元的部分链接不能替代完整启动。保持未实现的授权接口为强依赖。
+python3 -B uboot/test_signed_map.py
+python3 -B uboot/test_signed_boot.py
 # iceland_observed_apfs_role 仅核对设备归属。不得用它代替 iceland_verified_apfs_role。
 # 保持 begin 与 stop 串行。scan 必须在锁外进行，返回后检查是否已撤销。
 # 核对共享元数据的前后状态时，不得推断中间写入顺序或断电恢复结果。

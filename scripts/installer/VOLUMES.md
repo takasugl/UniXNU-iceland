@@ -118,6 +118,26 @@ python3 -B uboot/test_boot_audit.py --check "$LAB/trial/store" \
 
 父进程在内存中保管本轮可信凭据，日志自身没有授权能力。这里只验证两个已知状态之间的恢复，未捕获实际系统发出的每条写入。进程退出不能模拟控制器断电。仍缺少跨启动防回滚、独立持久凭据、已验证归属的日志空间，以及整个挂载期间的共享元数据和缓存保护。不能把日志放进机身尾部余量，也不能据此开放设备写入。
 
+## rc13 如何核对签名来源和启动代码
+
+在可信构建机上使用已核对的 [UniXNU VerifiedRoot](https://github.com/UniXNU/VerifiedRoot) 源码、OpenSSL 3 或更新版本、pkg-config 和 C/C++ 编译器。试编还需要 Mac、Xcode、配套的 plus37 树及本地工具链。所有步骤只读取普通文件。程序按固定摘要校验已在本地准备的参考源码，无在线下载。
+
+这里验证的对象是完整的 `ICEMAP01` 范围表。签名清单使用主容器 UUID 绑定本次演练。外部可信记录必须独立提供公钥摘要、精确代次、预期容器 UUID 和最低事务号。不能从待验盘或下载目录读取这些期望值来证明其自身可信。测试中的临时签名只能验证流程，不能充当正式安装凭据。
+
+```sh
+python3 -B uboot/test_signed_map.py
+python3 -B uboot/test_signed_boot.py
+ICE_PLUS37_TREE="$TREE" python3 -B uboot/test_xnu_mounts.py
+python3 -B uboot/rehearse_signed_boot.py --tree "$TREE" --reference "$ERHAI" \
+  --installed "$LAB/trial/store" --mapping "$LAB/trial.map" \
+  --manifest "$ENVELOPE" --anchor "$PUBLIC_ANCHOR" --anchor-sha256 "$ANCHOR_SHA256" \
+  --generation "$GENERATION" --container "$CONTAINER_UUID" --minimum-xid "$MIN_XID"
+```
+
+- `signed_map.verify` 调用 `vr_open` 验证签名和完整哈希表，再用 `vr_verify_block` 逐块检查，包括最后不足一页的部分。随后核对整图摘要、卷标识与分配范围。缺少任何条件均不能改走未签名检查。
+- `rehearse_signed_boot.py` 固定已打开的只读输入，独立遍历系统卷、Preboot 分配与空闲空间，执行四卷检查。随后将已经验签的同一份范围表用于只读试编。验证前后分别核对主容器头和输入身份。输出只含检查状态。
+- `rehearse_xnu_mounts.py` 对照试编根认证、挂载和启动清单发布代码。保留系统原有认证及拒绝路径。所有者授权还要求实际根设备匹配选定设备，并重新核对只读 System 的文件系统类型、卷 UUID 与角色。原始清单发布者必须在部分链接中提供唯一定义。未完成的角色认证不得以观测接口、弱符号或固定返回值替代。
+
 ## 启动仍待接通
 
 `rehearse_xnu_mounts.py` 会对照编译原版与调整后的 XNU 挂载代码。新代码要求只读 System 和 Preboot、可写 Data 和 VM，挂载后回查卷身份、系统缓存、Safari 路径和目录映射。即使 `storage_pair_linked` 为真，完整内核链接、启动授权和实机验证仍未完成。旧根卷和清单认证仅识别 IcelandUfsWindow。新布局还需要可信的逐机映射来源、真正的根卷和 Preboot 认证、强制依赖的 `iceland_verified_apfs_role` 和覆盖整个挂载期的共享元数据保护。四卷归属检查不能单独授予挂载许可。

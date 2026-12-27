@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile a disposable plus37 mount trial. Never boots or installs.
 
-Run on the local Mac with the original generated tree. Supplying a private
-map and its independent digest also exercises a relocatable partial link
-against the locally built storage audit. Never produces a linked kernel.
-The caller supplies trusted local XNU headers and Xcode. Only the audited
-translation unit, generated owner definitions and compile command are accepted.
+Run on the local Mac with the original generated tree. Partially link root
+authentication, owner mounts and publication of the owner manifest. Supplying
+a private map and its independent digest also pairs those units with the
+local read-only storage audit. Never produces a linked kernel. The caller
+supplies trusted XNU headers and Xcode. Pin all three sources and recipes.
 Reference for Preboot and dyld: yzddmr6/onepluspad-2pro-macos v0.16.0.
 The original XNU licence remains applicable to the private transformed copy.
 
@@ -30,29 +30,44 @@ import build_volume_audit as audit
 
 XNU = Path('.cache/xnu-work')
 EXEC = XNU / 'bsd/kern/kern_exec.c'
+ROOT = XNU / 'bsd/kern/bsd_init.c'
+MANIFEST = XNU / 'iokit/bsddev/IOKitBSDInit.cpp'
 OBJ = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT')
+IOOBJ = OBJ.parents[1] / 'iokit/DEVELOPMENT'
 OWNER = Path('build/xnu/owner-data-volume.h')
 RECIPE = OBJ / 'kern_exec.o.json'
+RECIPES = {EXEC: RECIPE, ROOT: OBJ / 'bsd_init.o.json', MANIFEST: IOOBJ / 'IOKitBSDInit.cpo.json'}
 BIN = Path('/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin')
 PINS = {
     EXEC: '17d8b1ef76d66e06f41be5fab80491e0ff0e1b5c978de9527bf144cdaab6ef5e',
     OWNER: '891ac8d6fffa760f661382726320c2e32130bc11dfc79e9c669ce23f39b5763b',
     RECIPE: '48fb0a9a48e46d86912c32384ac88db72344de98c4a9761bb3efcd1f80dc02e8',
     OBJ / 'meta_features.h': '33310fe5e8362141f07fb1b64689b1b435fc3fe4ba0a887ffd961ec81926829f',
-    XNU / 'bsd/kern/bsd_init.c': '120df8581b28aebe115be3a90dd2813c8815b26eb3de2857648976d929b6d9bc',
+    ROOT: '120df8581b28aebe115be3a90dd2813c8815b26eb3de2857648976d929b6d9bc',
+    RECIPES[ROOT]: 'e23144c81af72f04b4e19cba7b4497fbc3d7952fd0be67e5aec680eb35f91d3b',
+    RECIPES[MANIFEST]: '325c890573637892b61b88636c848dfe8794d4422dad470a11483d93fa22651d',
+    IOOBJ / 'meta_features.h': 'd157200a4e0481e11d6b148a049da72ade3206a14c6b77e0c69661c78f2c00b8',
     XNU / 'bsd/vm/vm_unix.c': '0a9425b5a1a61140fef995c63dad014ffa351dfef3a06aa22adbbab6c72e2963',
     XNU / 'bsd/vfs/vfs_syscalls.c': '611c791a79152582812da21380c9b885d4a94f33fd4ecf4ab789b2284f14b21b',
-    XNU / 'iokit/bsddev/IOKitBSDInit.cpp': '5cc55d800c6e141e1f2cf7ed060f4c51b780d79460091c8ae64e68e5a64510fd',
+    MANIFEST: '5cc55d800c6e141e1f2cf7ed060f4c51b780d79460091c8ae64e68e5a64510fd',
 }
 REQUIRED = ('iceland_verified_apfs_role', 'iceland_observed_apfs_role', 'native_verified_block_volume_device',
             'native_verified_block_root_authorized', 'native_owner_publish_boot_manifest',
             'native_ram_block_volume_seed', 'vfs_getattr', 'vfs_devvp', 'kernel_mount',
             'vfs_isswapmount', 'vfs_setmntsystem', 'vnode_lookup', 'vnode_getfirmlink', 'mount')
-PAIRED = ('iceland_observed_apfs_role', 'iceland_forget_media', 'iceland_system_resume',
-          'native_verified_block_volume_device', 'native_verified_block_root_authorized',
-          'native_verified_block_manifest_sha384', 'native_ram_block_volume_seed')
-UNRESOLVED = ('iceland_verified_apfs_role', 'native_owner_publish_boot_manifest',
-              'opd_ufs_unixnu_init', 'opd_ufs_unixnu_gpt_check', 'opd_ufs_unixnu_read')
+ROOT_CALLS = ('VNOP_IOCTL', 'native_verified_block_root_authorized', 'vfs_devvp', 'panic')
+ROOT_DEFS = ('native_owner_root_checkpoint', 'native_owner_root_accepted_checkpoint')
+MANIFEST_CALLS = ('native_verified_block_manifest_sha384', 'SHA384_Init', 'SHA384_Update', 'SHA384_Final')
+MANIFEST_DEFS = ('native_owner_publish_boot_manifest', 'IOGetBootManifestHash')
+ROOT_GUARD = ('iceland_check_system_root',)
+CHAIN_DEFS = ROOT_DEFS + MANIFEST_DEFS + ROOT_GUARD
+STORAGE = ('iceland_observed_apfs_role', 'native_verified_block_volume_device',
+           'native_verified_block_root_authorized', 'native_verified_block_manifest_sha384',
+           'native_ram_block_volume_seed')
+CHAIN_CALLS = ('iceland_verified_apfs_role', 'VNOP_IOCTL') + STORAGE
+PAIRED = CHAIN_DEFS + STORAGE + ('iceland_forget_media', 'iceland_system_resume')
+UNRESOLVED = ('iceland_verified_apfs_role', 'VNOP_IOCTL', 'opd_ufs_unixnu_init',
+              'opd_ufs_unixnu_gpt_check', 'opd_ufs_unixnu_read')
 
 
 def _require(ok, reason):
@@ -71,7 +86,7 @@ def _input(tree, name):
     _require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 < st.st_size < 2**21
              and p.resolve(strict=True) == p, 'expected an original regular input')
     data = p.read_bytes()
-    if name == RECIPE:
+    if name in RECIPES.values():
         data = data.replace(os.fsencode(tree), b'TREE')
     return _check(name, data)
 
@@ -87,6 +102,13 @@ def _header(owner):
     seed = hashlib.sha256(b'SHNGSEED2' + (299 << 30).to_bytes(8, 'little')).digest()
     lines.append('#define ICE_EMPTY_SEED {' + ','.join(map(str, seed)) + '}')
     return '\n'.join(lines) + '\n'
+
+
+ROOT_CHECK = '''				extern int iceland_check_system_root(vnode_t, dev_t, dev_t);
+				int owner = readonly && device_vnode && device == rootdev && device != NODEV &&
+				    native_verified_block_root_authorized(device) == 1 &&
+				    iceland_check_system_root(rootvnode, rootdev, device) == 1;
+'''
 
 
 GATES = r'''
@@ -150,6 +172,16 @@ ice_mounted(vnode_t vp, dev_t root, dev_t expected, const char *identifier, uint
 	uuid_unparse_upper(attrs.f_uuid, name);
 	return !strcmp(identifier, name) && ice_role(root, actual, name, role) &&
 	    (!immutable || native_verified_block_root_authorized(actual) == 1);
+}
+
+/* Additional veto for the owner decision in bsd_init. Require the live
+ * mounted System volume, not merely a device with a trusted manifest. */
+int iceland_check_system_root(vnode_t, dev_t, dev_t);
+int
+iceland_check_system_root(vnode_t vp, dev_t selected, dev_t actual)
+{
+	return selected != NODEV && selected == actual &&
+	    ice_mounted(vp, selected, actual, XNU_OWNER_ROOT_VOLUME_UUID, ICE_SYSTEM_ROLE);
 }
 
 static bool
@@ -367,86 +399,136 @@ def transform(source):
     return ''.join(lines)
 
 
-def _arguments(tree, recipe, work, unified):
+def _root_source(source):
+    # This private trial must never flush board logs or request a reset.
+    # Preserve the Apple path and require a stricter owner decision.
+    lines = _check(ROOT, source).splitlines(keepends=True)
+    _require(lines[1097].strip() == b'int owner = readonly && device_vnode && '
+             b'native_verified_block_root_authorized(device);', 'unexpected root decision')
+    lines[1097] = ROOT_CHECK.encode()
+    del lines[1032]  # post-mount UFS breadcrumb
+    del lines[1029]  # pre-mount UFS breadcrumb
+    del lines[787:791]  # early board checkpoint
+    return b''.join(lines)
+
+
+def _arguments(tree, recipe, work, unified, source=EXEC):
     # Parse only AFTER checking every byte of the normalized recipe. Substitute
     # paths after parsing so spaces or quotes can never introduce new options.
-    item = json.loads(_check(RECIPE, recipe).decode().strip().removesuffix(','))
+    name = RECIPES[source]
+    item = json.loads(_check(name, recipe).decode().strip().removesuffix(','))
     args = item['arguments']
-    _require(args[:6] == [str(BIN / 'clang'), '-xc', 'TREE/' + str(EXEC), '-o', 'kern_exec.o', '-c']
-             and item['directory'] == 'TREE/' + str(OBJ), 'unexpected compiler or output')
-    replacements = {'TREE/' + str(EXEC): 'kern_exec.c',
-                    'TREE/' + str(OWNER): str(work / 'owner-data-volume.h'), '.': str(tree / OBJ)}
-    if unified:
-        replacements['XNU_OWNER_UNION_SYSTEMOS=1'] = 'XNU_OWNER_UNION_SYSTEMOS=0'
+    prefix = [str(BIN / 'clang'), '-xc++' if source == MANIFEST else '-xc',
+              'TREE/' + str(source), '-o', name.stem]
+    if source == MANIFEST:
+        prefix.append('--driver-mode=g++')
+    prefix.append('-c')
+    _require(args[:len(prefix)] == prefix and item['directory'] == 'TREE/' + str(name.parent)
+             and item['output'] == name.stem, 'unexpected compiler or output')
+    replacements = {'TREE/' + str(source): source.name, '.': str(tree / name.parent)}
+    if source == EXEC:
+        replacements['TREE/' + str(OWNER)] = str(work / OWNER.name)
+        if unified:
+            replacements['XNU_OWNER_UNION_SYSTEMOS=1'] = 'XNU_OWNER_UNION_SYSTEMOS=0'
     expanded = [s.replace('TREE/', str(tree) + '/') for s in args]
     for key, value in replacements.items():
         _require(args.count(key) == 1, 'compile recipe ambiguity')
         expanded[args.index(key)] = value
-    # Resolve quoted sibling headers from the original translation unit.
-    return expanded + ['-iquote', str(tree / EXEC.parent)]
+    return expanded + ['-iquote', str(tree / source.parent)]
 
 
-def _check_symbols(lines):
-    symbols = {line.strip() for line in lines.splitlines()}
-    for name in REQUIRED:
-        _require('(undefined) external _' + name in symbols, 'missing strong dependency: ' + name)
-
-
-def _compile(tree, inputs, work, unified):
-    work.mkdir(mode=0o700)
-    (work / 'kern_exec.c').write_bytes(transform(inputs[EXEC]).encode() if unified else inputs[EXEC])
-    (work / 'owner-data-volume.h').write_bytes(_header(inputs[OWNER]).encode() if unified else inputs[OWNER])
-    args = _arguments(tree, inputs[RECIPE], work, unified)
-    settings = dict(cwd=work, env={'PATH': '/usr/bin:/bin', 'TMPDIR': str(work),
-                                  'HOME': str(work), 'LC_ALL': 'C'},
-                    stdin=subprocess.DEVNULL, timeout=90)
-    run = subprocess.run(args, stderr=subprocess.PIPE, text=True, **settings)
-    if run.returncode:
-        raise ValueError('arm64e compilation failed: ' + run.stderr[-2048:])
-    obj = (work / 'kern_exec.o').read_bytes()
-    _require(obj[:16] == bytes.fromhex('cffaedfe0c000001020000c001000000'), 'expected arm64e object')
-    if unified:
-        _check_symbols(subprocess.check_output([BIN / 'nm', '-um', 'kern_exec.o'], text=True, **settings))
-    # Stock plus37 emits warnings. Compare each diagnostic and its source
-    # statement, ignoring only the line numbers shifted by this transformation.
-    lines = run.stderr.splitlines()
-    return [(re.sub(r':\d+:(\d+: warning:)', r':\1', line),
-             re.sub(r'^\s*\d+ \| ', '', lines[i+1]) if i+1 < len(lines) and ' | ' in lines[i+1] else '')
-            for i, line in enumerate(lines) if 'warning:' in line]
-
-
-def check_pair(lines):
-    # Require strong definitions exactly once. The legacy native_verified
-    # functions still only understand old windows. Their presence is not
-    # evidence that they would authenticate any unified volume.
+def _check_symbols(lines, required=REQUIRED, defined=()):
+    # Require each dependency and provider exactly once. Reject weak,
+    # private or duplicate names even if there is a correct entry too.
     symbols = {}
     for line in lines.splitlines():
         if line.strip():
             symbols.setdefault(line.split()[-1], []).append(line.strip())
-    audit.check_symbols('\n'.join(symbols))
-    for name in PAIRED + UNRESOLVED:
+    for name in required + defined:
         matches = symbols.get('_'+name, [])
-        _require(len(matches) == 1, 'ambiguous paired symbol: '+name)
-        if name in PAIRED:
+        _require(len(matches) == 1, 'missing or ambiguous symbol: '+name)
+        if name in defined:
             _require(re.fullmatch(r'[0-9a-fA-F]{16} \(__TEXT,__text\) external _'+name, matches[0]),
                      'missing provider: '+name)
         else:
             _require(matches[0] == '(undefined) external _'+name, 'unexpected substitute: '+name)
+    return symbols
+
+
+def _settings(work):
+    return dict(cwd=work, env={'PATH': '/usr/bin:/bin', 'TMPDIR': str(work),
+                               'HOME': str(work), 'LC_ALL': 'C'},
+                stdin=subprocess.DEVNULL, timeout=90)
+
+
+def _object(work, name):
+    obj = (work / name).read_bytes()
+    _require(obj[:16] == bytes.fromhex('cffaedfe0c000001020000c001000000'), 'expected arm64e object')
+    return obj
+
+
+def _symbols(work, name):
+    return subprocess.check_output([BIN / 'nm', '-m', name], text=True, **_settings(work))
+
+
+def _compile(tree, inputs, work, unified):
+    work.mkdir(mode=0o700)
+    (work / OWNER.name).write_bytes(_header(inputs[OWNER]).encode() if unified else inputs[OWNER])
+    diagnostics = []
+    for source, recipe in RECIPES.items():
+        data = _check(source, inputs[source])
+        if unified and source == EXEC:
+            data = transform(data).encode()
+        elif unified and source == ROOT:
+            data = _root_source(data)
+        # IOKitBSDInit.cpp is always the unmodified owner publisher.
+        (work / source.name).write_bytes(data)
+        args = _arguments(tree, inputs[recipe], work, unified, source)
+        run = subprocess.run(args, stderr=subprocess.PIPE, text=True, **_settings(work))
+        if run.returncode:
+            raise ValueError('arm64e compilation failed for ' + source.name + ': ' + run.stderr[-2048:])
+        _object(work, recipe.stem)
+        if source == ROOT:
+            _check_symbols(_symbols(work, recipe.stem), ROOT_CALLS + (ROOT_GUARD if unified else ()), ROOT_DEFS)
+        elif source == MANIFEST:
+            _check_symbols(_symbols(work, recipe.stem), MANIFEST_CALLS, MANIFEST_DEFS)
+        elif unified:
+            _check_symbols(_symbols(work, recipe.stem), REQUIRED, ROOT_GUARD)
+        # Keep warnings separated by unit. Ignore line-number shifts only.
+        lines = run.stderr.splitlines()
+        diagnostics.extend((source.name, re.sub(r':\d+:(\d+: warning:)', r':\1', line),
+                            re.sub(r'^\s*\d+ \| ', '', lines[i+1])
+                            if i+1 < len(lines) and ' | ' in lines[i+1] else '')
+                           for i, line in enumerate(lines) if 'warning:' in line)
+    return diagnostics
+
+
+def check_chain(lines):
+    symbols = _check_symbols(lines, CHAIN_CALLS, CHAIN_DEFS)
+    _require(not any(s.startswith(('_opd_', '_opd2513_')) for s in symbols)
+             and '_iceland_create_ufs_window' not in symbols, 'unexpected board hook in XNU trial')
+
+
+def check_pair(lines):
+    # The legacy native_verified functions still only understand old windows.
+    # A successful partial link cannot authenticate any unified volume.
+    symbols = _check_symbols(lines, UNRESOLVED, PAIRED)
+    audit.check_symbols('\n'.join(symbols))
+
+
+def _link(trial, output, *objects):
+    subprocess.run([BIN / 'ld', '-r', '-arch', 'arm64e', '-platform_version', 'ios', '27.0', '27.0',
+                    '-o', output, *objects], check=True, **_settings(trial))
+    return _object(trial, output)
 
 
 def _pair(tree, work, mapping, pin):
     archive = work / 'StorageAudit.a'
     audit.build(tree, Path(mapping), pin, archive)
     trial = work / 'trial'
-    settings = dict(cwd=trial, env={'PATH': '/usr/bin:/bin', 'TMPDIR': str(trial),
-                                    'HOME': str(trial), 'LC_ALL': 'C'},
-                    stdin=subprocess.DEVNULL, timeout=90)
-    subprocess.run([BIN / 'ld', '-r', '-arch', 'arm64e', '-platform_version', 'ios', '27.0', '27.0',
-                    '-o', 'pair.o', 'kern_exec.o', '-force_load', archive], check=True, **settings)
-    obj = (trial / 'pair.o').read_bytes()
-    _require(obj[:16] == bytes.fromhex('cffaedfe0c000001020000c001000000')
-             and audit.read_map(Path(mapping), pin) in obj, 'wrong architecture, object type or audit map')
-    check_pair(subprocess.check_output([BIN / 'nm', '-m', 'pair.o'], text=True, **settings))
+    obj = _link(trial, 'pair.o', 'chain.o', '-force_load', archive)
+    _require(audit.read_map(Path(mapping), pin) in obj, 'wrong audit map')
+    check_pair(_symbols(trial, 'pair.o'))
 
 
 def rehearse(tree, *, mapping=None, pin=None):
@@ -461,10 +543,13 @@ def rehearse(tree, *, mapping=None, pin=None):
         original = _compile(tree, inputs, work / 'original', False)
         trial = _compile(tree, inputs, work / 'trial', True)
         _require(original == trial, 'different compiler diagnostics from plus37')
+        _link(work / 'trial', 'chain.o', *(recipe.stem for recipe in RECIPES.values()))
+        check_chain(_symbols(work / 'trial', 'chain.o'))
         if mapping is not None:
             _pair(tree, work, mapping, pin)
     _require(inputs == {key: _input(tree, key) for key in PINS}, 'build inputs changed')
-    return dict(arm64e_compiled=True, storage_pair_linked=mapping is not None,
+    return dict(arm64e_compiled=True, translation_units=[source.name for source in RECIPES],
+                xnu_partial_linked=True, storage_pair_linked=mapping is not None,
                 linked=False, boot_authorized=False, device_tested=False,
                 required_provider=REQUIRED[0], baseline_warnings=len(original), new_warnings=0)
 

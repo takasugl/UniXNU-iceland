@@ -13,6 +13,46 @@ import rehearse_xnu_mounts as mounts
 
 
 class GuardTests(unittest.TestCase):
+    def test_root_decision_rechecks_role_and_mount(self):
+        self.assertIn('iceland_check_system_root', mounts.CHAIN_DEFS)
+        self.assertIn('iceland_check_system_root', mounts.PAIRED)
+        self.assertIn('device == rootdev && device != NODEV', mounts.ROOT_CHECK)
+        self.assertIn('native_verified_block_root_authorized(device) == 1 &&', mounts.ROOT_CHECK)
+        self.assertIn('iceland_check_system_root(rootvnode, rootdev, device) == 1', mounts.ROOT_CHECK)
+        self.assertIn('ice_mounted(vp, selected, actual, XNU_OWNER_ROOT_VOLUME_UUID, ICE_SYSTEM_ROLE)',
+                      mounts.GATES)
+        self.assertNotIn('ICE_PREBOOT_ROLE', mounts.ROOT_CHECK)
+
+    def test_three_units_require_real_manifest_and_original_auth(self):
+        self.assertIn('native_owner_publish_boot_manifest', mounts.PAIRED)
+        self.assertNotIn('native_owner_publish_boot_manifest', mounts.UNRESOLVED)
+        self.assertIn('iceland_verified_apfs_role', mounts.UNRESOLVED)
+        self.assertIn('native_verified_block_root_authorized', mounts.ROOT_CALLS)
+        self.assertIn('VNOP_IOCTL', mounts.ROOT_CALLS)
+        self.assertIn('native_verified_block_manifest_sha384', mounts.MANIFEST_CALLS)
+        self.assertIn('native_owner_publish_boot_manifest', mounts.MANIFEST_DEFS)
+        for required, defined in ((mounts.ROOT_CALLS, mounts.ROOT_DEFS),
+                                  (mounts.MANIFEST_CALLS, mounts.MANIFEST_DEFS),
+                                  (mounts.CHAIN_CALLS, mounts.CHAIN_DEFS)):
+            lines = ['(undefined) external _' + n for n in required]
+            lines += ['0000000000000020 (__TEXT,__text) external _' + n for n in defined]
+            mounts._check_symbols('\n'.join(lines), required, defined)
+            for i, entry in enumerate(lines):
+                opposite = ('0000000000000010 (__TEXT,__text)' if i < len(required) else '(undefined)')
+                for bad in ('', entry+'\n'+entry, entry.replace(' external ', ' weak external '),
+                            opposite + ' external ' + entry.split()[-1]):
+                    with self.subTest(symbol=entry, bad=bad), self.assertRaises(ValueError):
+                        mounts._check_symbols('\n'.join(lines[:i]+[bad]+lines[i+1:]), required, defined)
+
+    def test_no_hardware_or_missing_role_substitutes_in_chain(self):
+        lines = ['(undefined) external _' + n for n in mounts.CHAIN_CALLS]
+        lines += ['0000000000000020 (__TEXT,__text) external _' + n for n in mounts.CHAIN_DEFS]
+        mounts.check_chain('\n'.join(lines))
+        for name in ('opd2513_bsd_checkpoint', 'opd2513_ufs_checkpoint', 'opd_ufs_unixnu_read',
+                     'iceland_create_ufs_window', 'iceland_verified_apfs_role'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                mounts.check_chain('\n'.join(lines + ['0000000000000040 (__TEXT,__text) external _' + name]))
+
     def test_firmlink_rows_and_errors(self):
         program = r'''
 #include <assert.h>
@@ -68,6 +108,8 @@ int main(void) {
             mounts._header(b'#define XNU_OWNER_DATA_VOLUME_UUID ""')
         with self.assertRaises(ValueError):
             mounts._arguments(Path('/tree'), b'{"arguments":["cc","@rsp"]}', Path('/scratch'), True)
+        with self.assertRaises(ValueError):
+            mounts._root_source(b'')
 
     def test_no_compiler_on_wrong_tree(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(mounts.subprocess, 'run') as run:
@@ -162,11 +204,45 @@ class Plus37Trial(unittest.TestCase):
         self.assertIn('XNU_OWNER_BOOT_MANIFEST=1', args)
         self.assertIn('XNU_NATIVE_RAM_BLOCK=1', args)
 
+    def test_root_and_manifest_integrity(self):
+        root = self.inputs[mounts.ROOT]
+        original = root.decode().splitlines(keepends=True)
+        clean = mounts._root_source(root)
+        self.assertEqual(clean, ''.join(mounts.ROOT_CHECK if i == 1098 else line
+                                       for i, line in enumerate(original, 1)
+                                       if i not in (788, 789, 790, 791, 1030, 1033)).encode())
+        self.assertNotIn(b'opd2513_', clean)
+        for token in (b'FSIOC_KERNEL_ROOTAUTH', b'native_verified_block_root_authorized(device)',
+                      b'if (autherr && !owner_authorized)', b'panic("rootvp not authenticated after mounting")'):
+            self.assertIn(token, clean)
+        manifest = self.inputs[mounts.MANIFEST]
+        for token in (b'rootDevice == cacheDevice', b'native_verified_block_manifest_sha384(rootDevice',
+                      b'native_verified_block_manifest_sha384(cacheDevice', b'VerifiedRoot.OwnerBootSet.v1',
+                      b'chosen->getProperty("boot-manifest-hash")', b'actualSize == sizeof(digest)'):
+            self.assertIn(token, manifest)
+
+    def test_units_are_not_interchangeable(self):
+        for source, flags in ((mounts.ROOT, ['XNU_OWNER_ROOT_AUDIT=1', 'XNU_OWNER_ROOT_TRUST=1']),
+                              (mounts.MANIFEST, ['--driver-mode=g++', 'XNU_OWNER_BOOT_MANIFEST=1'])):
+            recipe = mounts.RECIPES[source]
+            for unified in (False, True):
+                args = mounts._arguments(self.tree, self.inputs[recipe], Path('/path with spaces'), unified, source)
+                self.assertEqual(args[2:5], [source.name, '-o', recipe.stem])
+                self.assertIn(str(self.tree / recipe.parent), args)
+                self.assertNotIn('XNU_OWNER_UNION_SYSTEMOS=0', args)
+                for flag in flags:
+                    self.assertIn(flag, args)
+            for wrong in (self.inputs[mounts.RECIPE], self.inputs[recipe] + b' '):
+                with self.assertRaises(ValueError):
+                    mounts._arguments(self.tree, wrong, Path('/scratch'), True, source)
+
     def test_arm64e_trial(self):
-        original = self.tree / mounts.OBJ / 'kern_exec.o'
-        before = hashlib.sha256(original.read_bytes()).digest()
+        objects = [self.tree / recipe.with_suffix('') for recipe in mounts.RECIPES.values()]
+        before = [hashlib.sha256(obj.read_bytes()).digest() for obj in objects]
         result = mounts.rehearse(self.tree)
-        self.assertEqual(before, hashlib.sha256(original.read_bytes()).digest())
+        self.assertEqual(before, [hashlib.sha256(obj.read_bytes()).digest() for obj in objects])
+        self.assertEqual(result['translation_units'], ['kern_exec.c', 'bsd_init.c', 'IOKitBSDInit.cpp'])
+        self.assertTrue(result['xnu_partial_linked'])
         self.assertTrue(result['arm64e_compiled'])
         self.assertEqual(result['new_warnings'], 0)
         self.assertEqual(result['required_provider'], 'iceland_verified_apfs_role')
