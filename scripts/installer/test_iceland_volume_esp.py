@@ -7,6 +7,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 import iceland_volume_esp as esp
@@ -204,7 +205,17 @@ class VolatileEsp(unittest.TestCase):
                       {'screen_log': True, 'mount_timeout': 1}):
             with self.subTest(flags=flags), self.assertRaises(ValueError):
                 pack(**flags)
-        disk, _, report = pack(screen_log=True, mount_timeout=True)
+        # The fixture has timer names and messages but no live call sites.
+        with self.assertRaises(ValueError):
+            pack(screen_log=True, mount_timeout=True)
+        with patch.object(esp.timer_audit, 'verify', return_value={
+                'mount_timeout_seconds': 900, 'executables_checked': 2}) as check:
+            disk, _, report = pack(screen_log=True, mount_timeout=True)
+        check.assert_called_once_with(native, files[esp.KERNEL])
+        for result in ({'mount_timeout_seconds': 900, 'executables_checked': 1},
+                       {'mount_timeout_seconds': 90, 'executables_checked': 2}):
+            with patch.object(esp.timer_audit, 'verify', return_value=result), self.assertRaises(ValueError):
+                pack(screen_log=True, mount_timeout=True)
         self.assertIn(b'vc-text=1', esp.first._payload_files(memoryview(disk), first=True)[0])
         self.assertEqual(report['mount_timeout_seconds'], 900)
         self.assertFalse(report['persistent_writes'])

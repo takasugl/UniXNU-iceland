@@ -29,6 +29,7 @@ sys.path.insert(0, _UBOOT)
 try:
     import rehearse_frozen_boot as frozen
     import rehearse_ram_log as ram
+    import trial_timeout_audit as timer_audit
 finally:
     sys.path.remove(_UBOOT)
 
@@ -321,6 +322,10 @@ def assemble_volatile(files, proof, pins, *, native, native_sha256, screen_log=F
     _volatile_report(proof.audit, files[KERNEL], files[SEED], native, native_sha256)
     _transport(files, proof)
     _volatile_readback(native, files[KERNEL], proof, mount_timeout=mount_timeout)
+    if mount_timeout:
+        require(timer_audit.verify(native, files[KERNEL]) == {
+            'mount_timeout_seconds': 900, 'executables_checked': 2},
+            'incomplete RAM timer wiring audit')
     files[CONFIG] = _volatile_config(files[CONFIG], screen_log=screen_log)
     require(files[CONFIG].count(VOLATILE_TITLE) == 1 and TITLE not in files[CONFIG] and
             len(files[CONFIG]) <= 65536, 'ambiguous volatile config')
