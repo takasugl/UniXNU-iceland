@@ -15,6 +15,48 @@ def once(text, key, value):
     return text.replace(key, value)
 
 
+CLOCK = r"""
+static uint64_t ice_log_millis(void)
+{
+    uint64_t now, freq;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+    static uint64_t start;
+    if (!start) start = now;
+    if (!freq || now < start) return 0;
+    return ((now-start)/freq)*1000 + ((now-start)%freq)*1000/freq;
+}
+"""
+
+
+def storage_stages(text):
+    text = 'extern "C" void iceland_trial_stage(unsigned);\n' + text
+    for n, marker in enumerate(('volume check returned', 'RAM pool %u', 'trial disk ready'), 8):
+        line, = [s for s in text.splitlines() if 'IOLog("IcelandUfs: '+marker in s]
+        text = once(text, line, line + f'\n    iceland_trial_stage({n});')
+    return text
+
+
+def mount_stages(name, data):
+    """Applied only after trial_timeout.instrument validated its source pin."""
+    text = data.decode()
+    if name == 'bsd_init.c':
+        points = ((3,'\textern int iceland_trial_mount_begin(void);'),
+                  (11,'\t/* Mount the root file system. */'),
+                  (12,'\t\tif (0 == (err = vfs_mountroot())) {'),
+                  (13,'\t\t\tboot_progress_stage("vfs_mountroot mounted; authentication pending");'))
+    elif name == 'kern_exec.c':
+        # Report the pre-launchd boundary even on builds without memorystatus.
+        points = ((14,'\tboot_progress_stage("Preboot mount enter");'),
+                  (15,'#if CONFIG_MEMORYSTATUS\n\t(void) memorystatus_init_at_boot_snapshot();'))
+    else:
+        raise ValueError('unexpected journal source')
+    for n, marker in points:
+        indent = marker[:len(marker)-len(marker.lstrip())] or '\t'
+        text = once(text, marker, indent+f'iceland_trial_stage({n});\n'+marker)
+    return ('extern void iceland_trial_stage(unsigned);\n'+text).encode()
+
+
 def instrument(original, token):
     valid_token(token)
     text = ram.transform(original).decode()
@@ -26,7 +68,7 @@ def instrument(original, token):
     text = once(text, 'upiu[1] = (dir == 2) ? 0x40 : 0;',
                 'upiu[1] = (dir == 2) ? 0x40 : ((dir == 1) ? 0x20 : 0);')
     init = 'int\nopd_ufs_unixnu_init('
-    text = once(text, init, ident + recorder + '\n' + init)
+    text = once(text, init, ident + CLOCK + recorder + '\n' + init)
     start = text.index(init)
     end = text.index('void\nopd_ufs_unixnu_set_data_min_rel_lba(', start)
     block = text[start:end]
@@ -79,7 +121,8 @@ def compile_unit(tree, work, folder):
             reference = exports, imports, warnings
             require('_ice_log_command' not in names, 'modified RAM control')
         else:
-            require(reference == (exports, imports, warnings), 'unexpected ABI or diagnostics')
+            require(exports.count('_iceland_trial_stage') == 1 and
+                    reference == ([s for s in exports if s != '_iceland_trial_stage'], imports, warnings), 'unexpected ABI or diagnostics')
             require(all(names.count('_'+n) == 1 for n in ram.RETAINED +
                         ('ice_log_command', 'ice_log_save_locked', 'ice_log_event'))
                     and not any('_'+n in names for n in ram.REMOVED), 'unexpected diagnostic symbols')

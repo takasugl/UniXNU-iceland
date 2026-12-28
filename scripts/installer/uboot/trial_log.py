@@ -11,7 +11,9 @@ import zlib
 HERE = Path(__file__).resolve().parent
 SIZE = 28 * 4096
 OFFSET = 256 * 4096
-REASONS = ('', 'storage', 'read', 'bsd', 'reset', 'panic', 'early panic', 'panic screen')
+REASONS = ('', 'storage', 'read', 'bsd', 'reset', 'panic', 'early panic', 'panic screen',
+           'audit result', 'RAM binding', 'disk ready', 'root discovery', 'root mount',
+           'root mounted', 'owner mounts', 'before launchd')
 
 
 def require(ok, error):

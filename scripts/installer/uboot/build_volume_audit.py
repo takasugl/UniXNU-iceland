@@ -221,7 +221,9 @@ def stage(root, raw, pin):
     return board
 
 
-def build(tree, path, digest, output, *, frozen=None, volatile_trial=False):
+def build(tree, path, digest, output, *, frozen=None, volatile_trial=False, journal=False):
+    require(type(journal) is bool and (not journal or volatile_trial is True),
+            'journal requires the volatile trial')
     require(type(volatile_trial) is bool and (not volatile_trial or frozen is not None),
             'volatile trial requires a frozen proof')
     raw = read_map(path, digest)
@@ -238,7 +240,7 @@ def build(tree, path, digest, output, *, frozen=None, volatile_trial=False):
             trial_build.prepare(board / 'package', raw, frozen)
             if volatile_trial:
                 import build_live_trial
-                build_live_trial.prepare(board / 'package')
+                build_live_trial.prepare(board / 'package', journal=journal)
         trial = root / 'trial'
         for name in ('refer', 'drivers', 'scripts', '.cache'):
             target = (tree / name).resolve(strict=True)
@@ -255,6 +257,7 @@ def build(tree, path, digest, output, *, frozen=None, volatile_trial=False):
         unit = dest / 'IcelandSourceStorage.o'
         archive = dest / 'libIcelandSourceStorage.a'
         check_symbols(subprocess.check_output(['xcrun', 'nm', '-j', archive], text=True))
+        require((b'_iceland_trial_stage' in archive.read_bytes()) == journal, 'mixed journal profile')
         if frozen is None:
             require(raw in unit.read_bytes() and raw in archive.read_bytes(), 'map not in compiled archive')
         else:

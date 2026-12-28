@@ -70,7 +70,7 @@ def trace_storage(src):
             return true;''')
 
 
-def prepare(pkg):
+def prepare(pkg, *, journal=False):
     # Only called after boot.prepare has verified both signed envelopes.
     for name in ('IcelandTrialDisk.h', 'IcelandLiveView.h', 'IcelandPageDelta.h', 'IcelandTrialDriver.h'):
         shutil.copyfile(HERE/name, pkg/name)
@@ -99,7 +99,11 @@ extern "C" int iceland_trial_barrier(uint64_t);
                '    (void)registryID;\n    trialReject();')
     require('opd_ufs_unixnu_write(' not in src and 'opd_ufs_unixnu_sync(' not in src and
             src.count('frozenRejectWrite(); return 0;') == 2, 'changed lower write policy')
-    driver.write_text(trace_storage(src))
+    src = trace_storage(src)
+    if journal:
+        import build_trial_log
+        src = build_trial_log.storage_stages(src)
+    driver.write_text(src)
     script = pkg/'build-iceland-source-storage.py'
     code = once(script.read_text(), 'def stage_system_disk(source, out):',
                 (HERE/'trial_block.py').read_text()+'\n\ndef stage_system_disk(source, out):')

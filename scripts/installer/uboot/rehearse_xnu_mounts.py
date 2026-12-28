@@ -474,7 +474,7 @@ def _symbols(work, name):
     return subprocess.check_output([BIN / 'nm', '-m', name], text=True, **_settings(work))
 
 
-def _compile(tree, inputs, work, unified, *, mount_timeout=False):
+def _compile(tree, inputs, work, unified, *, mount_timeout=False, journal=False):
     work.mkdir(mode=0o700)
     (work / OWNER.name).write_bytes(_header(inputs[OWNER]).encode() if unified else inputs[OWNER])
     diagnostics = []
@@ -489,6 +489,9 @@ def _compile(tree, inputs, work, unified, *, mount_timeout=False):
         if unified and mount_timeout and source in (EXEC, ROOT, MANIFEST):
             import trial_timeout
             data = trial_timeout.instrument(source.name, data)
+            if journal and source in (ROOT, EXEC):
+                import build_trial_log
+                data = build_trial_log.mount_stages(source.name, data)
         (work / source.name).write_bytes(data)
         args = _arguments(tree, inputs[recipe], work, unified, source)
         run = subprocess.run(args, stderr=subprocess.PIPE, text=True, **_settings(work))
@@ -540,14 +543,20 @@ def _pair(tree, work, mapping, pin):
     check_pair(_symbols(trial, 'pair.o'))
 
 
-def compile_chain(tree, work, *, mount_timeout=False):
+def compile_chain(tree, work, *, mount_timeout=False, journal=False):
+    _require(type(journal) is bool and (not journal or mount_timeout is True),
+             'journal requires timed trial')
     _require(type(mount_timeout) is bool, 'expected an explicit timeout selection')
     inputs = {key: _input(tree, key) for key in PINS}
     original = _compile(tree, inputs, work / 'original', False)
-    trial = _compile(tree, inputs, work / 'trial', True, mount_timeout=mount_timeout)
+    trial = _compile(tree, inputs, work / 'trial', True, mount_timeout=mount_timeout, journal=journal)
     _require(original == trial, 'different compiler diagnostics from plus37')
     _link(work / 'trial', 'chain.o', *(recipe.stem for recipe in RECIPES.values()))
-    check_chain(_symbols(work / 'trial', 'chain.o'))
+    lines = _symbols(work / 'trial', 'chain.o')
+    check_chain(lines)
+    _require(('_iceland_trial_stage' in lines) == journal, 'mixed journal profile')
+    if journal:
+        _check_symbols(lines, ('iceland_trial_stage',))
     _require(inputs == {key: _input(tree, key) for key in PINS}, 'build inputs changed')
     return len(original)
 

@@ -45,6 +45,12 @@ static __attribute__((noinline)) void ice_log_save_locked(unsigned reason)
     opd_put_be32(b+28, reason);
     opd_put_be32(b+32, (uint32_t)(ice_log_pages >> 32));
     opd_put_be32(b+36, (uint32_t)ice_log_pages);
+    // Leave elapsed time in the ring so that later snapshots retain the
+    // timing of the audit even after the two rotating records are reused.
+    char stamp[80];
+    snprintf(stamp, sizeof(stamp), "\n[trial] ms=%llu event=%u GiB=%u\n",
+             (unsigned long long)ice_log_millis(), reason, (unsigned)(ice_log_pages >> 18));
+    opd_log_str(stamp);
     uint64_t total = __atomic_load_n(&opd_ring_total, __ATOMIC_ACQUIRE);
     uint32_t size = total > ICE_LOG_SIZE-48U ? ICE_LOG_SIZE-48U : (uint32_t)total;
     opd_put_be32(b+40, size);
@@ -58,7 +64,7 @@ static __attribute__((noinline)) void ice_log_save_locked(unsigned reason)
     }
     ++ice_log_seq;
     // Preserve terminal records even if a subsequent reset callback runs.
-    if (reason >= 4) ice_log_enabled = false;
+    if (reason >= 4 && reason <= 7) ice_log_enabled = false;
 }
 
 // Never steal a busy controller, recurse, reconfigure it from panic, or
@@ -67,6 +73,23 @@ static __attribute__((noinline)) void ice_log_event(unsigned reason)
 {
     if (__atomic_test_and_set(&opd_ufs_hw_lock, __ATOMIC_ACQUIRE)) return;
     ice_log_save_locked(reason);
+    opd_hw_release();
+}
+
+// Unique dependency of the opt-in diagnostic archive and mount chain.
+// It cannot issue arbitrary commands. Never wait on another CPU doing I/O.
+void iceland_trial_stage(unsigned reason);
+void iceland_trial_stage(unsigned reason)
+{
+    static unsigned recorded;
+    if (reason != 3 && (reason < 8 || reason > 15)) return;
+    if (__atomic_test_and_set(&opd_ufs_hw_lock, __ATOMIC_ACQUIRE)) return;
+    const unsigned bit = 1U << reason;
+    if (!(recorded & bit) && ice_log_seq < 63) {
+        uint32_t prior = ice_log_seq;
+        ice_log_save_locked(reason);
+        if (ice_log_seq != prior) recorded |= bit;
+    }
     opd_hw_release();
 }
 

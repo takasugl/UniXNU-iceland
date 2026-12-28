@@ -56,6 +56,10 @@ static const uint8_t ice_log_token[16]={""" + ','.join(map(str, token)) + r"""};
 static uint8_t disk[2*ICE_LOG_SIZE], dma[OPD_DMA_DATA_OFF+ICE_LOG_SIZE];
 static uintptr_t opd_dma_va=(uintptr_t)dma;
 static int fail;
+static uint64_t ice_log_millis(void) {return 10;}
+static void opd_log_str(const char *p) {
+    while (*p) opd_ring[opd_ring_total++ % OPD_RING_SIZE]=*p++;
+}
 static void opd_hw_release(void){opd_ufs_hw_lock=0;}
 static uint32_t opd_rd(unsigned r){return r ? registers[r] : busy;}
 static int opd_ufs_read10(uint64_t a,unsigned n,void *p){

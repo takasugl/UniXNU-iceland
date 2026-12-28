@@ -70,7 +70,16 @@ def _kernel(blob):
     return pos
 
 
-def _symbols(blob, base):
+# The optimizer emits separate success and failure exits for RAM binding.
+STAGES = {'bsd_init': (3, 11, 12, 13), 'load_init_program': (14, 15),
+          'iceland_system_resume': (8, 9, 9), '_ZN9NativeUfs5startEP9IOService': (10,)}
+
+
+def _symbols(blob, base, *, journal=False):
+    kinds = KINDS.copy()
+    if journal:
+        kinds.update(iceland_trial_stage=0x0f, ice_log_save_locked=0x0e,
+                     iceland_system_resume=0x0f, _ZN9NativeUfs5startEP9IOService=0x0f)
     # Fileset members use absolute file offsets, including LC_SYMTAB.
     segments, table, index = {}, None, 0
     for tag, row in _commands(blob, base, 2):
@@ -93,7 +102,7 @@ def _symbols(blob, base):
           and link <= start < start+16*count <= strings < strings+length_names <= link+length,
           'invalid executable or symbol bounds')
     names = blob[strings:strings+length_names]
-    wanted = {b'_'+key.encode(): key for key in KINDS}
+    wanted = {b'_'+key.encode(): key for key in kinds}
     found, starts = {}, []
     for idx, kind, section, flags, address in struct.iter_unpack(
             '<IBBHQ', memoryview(blob)[start:start+16*count]):
@@ -105,7 +114,7 @@ def _symbols(blob, base):
         key = wanted.get(names[idx:end]) if end >= 0 else None
         if key is None:
             continue
-        _need(key not in found and kind == KINDS[key] and not flags & 0xc0,
+        _need(key not in found and kind == kinds[key] and not flags & 0xc0,
               'ambiguous or weak timer dependency')
         if key in DATA:
             width = 8 if key == 'ice_timer' else 4
@@ -115,7 +124,7 @@ def _symbols(blob, base):
             _need(section in code_sections and text <= address < text+size and address % 4 == 0,
                   'function outside executable')
         found[key] = address
-    _need(found.keys() == KINDS.keys() and len(set(found.values())) == len(found)
+    _need(found.keys() == kinds.keys() and len(set(found.values())) == len(found)
           and abs(found['ice_state']-found['ice_timer']) >= 8, 'missing or aliased timer symbol')
     return found, pos-text, sorted(starts+[text+size])
 
@@ -210,3 +219,30 @@ def verify(native: bytes, kernel: bytes) -> dict:
           and 0 < len(kernel) <= 200 << 20, 'expected bounded immutable inputs')
     _need(_inspect(native, 0) == _inspect(kernel, _kernel(kernel)), 'prelink changed timer instructions')
     return {'mount_timeout_seconds': SECONDS, 'executables_checked': 2}
+
+
+def _stages(blob, base):
+    symbols, delta, starts = _symbols(blob, base, journal=True)
+
+    def calls(name, target):
+        pc = symbols[name]
+        length = starts[bisect_right(starts, pc)] - pc
+        _need(0 < length <= 65536 and length % 4 == 0, 'invalid journal caller')
+        words = struct.unpack_from(f'<{length//4}I', blob, pc+delta)
+        sites = _edges(words, pc, {symbols[target]: target})
+        _need(all(link and i for i, _, link in sites), 'unexpected journal branch')
+        return tuple(words[i-1] for i, _, _ in sites)
+
+    for name, codes in STAGES.items():
+        # This compiler uses MOV W0, #stage immediately before each BL.
+        _need(calls(name, 'iceland_trial_stage') == tuple(0x52800000 | n << 5 for n in codes),
+              'missing or altered diagnostic stage in '+name)
+    _need(len(calls('iceland_trial_stage', 'ice_log_save_locked')) == 1, 'missing stage recorder')
+
+
+def verify_stages(native: bytes, kernel: bytes) -> dict:
+    """Require the reviewed stage calls in both timed diagnostic executables."""
+    report = verify(native, kernel)
+    _stages(native, 0)
+    _stages(kernel, _kernel(kernel))
+    return dict(report, journal_stages=len(set().union(*STAGES.values())))
