@@ -474,7 +474,7 @@ def _symbols(work, name):
     return subprocess.check_output([BIN / 'nm', '-m', name], text=True, **_settings(work))
 
 
-def _compile(tree, inputs, work, unified, *, mount_timeout=False, journal=False, trace_bsd=False, data_by_role=False):
+def _compile(tree, inputs, work, unified, *, mount_timeout=False, journal=False, trace_bsd=False, data_by_role=False, post_mount=False):
     work.mkdir(mode=0o700)
     (work / OWNER.name).write_bytes(_header(inputs[OWNER]).encode() if unified else inputs[OWNER])
     diagnostics = []
@@ -495,6 +495,9 @@ def _compile(tree, inputs, work, unified, *, mount_timeout=False, journal=False,
                 if data_by_role and source == EXEC:
                     import trial_data_role
                     data = trial_data_role.transform(data)
+                    if post_mount:
+                        import trial_post
+                        data = trial_post.transform(data)
                 if trace_bsd and source == ROOT:
                     data = build_trial_log.trace_bsd_init(data)
         (work / source.name).write_bytes(data)
@@ -548,7 +551,9 @@ def _pair(tree, work, mapping, pin):
     check_pair(_symbols(trial, 'pair.o'))
 
 
-def compile_chain(tree, work, *, mount_timeout=False, journal=False, trace_bsd=False, data_by_role=False):
+def compile_chain(tree, work, *, mount_timeout=False, journal=False, trace_bsd=False, data_by_role=False, post_mount=False):
+    _require(type(post_mount) is bool and (not post_mount or data_by_role is True),
+             'post-mount reset requires timed Data role diagnostics')
     _require(type(data_by_role) is bool and (not data_by_role or trace_bsd is True),
              'Data role trial requires detailed timed journal')
     _require(type(trace_bsd) is bool and (not trace_bsd or journal is True),
@@ -559,7 +564,7 @@ def compile_chain(tree, work, *, mount_timeout=False, journal=False, trace_bsd=F
     inputs = {key: _input(tree, key) for key in PINS}
     original = _compile(tree, inputs, work / 'original', False)
     trial = _compile(tree, inputs, work / 'trial', True, mount_timeout=mount_timeout, journal=journal,
-                     trace_bsd=trace_bsd, data_by_role=data_by_role)
+                     trace_bsd=trace_bsd, data_by_role=data_by_role, post_mount=post_mount)
     _require(original == trial, 'different compiler diagnostics from plus37')
     _link(work / 'trial', 'chain.o', *(recipe.stem for recipe in RECIPES.values()))
     lines = _symbols(work / 'trial', 'chain.o')

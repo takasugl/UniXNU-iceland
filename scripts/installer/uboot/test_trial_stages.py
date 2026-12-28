@@ -21,7 +21,7 @@ class Stages(unittest.TestCase):
     assert(ice_log_seq==2);
     iceland_trial_stage(4);
     iceland_trial_stage(2);
-    iceland_trial_stage(46);
+    iceland_trial_stage(49);
     assert(ice_log_seq==2 && ice_log_enabled);
     opd_ufs_hw_lock=1;
     iceland_trial_stage(8);

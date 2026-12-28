@@ -19,7 +19,8 @@ REASONS = ('', 'storage', 'read', 'bsd', 'reset', 'panic', 'early panic', 'panic
            'late probe entry', 'before software AES', 'before keystore', 'before ACM', 'before Ethernet',
            'before Adreno', 'before software GPU', 'before HID', 'before touch', 'before USB',
            'before audio', 'before Wi-Fi', 'before Bluetooth', 'before keyboard', 'before power',
-           'before video', 'before camera', 'before display', 'before DisplayPort')
+           'before video', 'before camera', 'before display', 'before DisplayPort',
+           'post mount 5s', 'post mount 30s', 'post mount 90s')
 
 
 def require(ok, error):

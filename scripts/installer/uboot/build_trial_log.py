@@ -166,9 +166,10 @@ def instrument(original, token):
     return text.encode()
 
 
-def compile_unit(tree, work, folder, *, dma=False):
+def compile_unit(tree, work, folder, *, dma=False, post_mount=False):
     """Cross-compile only. A local backup does not authorize a device launch."""
     require(type(dma) is bool, 'choose a DMA profile')
+    require(type(post_mount) is bool and (not post_mount or dma), 'post-mount observation needs DMA trial')
     private(work)
     token = binding(folder)
     require(tree.is_absolute() and tree.resolve(strict=True) == tree and not work.is_relative_to(tree)
@@ -184,6 +185,15 @@ def compile_unit(tree, work, folder, *, dma=False):
         import trial_dma
         source = trial_dma.driver(source)
         extra['pmap_object'] = trial_dma.compile_pmap(tree, work)
+    if post_mount:
+        source = once(source, b'void\nopd2513_psci_reset_now(', b'__attribute__((noinline)) void\nopd2513_psci_reset_now(')
+        source += b"""
+void iceland_trial_post_reset(void);
+void iceland_trial_post_reset(void)
+{
+    opd2513_psci_reset_now("iceland-post-trial");
+}
+"""
     for label, data in (('ram', ram.transform(original)), ('capture', source)):
         root = work/label
         root.mkdir(mode=0o700)
@@ -203,6 +213,9 @@ def compile_unit(tree, work, folder, *, dma=False):
             reference = exports, imports, warnings
             require('_ice_log_command' not in names, 'modified RAM control')
         else:
+            if post_mount:
+                require(exports.count('_iceland_trial_post_reset') == 1, 'missing post-mount reset')
+                exports.remove('_iceland_trial_post_reset')
             require(exports.count('_iceland_trial_stage') == 1 and
                     reference == ([s for s in exports if s != '_iceland_trial_stage'], imports, warnings), 'unexpected ABI or diagnostics')
             require(all(names.count('_'+n) == 1 for n in ram.RETAINED +

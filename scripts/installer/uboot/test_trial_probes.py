@@ -14,9 +14,9 @@ class LateProbes(unittest.TestCase):
     def test_high_stages_and_terminal_reserve(self):
         source = log_host(TOKEN).split('    ice_log_progress_locked(262143);')[0] + r"""
     ice_log_progress_locked(1);
-    iceland_trial_stage(46);
+    iceland_trial_stage(49);
     assert(ice_log_seq == 1);
-    for (unsigned n=27; n<=45; ++n) {
+    for (unsigned n=27; n<=48; ++n) {
         iceland_trial_stage(n);
         assert(ice_log_seq == n-25);
         iceland_trial_stage(n);
@@ -38,8 +38,8 @@ class LateProbes(unittest.TestCase):
                            cwd=root, check=True)
             data = subprocess.check_output([root/'probe'])
         size = log.SIZE*2
-        self.assertEqual(len(data), 19*size)
-        for n in range(19):
+        self.assertEqual(len(data), 22*size)
+        for n in range(22):
             r = log.latest(data[n*size:(n+1)*size], TOKEN)
             self.assertEqual((r.sequence,r.reason), (n+2,log.REASONS[n+27]))
         self.assertEqual(log.REASONS[32], 'before Adreno')

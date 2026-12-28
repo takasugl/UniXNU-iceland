@@ -79,8 +79,11 @@ DETAILED = dict(STAGES, bsd_init=(3, *range(16, 24), 11, 12, 13), bsd_autoconf=(
 PROBES = dict(DETAILED, native_legacy_display_late_probe=tuple(range(27, 46)))
 
 
-def _symbols(blob, base, *, journal=False):
+def _symbols(blob, base, *, journal=False, post=False):
     kinds = KINDS.copy()
+    if post:
+        kinds.update(ice_post_begin=0x0e, ice_post_sample=0x0e, ice_post_end=0x0e,
+                     iceland_trial_post_reset=0x0f)
     if journal:
         kinds.update(native_legacy_display_late_probe=0x0f, bsd_autoconf=0x0f, opd_ufs_read10=0x0e, opd_ufs_scsi=0x0e,
                      iceland_trial_stage=0x0f, ice_log_save_locked=0x0e,
@@ -267,3 +270,42 @@ def verify_stages(native: bytes, kernel: bytes, *, trace_bsd=False, trace_probes
     _stages(native, 0, stages)
     _stages(kernel, _kernel(kernel), stages)
     return dict(report, journal_stages=len(set().union(*stages.values())))
+
+
+def check_post(blob, base):
+    """Additional check for the pinned RAM trial with bounded post-mount tracing."""
+    symbols, delta, starts = _symbols(blob, base, journal=True, post=True)
+    targets = {addr: name for name, addr in symbols.items()}
+
+    def code(name):
+        pc = symbols[name]
+        length = starts[bisect_right(starts, pc)] - pc
+        _need(0 < length <= 65536 and length % 4 == 0, 'invalid post-mount caller')
+        words = struct.unpack_from(f'<{length//4}I', blob, pc+delta)
+        return words, _edges(words, pc, targets)
+
+    _, init = code('load_init_program')
+    stage = 'iceland_trial_stage'
+    _need([name for _, name, link in init if link and name in (stage, DONE, 'ice_post_begin')]
+          == [stage, DONE, 'ice_post_begin', stage], 'unexpected post-mount arm point')
+    words, arm = code('ice_post_begin')
+    _need([(name, link) for _, name, link in arm] == [(ALLOC, True), (CLOCK, True), (ENTER, True)]*4,
+          'unexpected observation timer calls')
+    for i, seconds in enumerate((100, 5, 30, 90)):
+        idx, tick, submit = [site for site, _, _ in arm[3*i:3*i+3]]
+        callback = 'ice_post_sample' if i else 'ice_post_end'
+        _need(idx >= 8 and (tick, submit) == (idx+8, idx+11)
+              and _ref(words, symbols['ice_post_begin'], idx-8, 16, 'add') == symbols[callback]
+              and words[idx-5:idx] == (0xdac10230, 0xaa1003e0, 0x52800001 | seconds << 5, 0x52800022, 0x52800023)
+              and words[tick-3:tick] == (0x52800000 | seconds << 5, 0x52994001, 0x72a77341),
+              'unexpected one-shot callback or delay')
+    reset = 'iceland_trial_post_reset'
+    _need(code('ice_post_end')[1] == [(1, reset, False)]
+          and [(k, link) for _, k, link in code(reset)[1]] == [(RESET, False)], 'unexpected post reset')
+    sample, sites = code('ice_post_sample')
+    # The compiler merges the three branches before a common tail call.
+    _need(sites == [(39, stage, False)] and sample[21:39] == (
+        0x7100167f, 0x54000120, 0x71016a7f, 0x540000a0, 0x71007a7f, 0x540001c1,
+        0x528005e0, 0x14000004, 0x52800600, 0x14000002, 0x528005c0, 0xa9447bfd,
+        0xa9434ff4, 0x910143ff, 0xd50323ff, 0xca1e07d0, 0xb6f00050, 0xd4388e20),
+        'unexpected post sample dispatch')

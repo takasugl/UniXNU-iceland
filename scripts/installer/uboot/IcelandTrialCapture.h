@@ -85,7 +85,7 @@ void iceland_trial_stage(unsigned reason);
 void iceland_trial_stage(unsigned reason)
 {
     static uint64_t recorded;
-    if (reason != 3 && (reason < 8 || reason > 45)) return;
+    if (reason != 3 && (reason < 8 || reason > 48)) return;
     if (__atomic_test_and_set(&opd_ufs_hw_lock, __ATOMIC_ACQUIRE)) return;
     const uint64_t bit = 1ULL << reason;
     if (!(recorded & bit) && ice_log_seq < 63) {
