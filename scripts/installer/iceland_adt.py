@@ -45,7 +45,7 @@ def _require(ok):
         raise ValueError('invalid, ambiguous or non-template UniXNU ADT')
 
 
-def _offsets(adt):
+def _offsets(adt, *, chosen=None):
     """Parse the complete node stream as emitted by unixnu.devicetree.node()."""
     _require(type(adt) is bytes and 0 < len(adt) <= MAX_ADT and len(adt) % 4 == 0)
     found = {}
@@ -77,6 +77,8 @@ def _offsets(adt):
             elif key in FIELDS:
                 _require(parents == (ROOT,) and name == CHOSEN and key not in found and length == FIELDS[key])
                 found[key] = pos
+            if chosen is not None and parents == (ROOT,) and name == CHOSEN:
+                chosen[key] = (pos, end)
             pos = aligned
         siblings = set()
         for _ in range(children):
