@@ -65,6 +65,9 @@ def trace_bsd_init(data):
         before = 23 if call == 'net_init_run' else n
         after = '\n\ticeland_trial_stage(22);' if call == 'bsd_autoconf' else ''
         text = once(text, marker, f'\ticeland_trial_stage({before});\n'+marker+after)
+    text = once(text, '\tkminit();', '\tkminit();\n\ticeland_trial_stage(24);')
+    marker = '\tkern_return_t result = IOKitBSDInit();'
+    text = once(text, marker, '\ticeland_trial_stage(25);\n'+marker+'\n\ticeland_trial_stage(26);')
     return text.encode()
 
 
@@ -76,7 +79,8 @@ static uint64_t ice_command_ticks, ice_copy_ticks;
 static inline uint64_t ice_read_clock(void)
 {
     uint64_t now;
-    __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(now) :: "memory");
+    // Darwin's assembler treats a semicolon as the start of a comment.
+    __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now) :: "memory");
     return now;
 }
 static uint64_t ice_read_ms(uint64_t ticks)

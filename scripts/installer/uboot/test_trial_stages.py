@@ -21,21 +21,21 @@ class Stages(unittest.TestCase):
     assert(ice_log_seq==2);
     iceland_trial_stage(4);
     iceland_trial_stage(2);
-    iceland_trial_stage(24);
+    iceland_trial_stage(27);
     assert(ice_log_seq==2 && ice_log_enabled);
     opd_ufs_hw_lock=1;
     iceland_trial_stage(8);
     assert(ice_log_seq==2 && opd_ufs_hw_lock==1);
     opd_ufs_hw_lock=0;
-    unsigned events[]={8,9,10,3,16,17,18,19,20,21,22,23,11,12,13,14,15};
-    for (unsigned i=0;i<17;i++) {
+    unsigned events[]={8,9,10,3,16,17,18,19,20,21,24,25,26,22,23,11,12,13,14,15};
+    for (unsigned i=0;i<20;i++) {
         iceland_trial_stage(events[i]);
         iceland_trial_stage(events[i]);
         assert(ice_log_seq==3+i && ice_log_enabled);
         assert(fwrite(disk,1,sizeof(disk),stdout)==sizeof(disk));
     }
     ice_log_event(6);
-    assert(!ice_log_enabled && ice_log_seq==20);
+    assert(!ice_log_enabled && ice_log_seq==23);
     assert(fwrite(disk,1,sizeof(disk),stdout)==sizeof(disk));
     return 0;
 }
@@ -48,6 +48,7 @@ class Stages(unittest.TestCase):
             captures = subprocess.check_output([root/'test'])
         expected = ('audit result','RAM binding','disk ready','bsd','vfs init','APFS probe',
                     'graphics probe','mbuf init','socket init','device configuration',
+                    'console ready','pseudo devices ready','IOBSD published',
                     'device configuration complete','network startup','root discovery',
                     'root mount','root mounted','owner mounts','before launchd','early panic')
         step = 2*log.SIZE
@@ -57,6 +58,20 @@ class Stages(unittest.TestCase):
             self.assertEqual((rec.reason, rec.sequence, rec.pages), (reason, i+3, 262144))
             self.assertIn(b'[trial] ms=', rec.text)
             self.assertIn(b'command_ms=7 copy_ms=12', rec.text)
+
+    def test_machine_clock(self):
+        import trial_timeout_audit as audit
+        barrier, read = 0xd5033fdf, 0xd53be020
+        words = (barrier, read | 8, 0, 0, barrier, read | 9, 0, barrier, read | 10)
+        audit.check_read_clock(words, (2, 3))
+        for index in (0,1,4,5,7,8):
+            with self.assertRaisesRegex(ValueError, 'read clock'):
+                audit.check_read_clock(words[:index]+(0xd503201f,)+words[index+1:], (2,3))
+        for calls in ((0,3), (2,6), (2,), (2,3,6)):
+            with self.assertRaisesRegex(ValueError, 'read clock'):
+                audit.check_read_clock(words, calls)
+        with self.assertRaisesRegex(ValueError, 'read clock'):
+            audit.check_read_clock(words[:-1]+(read | 31,), (2,3))
 
     def test_read_timing(self):
         import build_trial_log as build
@@ -139,6 +154,12 @@ int main(void) {
                 stage = n if n < 22 else 23
                 self.assertIn(f'iceland_trial_stage({stage});\n\t{call}();',src)
             self.assertIn('bsd_autoconf();\n\ticeland_trial_stage(22);',src)
+            steps = ('kminit();', 'iceland_trial_stage(24);', '(*pi->ps_func)(pi->ps_count);',
+                     'iceland_trial_stage(25);', 'result = IOKitBSDInit();',
+                     'iceland_trial_stage(26);', 'native_legacy_display_late_probe();')
+            offsets = [src.index(step) for step in steps]
+            self.assertEqual(sorted(offsets), offsets)
+            self.assertEqual(audit.DETAILED['bsd_autoconf'], (24,25,26))
             self.assertEqual(audit.DETAILED['bsd_init'],(3,*range(16,24),11,12,13))
 
     @unittest.skipUnless(os.getenv('ICE_PLUS37_TREE'), 'private plus37 tree required')
@@ -163,12 +184,20 @@ class LinkedStages(unittest.TestCase):
         kernel = Path(os.environ['ICE_TRIAL_KERNEL']).read_bytes()
         detailed = os.getenv('ICE_TRACE_BSD') == '1'
         report = audit.verify_stages(native,kernel,trace_bsd=detailed)
-        self.assertEqual(report['journal_stages'],17 if detailed else 9)
+        self.assertEqual(report['journal_stages'],20 if detailed else 9)
         with self.assertRaises(ValueError):
             audit.verify_stages(native,kernel,trace_bsd=not detailed)
         stages = audit.DETAILED if detailed else audit.STAGES
         for blob, base in ((native,0), (kernel,audit._kernel(kernel))):
             symbols, delta, _ = audit._symbols(blob,base,journal=True)
+            if detailed:
+                off = symbols['opd_ufs_read10']+delta
+                words = struct.unpack_from('<128I',blob,off)
+                i = words.index(0xd5033fdf)
+                bad = bytearray(blob)
+                struct.pack_into('<I',bad,off+4*(i+1),0xd503201f)
+                with self.assertRaisesRegex(ValueError, 'read clock'):
+                    audit._stages(bytes(bad),base,stages)
             pc = symbols['bsd_init']
             words = struct.unpack_from('<512I',blob,pc+delta)
             idx = audit._edges(words, pc, {symbols['iceland_trial_stage']:'stage'})[0][0]

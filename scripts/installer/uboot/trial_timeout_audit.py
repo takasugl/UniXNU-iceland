@@ -75,13 +75,14 @@ STAGES = {'bsd_init': (3, 11, 12, 13), 'load_init_program': (14, 15),
           'iceland_system_resume': (8, 9, 9), '_ZN9NativeUfs5startEP9IOService': (10,)}
 
 
-DETAILED = dict(STAGES, bsd_init=(3, *range(16, 24), 11, 12, 13))
+DETAILED = dict(STAGES, bsd_init=(3, *range(16, 24), 11, 12, 13), bsd_autoconf=(24, 25, 26))
 
 
 def _symbols(blob, base, *, journal=False):
     kinds = KINDS.copy()
     if journal:
-        kinds.update(iceland_trial_stage=0x0f, ice_log_save_locked=0x0e,
+        kinds.update(bsd_autoconf=0x0f, opd_ufs_read10=0x0e, opd_ufs_scsi=0x0e,
+                     iceland_trial_stage=0x0f, ice_log_save_locked=0x0e,
                      iceland_system_resume=0x0f, _ZN9NativeUfs5startEP9IOService=0x0f)
     # Fileset members use absolute file offsets, including LC_SYMTAB.
     segments, table, index = {}, None, 0
@@ -224,6 +225,15 @@ def verify(native: bytes, kernel: bytes) -> dict:
     return {'mount_timeout_seconds': SECONDS, 'executables_checked': 2}
 
 
+def check_read_clock(words, commands):
+    """Verify ISB + MRS CNTPCT_EL0 around the primary and retry read sites."""
+    reads = tuple(i for i, op in enumerate(words) if op & ~31 == 0xd53be020)
+    _need(len(reads) == 3 and len(commands) == 2
+          and reads[0] < commands[0] < commands[1] < reads[1] < reads[2]
+          and all(i and words[i-1] == 0xd5033fdf and words[i] & 31 != 31 for i in reads),
+          'missing or displaced UFS read clock')
+
+
 def _stages(blob, base, stages=STAGES):
     symbols, delta, starts = _symbols(blob, base, journal=True)
 
@@ -234,8 +244,12 @@ def _stages(blob, base, stages=STAGES):
         words = struct.unpack_from(f'<{length//4}I', blob, pc+delta)
         sites = _edges(words, pc, {symbols[target]: target})
         _need(all(link and i for i, _, link in sites), 'unexpected journal branch')
+        if name == 'opd_ufs_read10':
+            check_read_clock(words, tuple(i for i, _, _ in sites))
         return tuple(words[i-1] for i, _, _ in sites)
 
+    if 'bsd_autoconf' in stages:
+        calls('opd_ufs_read10', 'opd_ufs_scsi')
     for name, codes in stages.items():
         # This compiler uses MOV W0, #stage immediately before each BL.
         _need(calls(name, 'iceland_trial_stage') == tuple(0x52800000 | n << 5 for n in codes),
