@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+import rehearse_xnu_mounts as mounts
+import trial_data_role as role
+
+
+class DataRole(unittest.TestCase):
+    def test_diagnostic_only(self):
+        for options in ({}, dict(mount_timeout=True, journal=True), dict(trace_bsd=True)):
+            with self.assertRaises(ValueError):
+                mounts.compile_chain(None, None, data_by_role=True, **options)
+        with self.assertRaises(ValueError):
+            role.transform(b'nonstandard mount')
+
+    @unittest.skipUnless(os.environ.get('ICE_PLUS37_TREE'), 'private build tree required')
+    def test_arm64e_role_chain(self):
+        tree = Path(os.environ['ICE_PLUS37_TREE'])
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            mounts.compile_chain(tree, work, mount_timeout=True, journal=True, trace_bsd=True,
+                                 data_by_role=True)
+            source = (work/'trial/kern_exec.c').read_text()
+            with self.assertRaises(ValueError):
+                role.transform(source.encode())
+            body = source.split('native_owner_macos_data_prepare(proc_t', 1)[1].split(
+                'load_init_program_at_path(proc_t', 1)[0]
+            for forbidden in ('KERNEL_MOUNT_NOAUTH', 'mount(p,', 'copyout(', 'MNT_UNION'):
+                self.assertNotIn(forbidden, body)
+            self.assertEqual(body.count('kernel_mount('), 1)
+            for step in ('native_ram_block_volume_seed(', 'ice_seed(', 'ice_device(', 'ice_role(',
+                         'kernel_mount("apfs"', 'vnode_mount(rootvnode)', 'MNT_NOFOLLOW',
+                         'KERNEL_MOUNT_DATAVOL', 'if (error) goto done;', 'VNODE_LOOKUP_NOFOLLOW',
+                         'actual != device', 'MNT_RDONLY', 'ice_mounted(', 'vfs_setmntsystem(',
+                         'native_owner_data_firmlinks(', 'ice_vm(', 'ice_recheck(', 'ice_recheck('):
+                self.assertIn(step, body)
+                body = body.split(step, 1)[1]
+            self.assertIn('RAM Data setup failed: %d stage=%d', source)
+            self.assertIn('iceland_trial_mount_done()', source)
