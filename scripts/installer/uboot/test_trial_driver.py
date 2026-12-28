@@ -72,6 +72,18 @@ class TrialBuild(unittest.TestCase):
                 trial.boot.prepare(pkg,raw,proof)
                 if volatile:
                     trial.prepare(pkg)
+                storage = (pkg/'IcelandSourceStorage.cpp').read_text()
+                markers = ('creating trial disk', 'checking disk layout', 'checking volume contents',
+                           'audit read %u GiB', 'audit read failed', 'volume check returned %u',
+                           'RAM pool %u, binding %u', 'trial disk ready')
+                for marker in markers:
+                    self.assertEqual(storage.count(marker), int(volatile), marker)
+                if volatile:
+                    self.assertLess(storage.index('checking volume contents'), storage.index('iceland_audit::check('))
+                    self.assertLess(storage.index('iceland_audit::check('), storage.index('volume check returned'))
+                    self.assertLess(storage.index('creating trial disk'), storage.index('trial disk ready'))
+                    with self.assertRaises(ValueError):
+                        trial.trace_storage(storage)
                 script = runpy.run_path(str(pkg/'build-iceland-source-storage.py'))
                 path = fixtures.disk.CORE/'drivers/RamBlock/NativeRamBlock.cpp'
                 code = script['stage_system_disk'](path, work).read_text()

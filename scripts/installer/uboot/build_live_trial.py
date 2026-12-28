@@ -39,6 +39,37 @@ static bool trialRoleLocked(uint32_t role);
                 '        if (ok && kind == Request::Manifest) {')
 
 
+def trace_storage(src):
+    """Report only the RAM trial's synchronous pre-mount work, outside I/O locks."""
+    for marker, message in (
+        ('    IOService *ram = iceland_create_ram_block(this);', 'creating trial disk'),
+        ('    if (!g_system.resume(', 'checking disk layout'),
+        ('    const auto verdict = iceland_audit::check(', 'checking volume contents'),
+    ):
+        src = once(src, marker, '    IOLog("IcelandUfs: ' + message + '\\n");\n' + marker)
+    src = once(src, '    void *pool = verdict ==',
+               '    IOLog("IcelandUfs: volume check returned %u\\n", unsigned(verdict));\n'
+               '    void *pool = verdict ==')
+    src = once(src, '    if (!ready) {\n        if (pool)',
+               '    IOLog("IcelandUfs: RAM pool %u, binding %u\\n", unsigned(pool != nullptr), unsigned(ready));\n'
+               '    if (!ready) {\n        if (pool)')
+    src = once(src, '    registerService();\n    return true;',
+               '    IOLog("IcelandUfs: trial disk ready\\n");\n    registerService();\n    return true;')
+    # Count pages returned to the verifier. These are neither physical bus
+    # traffic nor a percentage of the sparse logical disk. Never log an LBA.
+    src = once(src, '    struct Reader {\n        bool read(uint64_t block,',
+               '    struct Reader {\n        uint64_t pages = 0;\n        bool read(uint64_t block,')
+    return once(src, '            return native_ufs_store_read(block, count, dst) != 0;', r'''            if (!native_ufs_store_read(block, count, dst)) {
+                IOLog("IcelandUfs: audit read failed\n");
+                return false;
+            }
+            const uint64_t previous = pages;
+            pages += count;
+            if ((previous >> 18) != (pages >> 18))
+                IOLog("IcelandUfs: audit read %u GiB\n", unsigned(pages >> 18));
+            return true;''')
+
+
 def prepare(pkg):
     # Only called after boot.prepare has verified both signed envelopes.
     for name in ('IcelandTrialDisk.h', 'IcelandLiveView.h', 'IcelandPageDelta.h', 'IcelandTrialDriver.h'):
@@ -68,7 +99,7 @@ extern "C" int iceland_trial_barrier(uint64_t);
                '    (void)registryID;\n    trialReject();')
     require('opd_ufs_unixnu_write(' not in src and 'opd_ufs_unixnu_sync(' not in src and
             src.count('frozenRejectWrite(); return 0;') == 2, 'changed lower write policy')
-    driver.write_text(src)
+    driver.write_text(trace_storage(src))
     script = pkg/'build-iceland-source-storage.py'
     code = once(script.read_text(), 'def stage_system_disk(source, out):',
                 (HERE/'trial_block.py').read_text()+'\n\ndef stage_system_disk(source, out):')
