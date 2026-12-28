@@ -47,9 +47,12 @@ static __attribute__((noinline)) void ice_log_save_locked(unsigned reason)
     opd_put_be32(b+36, (uint32_t)ice_log_pages);
     // Leave elapsed time in the ring so that later snapshots retain the
     // timing of the audit even after the two rotating records are reused.
-    char stamp[80];
-    snprintf(stamp, sizeof(stamp), "\n[trial] ms=%llu event=%u GiB=%u\n",
-             (unsigned long long)ice_log_millis(), reason, (unsigned)(ice_log_pages >> 18));
+    if (reason == 1) ice_command_ticks = ice_copy_ticks = 0;
+    char stamp[160];
+    snprintf(stamp, sizeof(stamp), "\n[trial] ms=%llu event=%u GiB=%u command_ms=%llu copy_ms=%llu\n",
+             (unsigned long long)ice_log_millis(), reason, (unsigned)(ice_log_pages >> 18),
+             (unsigned long long)ice_read_ms(ice_command_ticks),
+             (unsigned long long)ice_read_ms(ice_copy_ticks));
     opd_log_str(stamp);
     uint64_t total = __atomic_load_n(&opd_ring_total, __ATOMIC_ACQUIRE);
     uint32_t size = total > ICE_LOG_SIZE-48U ? ICE_LOG_SIZE-48U : (uint32_t)total;
@@ -82,7 +85,7 @@ void iceland_trial_stage(unsigned reason);
 void iceland_trial_stage(unsigned reason)
 {
     static unsigned recorded;
-    if (reason != 3 && (reason < 8 || reason > 15)) return;
+    if (reason != 3 && (reason < 8 || reason > 23)) return;
     if (__atomic_test_and_set(&opd_ufs_hw_lock, __ATOMIC_ACQUIRE)) return;
     const unsigned bit = 1U << reason;
     if (!(recorded & bit) && ice_log_seq < 63) {

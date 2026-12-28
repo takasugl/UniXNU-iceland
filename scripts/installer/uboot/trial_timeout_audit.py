@@ -75,6 +75,9 @@ STAGES = {'bsd_init': (3, 11, 12, 13), 'load_init_program': (14, 15),
           'iceland_system_resume': (8, 9, 9), '_ZN9NativeUfs5startEP9IOService': (10,)}
 
 
+DETAILED = dict(STAGES, bsd_init=(3, *range(16, 24), 11, 12, 13))
+
+
 def _symbols(blob, base, *, journal=False):
     kinds = KINDS.copy()
     if journal:
@@ -221,7 +224,7 @@ def verify(native: bytes, kernel: bytes) -> dict:
     return {'mount_timeout_seconds': SECONDS, 'executables_checked': 2}
 
 
-def _stages(blob, base):
+def _stages(blob, base, stages=STAGES):
     symbols, delta, starts = _symbols(blob, base, journal=True)
 
     def calls(name, target):
@@ -233,16 +236,18 @@ def _stages(blob, base):
         _need(all(link and i for i, _, link in sites), 'unexpected journal branch')
         return tuple(words[i-1] for i, _, _ in sites)
 
-    for name, codes in STAGES.items():
+    for name, codes in stages.items():
         # This compiler uses MOV W0, #stage immediately before each BL.
         _need(calls(name, 'iceland_trial_stage') == tuple(0x52800000 | n << 5 for n in codes),
               'missing or altered diagnostic stage in '+name)
     _need(len(calls('iceland_trial_stage', 'ice_log_save_locked')) == 1, 'missing stage recorder')
 
 
-def verify_stages(native: bytes, kernel: bytes) -> dict:
+def verify_stages(native: bytes, kernel: bytes, *, trace_bsd=False) -> dict:
     """Require the reviewed stage calls in both timed diagnostic executables."""
     report = verify(native, kernel)
-    _stages(native, 0)
-    _stages(kernel, _kernel(kernel))
-    return dict(report, journal_stages=len(set().union(*STAGES.values())))
+    _need(type(trace_bsd) is bool, 'choose a journal profile')
+    stages = DETAILED if trace_bsd else STAGES
+    _stages(native, 0, stages)
+    _stages(kernel, _kernel(kernel), stages)
+    return dict(report, journal_stages=len(set().union(*stages.values())))

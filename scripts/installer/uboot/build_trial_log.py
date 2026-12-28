@@ -57,6 +57,54 @@ def mount_stages(name, data):
     return ('extern void iceland_trial_stage(unsigned);\n'+text).encode()
 
 
+def trace_bsd_init(data):
+    text = data.decode()
+    for n, call in enumerate(('vfsinit', 'native_apfs_load_probe', 'native_mobile_graphics_load_probe',
+                              'mbinit', 'socketinit', 'bsd_autoconf', 'net_init_run'), 16):
+        marker = f'\t{call}();'
+        before = 23 if call == 'net_init_run' else n
+        after = '\n\ticeland_trial_stage(22);' if call == 'bsd_autoconf' else ''
+        text = once(text, marker, f'\ticeland_trial_stage({before});\n'+marker+after)
+    return text.encode()
+
+
+# Accumulate raw ticks under the hardware lock. Per-command integer
+# milliseconds would round most UFS completions to zero. Count successful
+# reads only, including any link recovery before a successful retry.
+READ_CLOCK = r"""
+static uint64_t ice_command_ticks, ice_copy_ticks;
+static inline uint64_t ice_read_clock(void)
+{
+    uint64_t now;
+    __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(now) :: "memory");
+    return now;
+}
+static uint64_t ice_read_ms(uint64_t ticks)
+{
+    uint64_t freq;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq ? (ticks/freq)*1000 + (ticks%freq)*1000/freq : 0;
+}
+"""
+
+
+def time_read(text):
+    signature = 'static int\nopd_ufs_read10('
+    start = text.index(signature)
+    old = text[start:text.index('\n}',start)]
+    command = '\tint r = opd_ufs_scsi(0, cdb, 10, 2, OPD_DMA_DATA_OFF, cnt * OPD_SECTOR_SIZE);'
+    copy = ('\t\topd_io_copy_from(dst, (const volatile uint8_t *)(opd_dma_va + OPD_DMA_DATA_OFF), '
+            'cnt * OPD_SECTOR_SIZE);')
+    block = once(old, command, '\tuint64_t begin = ice_read_clock();\n'+command)
+    block = once(block, copy, '\t\tuint64_t received = ice_read_clock();\n'+copy+
+                 '\n\t\tuint64_t copied = ice_read_clock();'
+                 '\n\t\tif (received >= begin && copied >= received) {'
+                 '\n\t\t\tice_command_ticks += received - begin;'
+                 '\n\t\t\tice_copy_ticks += copied - received;'
+                 '\n\t\t}')
+    return once(text, old, READ_CLOCK + block)
+
+
 def instrument(original, token):
     valid_token(token)
     text = ram.transform(original).decode()
@@ -68,6 +116,7 @@ def instrument(original, token):
     text = once(text, 'upiu[1] = (dir == 2) ? 0x40 : 0;',
                 'upiu[1] = (dir == 2) ? 0x40 : ((dir == 1) ? 0x20 : 0);')
     init = 'int\nopd_ufs_unixnu_init('
+    text = time_read(text)
     text = once(text, init, ident + CLOCK + recorder + '\n' + init)
     start = text.index(init)
     end = text.index('void\nopd_ufs_unixnu_set_data_min_rel_lba(', start)

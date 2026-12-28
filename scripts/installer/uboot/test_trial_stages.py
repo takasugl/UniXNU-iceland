@@ -15,25 +15,27 @@ import trial_log as log
 class Stages(unittest.TestCase):
     def test_journal_events(self):
         source = log_host(TOKEN).split('    ice_log_progress_locked(262143);')[0] + r"""
+    ice_command_ticks=7008;
+    ice_copy_ticks=12999;
     ice_log_progress_locked(262144);
     assert(ice_log_seq==2);
     iceland_trial_stage(4);
     iceland_trial_stage(2);
-    iceland_trial_stage(16);
+    iceland_trial_stage(24);
     assert(ice_log_seq==2 && ice_log_enabled);
     opd_ufs_hw_lock=1;
     iceland_trial_stage(8);
     assert(ice_log_seq==2 && opd_ufs_hw_lock==1);
     opd_ufs_hw_lock=0;
-    unsigned events[]={8,9,10,3,11,12,13,14,15};
-    for (unsigned i=0;i<9;i++) {
+    unsigned events[]={8,9,10,3,16,17,18,19,20,21,22,23,11,12,13,14,15};
+    for (unsigned i=0;i<17;i++) {
         iceland_trial_stage(events[i]);
         iceland_trial_stage(events[i]);
         assert(ice_log_seq==3+i && ice_log_enabled);
         assert(fwrite(disk,1,sizeof(disk),stdout)==sizeof(disk));
     }
     ice_log_event(6);
-    assert(!ice_log_enabled && ice_log_seq==12);
+    assert(!ice_log_enabled && ice_log_seq==20);
     assert(fwrite(disk,1,sizeof(disk),stdout)==sizeof(disk));
     return 0;
 }
@@ -44,7 +46,9 @@ class Stages(unittest.TestCase):
             subprocess.run(['cc','-std=c11','-Werror','-Wall','-Wextra','test.c','-o','test'],
                            cwd=root, check=True)
             captures = subprocess.check_output([root/'test'])
-        expected = ('audit result','RAM binding','disk ready','bsd','root discovery',
+        expected = ('audit result','RAM binding','disk ready','bsd','vfs init','APFS probe',
+                    'graphics probe','mbuf init','socket init','device configuration',
+                    'device configuration complete','network startup','root discovery',
                     'root mount','root mounted','owner mounts','before launchd','early panic')
         step = 2*log.SIZE
         self.assertEqual(len(captures), step*len(expected))
@@ -52,12 +56,55 @@ class Stages(unittest.TestCase):
             rec = log.latest(captures[i*step:(i+1)*step], TOKEN)
             self.assertEqual((rec.reason, rec.sequence, rec.pages), (reason, i+3, 262144))
             self.assertIn(b'[trial] ms=', rec.text)
+            self.assertIn(b'command_ms=7 copy_ms=12', rec.text)
+
+    def test_read_timing(self):
+        import build_trial_log as build
+        code = """static int
+opd_ufs_read10(void *dst) {
+    int cnt=1, cdb=0;
+\tint r = opd_ufs_scsi(0, cdb, 10, 2, OPD_DMA_DATA_OFF, cnt * OPD_SECTOR_SIZE);
+    if (!r) {
+\t\topd_io_copy_from(dst, (const volatile uint8_t *)(opd_dma_va + OPD_DMA_DATA_OFF), cnt * OPD_SECTOR_SIZE);
+    }
+    return r;
+}
+"""
+        timed = build.time_read(code).replace(build.READ_CLOCK, "")
+        with self.assertRaises(ValueError):
+            build.time_read(code.replace("opd_io_copy_from", "other"))
+        host = """
+#include <assert.h>
+#include <stdint.h>
+static uint64_t ice_command_ticks, ice_copy_ticks, now;
+static int error;
+static uint64_t ice_read_clock(void) {return now;}
+#define OPD_SECTOR_SIZE 4096
+#define OPD_DMA_DATA_OFF 8192
+#define opd_ufs_scsi(a,b,c,d,e,f) ((void)(b), (void)(f), now+=33, error)
+#define opd_io_copy_from(a,b,c) ((void)(a), (void)(c), now+=73)
+""" + timed + """
+int main(void) {
+    for (int i=0; i<10; ++i) assert(opd_ufs_read10(0)==0);
+    error=1;
+    assert(opd_ufs_read10(0)==1);
+    assert(ice_command_ticks==330 && ice_copy_ticks==730);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'clock.c').write_text(host)
+            subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','clock.c','-o','clock'],
+                           cwd=root, check=True)
+            subprocess.run([root/'clock'],check=True)
 
     def test_strict_selection(self):
         with self.assertRaisesRegex(ValueError, 'journal'):
             trial.boot.build.build(None,None,None,None,journal=True)
         with self.assertRaisesRegex(ValueError, 'journal'):
             trial.mounts.compile_chain(None,None,journal=True)
+        with self.assertRaisesRegex(ValueError, 'journal'):
+            trial.mounts.compile_chain(None,None,mount_timeout=True,trace_bsd=True)
 
     def test_storage_order(self):
         f = fixtures.FrozenBoot
@@ -80,6 +127,21 @@ class Stages(unittest.TestCase):
                 self.assertEqual(positions, sorted(positions))
 
     @unittest.skipUnless(os.getenv('ICE_PLUS37_TREE'), 'private plus37 tree required')
+    def test_detailed_mount_chain(self):
+        import trial_timeout_audit as audit
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(os.environ['ICE_PLUS37_TREE'])
+            root = Path(tmp).resolve()
+            trial.mounts.compile_chain(tree,root,mount_timeout=True,journal=True,trace_bsd=True)
+            src = (root/'trial/bsd_init.c').read_text()
+            for n, call in enumerate(('vfsinit','native_apfs_load_probe','native_mobile_graphics_load_probe',
+                                      'mbinit','socketinit','bsd_autoconf','net_init_run'),16):
+                stage = n if n < 22 else 23
+                self.assertIn(f'iceland_trial_stage({stage});\n\t{call}();',src)
+            self.assertIn('bsd_autoconf();\n\ticeland_trial_stage(22);',src)
+            self.assertEqual(audit.DETAILED['bsd_init'],(3,*range(16,24),11,12,13))
+
+    @unittest.skipUnless(os.getenv('ICE_PLUS37_TREE'), 'private plus37 tree required')
     def test_mount_chain(self):
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(os.environ['ICE_PLUS37_TREE'])
@@ -99,7 +161,12 @@ class LinkedStages(unittest.TestCase):
         import trial_timeout_audit as audit
         native = Path(os.environ['ICE_TRIAL_NATIVE']).read_bytes()
         kernel = Path(os.environ['ICE_TRIAL_KERNEL']).read_bytes()
-        self.assertEqual(audit.verify_stages(native,kernel)['journal_stages'],9)
+        detailed = os.getenv('ICE_TRACE_BSD') == '1'
+        report = audit.verify_stages(native,kernel,trace_bsd=detailed)
+        self.assertEqual(report['journal_stages'],17 if detailed else 9)
+        with self.assertRaises(ValueError):
+            audit.verify_stages(native,kernel,trace_bsd=not detailed)
+        stages = audit.DETAILED if detailed else audit.STAGES
         for blob, base in ((native,0), (kernel,audit._kernel(kernel))):
             symbols, delta, _ = audit._symbols(blob,base,journal=True)
             pc = symbols['bsd_init']
@@ -109,7 +176,7 @@ class LinkedStages(unittest.TestCase):
                 bad = bytearray(blob)
                 struct.pack_into('<I',bad,pc+delta+4*change,0xd503201f)
                 with self.assertRaises(ValueError):
-                    audit._stages(bytes(bad),base)
+                    audit._stages(bytes(bad),base,stages)
 
 
 if __name__ == '__main__':

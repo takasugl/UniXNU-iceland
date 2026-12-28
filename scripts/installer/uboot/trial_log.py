@@ -13,7 +13,9 @@ SIZE = 28 * 4096
 OFFSET = 256 * 4096
 REASONS = ('', 'storage', 'read', 'bsd', 'reset', 'panic', 'early panic', 'panic screen',
            'audit result', 'RAM binding', 'disk ready', 'root discovery', 'root mount',
-           'root mounted', 'owner mounts', 'before launchd')
+           'root mounted', 'owner mounts', 'before launchd', 'vfs init', 'APFS probe', 'graphics probe',
+           'mbuf init', 'socket init', 'device configuration', 'device configuration complete',
+           'network startup')
 
 
 def require(ok, error):
