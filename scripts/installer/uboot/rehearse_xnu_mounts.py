@@ -474,7 +474,7 @@ def _symbols(work, name):
     return subprocess.check_output([BIN / 'nm', '-m', name], text=True, **_settings(work))
 
 
-def _compile(tree, inputs, work, unified, *, mount_timeout=False, journal=False, trace_bsd=False, data_by_role=False, post_mount=False, pid1=False, query=False):
+def _compile(tree, inputs, work, unified, *, mount_timeout=False, journal=False, trace_bsd=False, data_by_role=False, post_mount=False, pid1=False, query=False, early_manifest=False):
     work.mkdir(mode=0o700)
     (work / OWNER.name).write_bytes(_header(inputs[OWNER]).encode() if unified else inputs[OWNER])
     diagnostics = []
@@ -489,6 +489,9 @@ def _compile(tree, inputs, work, unified, *, mount_timeout=False, journal=False,
         if unified and mount_timeout and source in (EXEC, ROOT, MANIFEST):
             import trial_timeout
             data = trial_timeout.instrument(source.name, data)
+            if early_manifest and source == MANIFEST:
+                import trial_manifest
+                data = trial_manifest.transform(data)
             if journal and source in (ROOT, EXEC):
                 import build_trial_log
                 data = build_trial_log.mount_stages(source.name, data)
@@ -557,7 +560,9 @@ def _pair(tree, work, mapping, pin):
     check_pair(_symbols(trial, 'pair.o'))
 
 
-def compile_chain(tree, work, *, mount_timeout=False, journal=False, trace_bsd=False, data_by_role=False, post_mount=False, pid1=False, query=False):
+def compile_chain(tree, work, *, mount_timeout=False, journal=False, trace_bsd=False, data_by_role=False, post_mount=False, pid1=False, query=False, early_manifest=False):
+    _require(type(early_manifest) is bool and (not early_manifest or query is True),
+             'early manifest requires a timed query trial')
     _require(type(query) is bool and (not query or pid1 is True),
              'query tracing requires PID 1 samples')
     _require(type(pid1) is bool and (not pid1 or post_mount is True),
@@ -574,7 +579,8 @@ def compile_chain(tree, work, *, mount_timeout=False, journal=False, trace_bsd=F
     inputs = {key: _input(tree, key) for key in PINS}
     original = _compile(tree, inputs, work / 'original', False)
     trial = _compile(tree, inputs, work / 'trial', True, mount_timeout=mount_timeout, journal=journal,
-                     trace_bsd=trace_bsd, data_by_role=data_by_role, post_mount=post_mount, pid1=pid1, query=query)
+                     trace_bsd=trace_bsd, data_by_role=data_by_role, post_mount=post_mount, pid1=pid1, query=query,
+                     early_manifest=early_manifest)
     _require(original == trial, 'different compiler diagnostics from plus37')
     _link(work / 'trial', 'chain.o', *(recipe.stem for recipe in RECIPES.values()))
     lines = _symbols(work / 'trial', 'chain.o')

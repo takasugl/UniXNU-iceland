@@ -47,6 +47,34 @@ class FrozenBoot(unittest.TestCase):
         cls.proof = boot.Proof(scope, key.anchor, key.sign(cls.raw,g,uid), index, key.sign(index,g,uid), xid)
         cls.future = key.sign(index,g+1,uid)
 
+    def test_early_owner_manifest(self):
+        from unittest.mock import patch
+        with patch.object(sys, 'path', [str(boot.HERE.parent), *sys.path]):
+            import iceland_volume_adt as adt
+            import test_iceland_volume_adt as fixture
+            import trial_manifest as early
+            source = fixture.make()
+            out = early.prepare(source, self.raw, self.proof)
+            props = {}
+            self.assertEqual(adt.adt._offsets(out, chosen=props), adt.adt._offsets(source))
+            start, end = props[b'boot-manifest-hash']
+            self.assertEqual(end - start, 48)
+            self.assertNotEqual(out[start:end], bytes(48))
+            domain, stop = props[b'owner-boot-manifest-domain']
+            self.assertEqual(out[domain:stop], b'VerifiedRoot.OwnerBootSet.v1\0')
+            for key in (b'boot-manifest-hash', b'owner-boot-manifest-domain'):
+                other = source.replace(b'boot-uuid'.ljust(32, b'\0'), key.ljust(32, b'\0'))
+                with self.assertRaises(ValueError):
+                    early.prepare(other, self.raw, self.proof)
+            with self.assertRaises(ValueError):
+                early.prepare(source, self.raw, self.proof._replace(index_manifest=self.future))
+            with self.assertRaises(ValueError):
+                early.prepare(source, self.raw[:-1], self.proof)
+            with self.assertRaises(ValueError):
+                early.transform(b'unknown')
+            with self.assertRaisesRegex(ValueError, 'manifest'):
+                boot.mounts.compile_chain(None, None, early_manifest=True)
+
     def test_transport(self):
         packed = boot.packed(self.raw, self.proof)
         length = len(packed)-48
