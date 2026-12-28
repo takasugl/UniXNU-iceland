@@ -84,13 +84,14 @@ int main(void) {
         import trial_timeout_audit as audit
         native = Path(os.environ['ICE_TRIAL_NATIVE']).read_bytes()
         kernel = Path(os.environ['ICE_TRIAL_KERNEL']).read_bytes()
+        pid1 = os.getenv('ICE_PID1_TEST') == '1'
         for blob, base in ((native, 0), (kernel, audit._kernel(kernel))):
-            audit.check_post(blob, base)
+            audit.check_post(blob, base, pid1=pid1)
             symbols, delta, _ = audit._symbols(blob, base, journal=True, post=True)
             for fn, index in (('ice_post_begin', 5), ('ice_post_begin', 18),
-                              ('ice_post_begin', 24), ('ice_post_sample', 31),
+                              ('ice_post_begin', 24), ('ice_post_sample', 33 if pid1 else 31),
                               ('ice_post_end', 1)):
                 bad = bytearray(blob)
                 struct.pack_into('<I', bad, symbols[fn]+delta+index*4, 0xd503201f)
                 with self.assertRaises(ValueError):
-                    audit.check_post(bytes(bad), base)
+                    audit.check_post(bytes(bad), base, pid1=pid1)

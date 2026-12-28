@@ -79,8 +79,11 @@ DETAILED = dict(STAGES, bsd_init=(3, *range(16, 24), 11, 12, 13), bsd_autoconf=(
 PROBES = dict(DETAILED, native_legacy_display_late_probe=tuple(range(27, 46)))
 
 
-def _symbols(blob, base, *, journal=False, post=False):
+def _symbols(blob, base, *, journal=False, post=False, pid1=False):
     kinds = KINDS.copy()
+    if pid1:
+        kinds.update(ice_pid1_observe=0x0e, thread_info=0x0f, thread_get_block_hint=0x0f,
+                     thread_deallocate=0x0f, get_bsdthread_info=0x0f)
     if post:
         kinds.update(ice_post_begin=0x0e, ice_post_sample=0x0e, ice_post_end=0x0e,
                      iceland_trial_post_reset=0x0f)
@@ -272,9 +275,9 @@ def verify_stages(native: bytes, kernel: bytes, *, trace_bsd=False, trace_probes
     return dict(report, journal_stages=len(set().union(*stages.values())))
 
 
-def check_post(blob, base):
+def check_post(blob, base, *, pid1=False):
     """Additional check for the pinned RAM trial with bounded post-mount tracing."""
-    symbols, delta, starts = _symbols(blob, base, journal=True, post=True)
+    symbols, delta, starts = _symbols(blob, base, journal=True, post=True, pid1=pid1)
     targets = {addr: name for name, addr in symbols.items()}
 
     def code(name):
@@ -304,7 +307,16 @@ def check_post(blob, base):
           and [(k, link) for _, k, link in code(reset)[1]] == [(RESET, False)], 'unexpected post reset')
     sample, sites = code('ice_post_sample')
     # The compiler merges the three branches before a common tail call.
-    _need(sites == [(39, stage, False)] and sample[21:39] == (
+    offset = 2 if pid1 else 0
+    if pid1:
+        _need(sites[:1] == [(22, 'ice_pid1_observe', True)] and sample[21] == 0xaa1303e0,
+              'missing PID 1 thread observation')
+        sites = sites[1:]
+        _, observation = code('ice_pid1_observe')
+        _need([name for _, name, _ in observation] == [
+            'thread_info', 'get_bsdthread_info', 'thread_get_block_hint', 'thread_deallocate'],
+            'unexpected PID 1 thread observation')
+    _need(sites == [(39+offset, stage, False)] and sample[21+offset:39+offset] == (
         0x7100167f, 0x54000120, 0x71016a7f, 0x540000a0, 0x71007a7f, 0x540001c1,
         0x528005e0, 0x14000004, 0x52800600, 0x14000002, 0x528005c0, 0xa9447bfd,
         0xa9434ff4, 0x910143ff, 0xd50323ff, 0xca1e07d0, 0xb6f00050, 0xd4388e20),
