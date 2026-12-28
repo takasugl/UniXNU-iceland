@@ -35,10 +35,23 @@ class DataRole(unittest.TestCase):
                 self.assertNotIn(flag + ', vfs_context_current());', source)
             self.assertIn('VNODE_LOOKUP_NOFOLLOW, &data_root, vfs_context_current()', body)
             self.assertIn('native_owner_data_firmlinks(vfs_context_current(), data_mount)', body)
-            self.assertEqual(body.count('kernel_mount('), 1)
+            self.assertNotIn('kernel_mount(', body)
+            worker = source.split('struct ice_role_request {', 1)[1].split('ice_vm(dev_t', 1)[0]
+            self.assertNotIn('KERNEL_MOUNT_NOAUTH', worker)
+            self.assertEqual(worker.count('kernel_mount('), 2)
+            self.assertIn('current_task() == kernel_task', worker)
+            self.assertIn('kernel_thread_start(ice_role_worker, &request, &helper)', worker)
+            self.assertIn('while (!request.done)', worker)
+            self.assertIn('msleep(&request.done, &request.lock, PVFS', worker)
+            self.assertIn('thread_deallocate(helper)', worker)
+            self.assertIn('lck_mtx_destroy(&request.lock', worker)
+            self.assertIn('return request.error;', worker)
+            self.assertIn('ice_role_start(KERNEL_MOUNT_VMVOL)', source)
+            self.assertIn('MNT_NOFOLLOW | MNT_NOSUID | MNT_NODEV | MNT_NOEXEC | MNT_DONTBROWSE', worker)
+            self.assertIn('NATIVE_OWNER_DATA_MOUNT_POINT', worker)
+            self.assertIn('MNT_NOFOLLOW | MNT_DONTBROWSE', worker)
             for step in ('native_ram_block_volume_seed(', 'ice_seed(', 'ice_device(', 'ice_role(',
-                         'kernel_mount("apfs"', 'vnode_mount(rootvnode)', 'MNT_NOFOLLOW',
-                         'KERNEL_MOUNT_DATAVOL', 'if (error) goto done;', 'VNODE_LOOKUP_NOFOLLOW',
+                         'vnode_mount(rootvnode)', 'ice_role_start(KERNEL_MOUNT_DATAVOL)', 'if (error) goto done;', 'VNODE_LOOKUP_NOFOLLOW',
                          'actual != device', 'MNT_RDONLY', 'ice_mounted(', 'vfs_setmntsystem(',
                          'native_owner_data_firmlinks(', 'ice_vm(', 'ice_recheck(', 'ice_recheck('):
                 self.assertIn(step, body)
