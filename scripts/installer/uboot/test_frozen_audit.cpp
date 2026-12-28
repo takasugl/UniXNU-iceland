@@ -14,7 +14,10 @@
 #include <vector>
 #include "test_sha384.h"
 #include "IcelandBootAudit.h"
-#include "IcelandFrozenStore.h"
+#include "IcelandFrozenSession.h"
+#ifdef ICELAND_INDEXED_TRIAL
+#include "IcelandIndexedBoot.h"
+#endif
 #ifdef ICELAND_TRIAL_REPLAY
 #include "IcelandTrialDisk.h"
 #endif
@@ -27,10 +30,13 @@ struct Source {
     int fd;
     uint64_t fault;
     bool injected = false;
+    uint64_t pages = 0, commands = 0;
     bool read(uint64_t b, uint32_t n, void *out) {
         assert(out && n && n <= 28 && b < kBlocks && n <= kBlocks-b);
         const size_t bytes = n*4096;
         if (pread(fd, out, bytes, off_t(b*4096)) != ssize_t(bytes)) return false;
+        pages += n;
+        ++commands;
         if (fault >= b && fault < b+n) {
             static_cast<uint8_t *>(out)[(fault-b)*4096] ^= 1;
             injected = true;
@@ -43,7 +49,7 @@ struct Reader {
     Source source;
     Window window{};
     std::vector<uint8_t> index{};
-    iceland_frozen::Store frozen{};
+    iceland_frozen::Session frozen{};
     // Neither the scratch bytes nor the hash context can alias the outer
     // stream that is computing a volume digest across many nested reads.
     Hash inner{};
@@ -52,7 +58,11 @@ struct Reader {
 
     bool read(uint64_t b, uint32_t n, void *dst) {
         if (!window.permits(b, n, false) || rejected) return false;
+#ifdef ICELAND_INDEXED_TRIAL
+        if (!frozen.readIndexed(source, b, n, dst, staging.data(), inner.stream())) {
+#else
         if (!frozen.read(source, b, n, dst, staging.data(), inner.stream())) {
+#endif
             rejected = true;
             return false;
         }
@@ -87,7 +97,7 @@ const char *audit(Reader &io) {
 #ifndef ICELAND_TRIAL_REPLAY
     assert(getchar() == EOF && !ferror(stdin));
 #endif
-    if (!io.frozen.load(index.data(), index.size(), digest, pin, container, generation, xid,
+    if (!io.frozen.open(index.data(), index.size(), digest, pin, container, generation, xid,
                         io.inner.stream())) return "index";
 
     std::vector<uint8_t> scratch(iceland_audit::kScratch), bits((kPayload-1)*4096);
@@ -100,9 +110,16 @@ const char *audit(Reader &io) {
     if (!io.window.resume(overlay, true, 2, 1, 1, io, scratch.data())) return "resume";
     Hash outer;
     iceland_volume::Snapshot found{};
+#ifdef ICELAND_INDEXED_TRIAL
+    const auto status = iceland_audit::indexed(io.window, overlay, io, map.data(), map.size(), pin,
+                                              outer.stream(), scratch.data(), scratch.size(), &found,
+                                              container, xid);
+    if (status != Result::Indexed) {
+#else
     const auto status = iceland_audit::check(io.window, overlay, io, map.data(), map.size(), pin,
                                             outer.stream(), scratch.data(), scratch.size(), &found);
     if (status != Result::Complete) {
+#endif
         assert(!found.xid);
         switch (status) {
             case Result::Map: return "map";
@@ -117,6 +134,23 @@ const char *audit(Reader &io) {
     for (unsigned i = 0; i < 4; ++i)
         if (!found.slots[i].page || !found.slots[i].xid || found.slots[i].role != roles[i])
             return "volumes";
+#ifdef ICELAND_INDEXED_TRIAL
+    if (!io.frozen.publish(1,found)) return "publish";
+    // An untouched payload chunk must be verified on its very first use.
+    if (io.source.fault < kBlocks) {
+        assert(!io.source.injected && !io.rejected);
+        memset(scratch.data(), 0x5a, 4096);
+        assert(!io.read(io.source.fault, 1, scratch.data()));
+        assert(io.source.injected && io.rejected);
+        for (size_t i=0; i<4096; ++i) assert(scratch[i] == 0x5a);
+        uint64_t provider;
+        assert(!io.frozen.request(provider,found));
+        const auto calls = io.source.commands;
+        assert(!io.frozen.readIndexed(io.source, 1, 1, scratch.data(), io.staging.data(), io.inner.stream()));
+        assert(io.source.commands == calls);
+        return "deferred";
+    }
+#endif
 #ifdef ICELAND_TRIAL_REPLAY
     iceland_audit::Pinned trust{outer.stream(),pin};
     return replay(io,overlay,map,trust,found);
@@ -127,7 +161,7 @@ const char *audit(Reader &io) {
 } // namespace
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || (argc == 3 && !strcmp(argv[2], "metrics")));
     const int fd = atoi(argv[1]);
     struct stat info{};
     assert(fd > 2 && !fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_nlink == 1 &&
@@ -135,6 +169,8 @@ int main(int argc, char **argv) {
     const auto fault = number(); // An out-of-range sentinel disables test injection.
     Reader io{{fd, fault}};
     const auto *failure = audit(io);
+    if (argc == 3)
+        printf("%llu %llu\n", (unsigned long long)io.source.pages, (unsigned long long)io.source.commands);
     if (fault < kBlocks) {
         // A later metadata failure alone is insufficient. The physical
         // authenticator must reject the damaged chunk before returning it.
@@ -145,6 +181,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     assert(!io.rejected && !io.source.injected);
+#ifdef ICELAND_INDEXED_TRIAL
+    puts("indexed metadata verified");
+#else
     puts("frozen audit complete");
+#endif
     return 0;
 }

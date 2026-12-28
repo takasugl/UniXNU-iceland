@@ -17,8 +17,10 @@ static const char *const names[] = {
 constexpr uint64_t provider = 17;
 struct Raw {
     bool corrupt = false;
+    unsigned calls = 0;
     bool read(uint64_t b, uint32_t n, void *out) {
         assert(n && n <= 28);
+        ++calls;
         memset(out, 0, n*4096);
         if (!b) static_cast<uint8_t *>(out)[0] = corrupt ? 1 : 42;
         return true;
@@ -51,7 +53,7 @@ int main() {
     }
     for (unsigned i=0; i<2; ++i) memcpy(s.slots[i].group, s.slots[1].uuid, 16);
     std::vector<uint8_t> scratch(32*4096);
-    for (unsigned mode=0; mode<12; ++mode) {
+    for (unsigned mode=0; mode<15; ++mode) {
         Hash hash;
         Session auth{};
         Raw io;
@@ -98,6 +100,26 @@ int main() {
         case 9: assert(!auth.publish(provider,s)); break;
         case 10: ++s.xid; assert(!check(0)); --s.xid; break;
         case 11: assert(!auth.read(io,UINT64_MAX,1,page,scratch.data(),hash.stream())); break;
+        default: {
+            auto indexed = [&](uint64_t b) {
+                return auth.readIndexed(io,b,1,page,scratch.data(),hash.stream());
+            };
+            assert(indexed(0) && page[0]==42);
+            const auto calls = io.calls;
+            assert(indexed(31) && page[0]==0 && io.calls==calls);
+            if (mode==12) {
+                scratch[7]^=1;
+                assert(!indexed(0) && io.calls==calls);
+            } else if (mode==13) {
+                auth.revoke();
+                assert(!indexed(0) && io.calls==calls);
+            } else {
+                assert(indexed(32) && io.calls==calls+2);
+                io.corrupt=true;
+                assert(!indexed(0) && io.calls==calls+4);
+            }
+            break;
+        }
         }
         assert(!request() && !check(0) && !check(2));
         assert(!auth.open(index,sizeof(index),digest,pin,s.container,5,s.xid,hash.stream()));

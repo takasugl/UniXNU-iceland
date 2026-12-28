@@ -221,7 +221,13 @@ def stage(root, raw, pin):
     return board
 
 
-def build(tree, path, digest, output, *, frozen=None, volatile_trial=False, journal=False):
+def build(tree, path, digest, output, *, frozen=None, volatile_trial=False, journal=False,
+          indexed_store=None, reference=None):
+    indexed = indexed_store is not None
+    require(indexed == (reference is not None) and
+            (not indexed or (volatile_trial is True and frozen is not None and
+                             isinstance(indexed_store, Path) and isinstance(reference, Path))),
+            'indexed trial requires a reference, private store and signed volatile profile')
     require(type(journal) is bool and (not journal or volatile_trial is True),
             'journal requires the volatile trial')
     require(type(volatile_trial) is bool and (not volatile_trial or frozen is not None),
@@ -241,6 +247,8 @@ def build(tree, path, digest, output, *, frozen=None, volatile_trial=False, jour
             if volatile_trial:
                 import build_live_trial
                 build_live_trial.prepare(board / 'package', journal=journal)
+                if indexed:
+                    build_live_trial.prepare_indexed(board / 'package', indexed_store, reference, raw, frozen)
         trial = root / 'trial'
         for name in ('refer', 'drivers', 'scripts', '.cache'):
             target = (tree / name).resolve(strict=True)
@@ -257,6 +265,8 @@ def build(tree, path, digest, output, *, frozen=None, volatile_trial=False, jour
         unit = dest / 'IcelandSourceStorage.o'
         archive = dest / 'libIcelandSourceStorage.a'
         check_symbols(subprocess.check_output(['xcrun', 'nm', '-j', archive], text=True))
+        require((b'checking indexed checkpoint' in archive.read_bytes()) == indexed,
+                'mixed indexed and exhaustive profiles')
         require((b'_iceland_trial_stage' in archive.read_bytes()) == journal, 'mixed journal profile')
         if frozen is None:
             require(raw in unit.read_bytes() and raw in archive.read_bytes(), 'map not in compiled archive')

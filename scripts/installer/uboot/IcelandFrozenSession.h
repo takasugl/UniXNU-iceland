@@ -14,6 +14,8 @@ class Session {
     Store store_;
     iceland_media::Binding binding_;
     uint64_t xid_;
+    void *scratch_;
+    uint64_t retained_;
     uint8_t container_[16];
 
 public:
@@ -25,6 +27,7 @@ public:
     Session &operator=(const Session &) = delete;
 
     bool revoke() {
+        scratch_ = nullptr;
         state_ = State::Retired;
         return false;
     }
@@ -44,13 +47,26 @@ public:
 
     template<class IO>
     bool read(IO &io, uint64_t block, uint32_t count, void *dst, void *scratch, const Stream &sha) {
+        scratch_ = nullptr;
         if (state_ == State::Empty || state_ == State::Retired ||
             !store_.read(io, block, count, dst, scratch, sha)) return revoke();
         return true;
     }
 
-    // Only called with the snapshot from a completed full content audit
-    // performed through this session's verified physical read path.
+    // Serialized, private scratch for this session only. Changing buffers
+    // or using the ordinary reader invalidates the retained chunk.
+    template<class IO>
+    bool readIndexed(IO &io, uint64_t block, uint32_t count, void *dst, void *scratch, const Stream &sha) {
+        if (state_ == State::Empty || state_ == State::Retired || !scratch) return revoke();
+        if (scratch_ != scratch) retained_ = UINT64_MAX;
+        scratch_ = scratch;
+        if (!store_.readChunks(io, block, count, dst, scratch, sha, &retained_)) return revoke();
+        return true;
+    }
+
+    // The caller must enforce its build profile: full audit, or an
+    // indexed RAM trial with a build-time full audit and live checkpoint.
+    // Both require verified physical reads throughout the session.
     bool publish(uint64_t provider, const Snapshot &s) {
         if (state_ != State::Auditing || xid_ != s.xid || memcmp(container_, s.container, 16) ||
             !binding_.begin(provider, s)) return revoke();

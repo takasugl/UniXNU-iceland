@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import test_frozen_boot as fixtures
 import test_frozen_driver as driver
@@ -99,6 +100,60 @@ class TrialBuild(unittest.TestCase):
                     self.assertLess(section.index('IOLockLock(gate)'), section.index('iceland_trial_transfer('))
                     self.assertIn('IOLockUnlock(gate);\n  completion->action(', section)
                     self.assertNotIn('flushStore(false)', section)
+
+    def test_indexed_requires_private_inputs_and_full_audit(self):
+        raw, proof = self.f.raw, self.f.proof
+        build = trial.boot.build
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root/'sample'
+            fixtures.fixture.synthetic(store)
+            for args in (dict(indexed_store=store), dict(reference=root),
+                         dict(indexed_store=True, reference=root),
+                         dict(indexed_store=store, reference=root, volatile_trial=False)):
+                with self.assertRaisesRegex(ValueError, 'indexed trial'):
+                    build.build(None, None, None, None, frozen=proof, **dict({'volatile_trial': True}, **args))
+            pin, _ = trial.boot.verify(raw, proof)
+            pkg = build.stage(root, raw, pin.hex())/'package'
+            trial.boot.prepare(pkg, raw, proof)
+            with self.assertRaisesRegex(ValueError, 'volatile driver'):
+                trial.prepare_indexed(pkg, store, root, raw, proof)
+            trial.prepare(pkg, journal=True)
+            driver = pkg/'IcelandSourceStorage.cpp'
+            before = driver.read_bytes()
+            with patch.object(trial.boot, 'validate', side_effect=ValueError('audit failed')) as audit:
+                with self.assertRaisesRegex(ValueError, 'audit failed'):
+                    trial.prepare_indexed(pkg, store, root, raw, proof)
+                audit.assert_called_once()
+            self.assertEqual(before, driver.read_bytes())
+            with store.open('r+b') as disk:
+                disk.seek(128*trial.boot.fs.CHUNK)
+                disk.write(b'x')
+            with self.assertRaisesRegex(ValueError, 'different physical store'):
+                trial.prepare_indexed(pkg, store, root, raw, proof)
+            self.assertEqual(before, driver.read_bytes())
+
+    def test_indexed_staging_only(self):
+        raw, proof = self.f.raw, self.f.proof
+        pin, _ = trial.boot.verify(raw, proof)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root/'sample'
+            fixtures.fixture.synthetic(store)
+            pkg = trial.boot.build.stage(root, raw, pin.hex())/'package'
+            trial.boot.prepare(pkg, raw, proof)
+            trial.prepare(pkg, journal=True)
+            with patch.object(trial.boot, 'validate', return_value=pin) as audit:
+                trial.prepare_indexed(pkg, store, root, raw, proof)
+                self.assertEqual(audit.call_args.args[:4], (store, root, raw, proof))
+            text = (pkg/'IcelandSourceStorage.cpp').read_text()
+            self.assertEqual(text.count('iceland_audit::indexed('), 1)
+            self.assertEqual(text.count('verdict == iceland_audit::Result::Indexed'), 2)
+            self.assertNotIn('Result::Complete', text)
+            self.assertNotIn('iceland_audit::check(', text)
+            self.assertIn('frozen.readIndexed(io,', (pkg/'IcelandFrozenDriver.h').read_text())
+            self.assertIn('iceland_trial_stage(8)', text)
+            self.assertNotIn('opd_ufs_unixnu_write(', text)
 
     def test_unsigned_trial_rejected(self):
         with self.assertRaisesRegex(ValueError, 'frozen proof'):

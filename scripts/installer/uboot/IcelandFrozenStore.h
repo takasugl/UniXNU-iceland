@@ -118,6 +118,17 @@ public:
     template<class IO>
     bool read(IO &raw, uint64_t block, uint32_t count, void *dst, void *scratch,
               const Stream &sha) const {
+        return readChunks(raw, block, count, dst, scratch, sha, nullptr);
+    }
+
+private:
+    friend class Session;
+    // Only the indexed session can retain the previous transfer in its
+    // exclusive scratch buffer. Reauthenticate even on a hit. Never reuse
+    // a verdict, a caller's output or unverified DMA contents.
+    template<class IO>
+    bool readChunks(IO &raw, uint64_t block, uint32_t count, void *dst, void *scratch,
+                    const Stream &sha, uint64_t *retained) const {
         if (!table_ || !callbacks(sha) || !count || block >= kBlocks || count > kBlocks-block)
             return false;
         const size_t bytes = size_t(count)*kPage, size = kHeader+entries_*kEntry;
@@ -138,13 +149,16 @@ public:
             const uint64_t index = block/kPages, start = index*kPages;
             const uint32_t pages = index == kChunks-1 ? kBlocks%kPages : kPages;
             const uint32_t first = pages < kTransfer ? pages : kTransfer;
-            if (!raw.read(start, first, buf) ||
-                (first < pages && !raw.read(start+first, pages-first, buf+first*kPage))) return fail();
+            if (!retained || *retained != index) {
+                if (!raw.read(start, first, buf) ||
+                    (first < pages && !raw.read(start+first, pages-first, buf+first*kPage))) return fail();
+            }
             if (row < entries_ && le64(entry(row)) == index) {
                 if (!matches(sha, buf, pages*kPage, entry(row)+8)) return fail();
                 ++row;
             } else if (!zeros(buf, pages*kPage)) return fail();
 
+            if (retained) *retained = index;
             const uint32_t offset = block%kPages;
             const uint32_t take = count < pages-offset ? count : pages-offset;
             memcpy(out+copied, buf+offset*kPage, take*kPage);

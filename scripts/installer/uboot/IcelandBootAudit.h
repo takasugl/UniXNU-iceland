@@ -13,7 +13,7 @@ using namespace iceland_volume;
 constexpr size_t kScratch = 32 * persist::kBlock;
 static_assert(kCheckpointScratch <= kScratch, "checkpoint requires more scratch memory");
 
-enum class Result : unsigned { Invalid, Map, Before, Contents, After, Complete };
+enum class Result : unsigned { Invalid, Map, Before, Contents, After, Complete, Indexed };
 
 template <class Reader> class Disk {
     const persist::Overlay &overlay_;

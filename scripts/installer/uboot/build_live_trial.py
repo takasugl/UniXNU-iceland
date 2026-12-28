@@ -112,6 +112,32 @@ extern "C" int iceland_trial_barrier(uint64_t);
     script.write_text(code)
 
 
+def prepare_indexed(pkg, installed, reference, raw, proof):
+    """Specialize only the staged RAM driver, after an exhaustive offline audit."""
+    store = boot.fs.store
+    pin, _ = boot.verify(raw, proof)
+    driver = pkg/'IcelandSourceStorage.cpp'
+    header = pkg/'IcelandFrozenDriver.h'
+    src = driver.read_text()
+    require(src.count('verdict == iceland_audit::Result::Complete') == 2 and
+            src.count('trialAttach(overlay,snapshot,pool) && frozen.publish(registryID,snapshot)') == 1 and
+            'opd_ufs_unixnu_read(' not in src, 'expected signed volatile driver')
+    with store._source(installed, store.STORE_BYTES), tempfile.TemporaryDirectory(dir=pkg) as tmp:
+        mapping = Path(tmp)/'checked.map'
+        mapping.write_bytes(raw)
+        require(boot.validate(installed, reference, raw, proof, mapping) == pin, 'offline audit mismatch')
+    shutil.copyfile(HERE/'IcelandIndexedBoot.h', pkg/'IcelandIndexedBoot.h')
+    src = once(src, '#include "IcelandBootAudit.h"', '#include "IcelandIndexedBoot.h"')
+    src = once(src, 'checking volume contents', 'checking indexed checkpoint')
+    src = once(src, 'iceland_audit::check(', 'iceland_audit::indexed(')
+    src = once(src, 'iceland_audit::kScratch, &snapshot);',
+               'iceland_audit::kScratch, &snapshot, frozenContainer, frozenXid);')
+    src = src.replace('verdict == iceland_audit::Result::Complete',
+                      'verdict == iceland_audit::Result::Indexed')
+    header.write_text(once(header.read_text(), 'frozen.read(io,', 'frozen.readIndexed(io,'))
+    driver.write_text(src)
+
+
 def pair(tree, work, mapping, pin, proof):
     archive = work/'StorageAudit.a'
     boot.build.build(tree, mapping, pin.hex(), archive, frozen=proof, volatile_trial=True)

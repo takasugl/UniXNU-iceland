@@ -22,16 +22,17 @@ HERE = Path(__file__).resolve().parent
 store = fs.store
 
 
-def _binary(folder):
-    exe = Path(folder) / 'frozen-audit'
+def _binary(folder, *, indexed=False):
+    exe = Path(folder) / ('indexed-audit' if indexed else 'frozen-audit')
     libs = [] if sys.platform == 'darwin' else ['-lcrypto']
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-O2', '-Wall', '-Wextra',
                     '-Werror', '-fno-exceptions', '-fno-rtti', '-I', disk.CORE / 'drivers/RamBlock',
+                    *(['-DICELAND_INDEXED_TRIAL'] if indexed else []),
                     HERE / 'test_frozen_audit.cpp', *libs, '-o', exe], cwd=folder, check=True, timeout=60)
     return exe
 
 
-def _invoke(exe, installed, raw, index, identity, generation, xid, fault=fs.BLOCKS):
+def _invoke(exe, installed, raw, index, identity, generation, xid, fault=fs.BLOCKS, *, indexed=False):
     if (type(raw) is not bytes or not 272 <= len(raw) <= fs.signed_map.MAX_MAP or
             type(index) is not bytes or not 224 <= len(index) <= fs.MAX_INDEX):
         raise ValueError('invalid frozen inputs')
@@ -42,7 +43,8 @@ def _invoke(exe, installed, raw, index, identity, generation, xid, fault=fs.BLOC
     with store._source(installed, store.STORE_BYTES) as (fd, _):
         result = subprocess.run([exe, str(fd)], cwd=exe.parent, input=b''.join((header, raw, index)),
                                 pass_fds=(fd,), stdout=subprocess.PIPE, timeout=1200)
-    if result.returncode != 0 or result.stdout != b'frozen audit complete\n':
+    expected = b'indexed metadata verified\n' if indexed else b'frozen audit complete\n'
+    if result.returncode != 0 or result.stdout != expected:
         if result.returncode != 1:
             result.check_returncode()
             raise ValueError('unexpected audit reply')
@@ -85,6 +87,21 @@ class FrozenAudit(unittest.TestCase):
         cls.index = fs.build(cls.installed, hashlib.sha384(cls.raw).digest(),
                              cls.generation, cls.identity, cp.XID)
         cls.args = (cls.installed, cls.raw, cls.index, cls.identity, cls.generation, cp.XID)
+
+    def test_indexed_checkpoint_and_first_access(self):
+        exe = _binary(self.exe.parent, indexed=True)
+        _invoke(exe, *self.args, indexed=True)
+        for block, where in ((64, 'overlay'), (2392, 'overlay'), (fs.BASE, 'resume'),
+                             (fs.BASE+cp.DESC, 'checkpoint-before'), (fs.BASE+400, 'deferred')):
+            with self.subTest(block=block), self.assertRaisesRegex(ValueError, where+'$'):
+                _invoke(exe, *self.args, fault=block, indexed=True)
+        with self.assertRaisesRegex(ValueError, 'index$'):
+            _invoke(exe, *self.args[:-1], cp.XID+1, indexed=True)
+        table = bytearray(self.index)
+        struct.pack_into('<Q', table, 32, cp.XID+1)
+        with self.assertRaisesRegex(ValueError, 'checkpoint-before$'):
+            _invoke(exe, self.installed, self.raw, bytes(table), self.identity,
+                    self.generation, cp.XID+1, indexed=True)
 
     def test_full_flow(self):
         stamp = store._stamp(self.installed.stat())
