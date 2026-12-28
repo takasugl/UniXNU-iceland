@@ -146,8 +146,9 @@ def instrument(original, token):
     return text.encode()
 
 
-def compile_unit(tree, work, folder):
+def compile_unit(tree, work, folder, *, dma=False):
     """Cross-compile only. A local backup does not authorize a device launch."""
+    require(type(dma) is bool, 'choose a DMA profile')
     private(work)
     token = binding(folder)
     require(tree.is_absolute() and tree.resolve(strict=True) == tree and not work.is_relative_to(tree)
@@ -158,6 +159,11 @@ def compile_unit(tree, work, folder):
     args = ram.arguments(tree, recipe.replace(os.fsencode(tree), b'TREE'))
     source = instrument(original, token)
     work.mkdir(mode=0o700)
+    extra = {}
+    if dma:
+        import trial_dma
+        source = trial_dma.driver(source)
+        extra['pmap_object'] = trial_dma.compile_pmap(tree, work)
     for label, data in (('ram', ram.transform(original)), ('capture', source)):
         root = work/label
         root.mkdir(mode=0o700)
@@ -168,9 +174,12 @@ def compile_unit(tree, work, folder):
         require(code.startswith(ram.ARM64E), 'expected arm64e object')
         listing, _ = ram._run(root, [ram.BIN/'nm', '-m', ram.OBJECT.name])
         names = [x.split()[-1] for x in listing.splitlines() if '(undefined)' not in x]
-        exports = sorted(x.split()[-1] for x in listing.splitlines() if ') external ' in x)
+        exports = sorted(x.split()[-1] for x in listing.splitlines() if ') external ' in x and '(undefined)' not in x)
         imports = sorted(x.split()[-1] for x in listing.splitlines() if '(undefined)' in x)
         if label == 'ram':
+            if dma:
+                require('_ml_io_map' in imports and '_ml_io_map_wcomb' not in imports, 'unexpected mapping imports')
+                imports = sorted(imports + ['_ml_io_map_wcomb'])
             reference = exports, imports, warnings
             require('_ice_log_command' not in names, 'modified RAM control')
         else:
@@ -183,4 +192,4 @@ def compile_unit(tree, work, folder):
             ram.check_denials(asm)
             require(ram._read(root/ram.SOURCE.name) == source and token == binding(folder),
                     'diagnostic inputs changed')
-    return dict(diagnostic_object=ram.sha(code), authorized=False, board_tested=False, ram_only=False)
+    return dict(diagnostic_object=ram.sha(code), authorized=False, board_tested=False, ram_only=False, **extra)
