@@ -37,6 +37,23 @@ class Report(unittest.TestCase):
         r = summarize(fixture([(0, 1, 0, 0), (20, 15, 3, 4)], 15), b'a'*16)
         self.assertFalse(r['desktop_confirmed'])
 
+    def test_numeric_post_observations(self):
+        text = (b'private text\n[Iceland] post=5 phase=2 errno=0 images=1 mask=1\r\n'
+                b'[Iceland] post=30 phase=4 errno=0 images=97 mask=63\n')
+        steps = [(5500, 46, 3, 1), (30500, 47, 8, 2), (100500, 4, 10, 3)]
+        r = summarize(fixture(steps, 4, text), b'a'*16)
+        self.assertEqual(r['post'], [(5, 2, 0, 1, 1), (30, 4, 0, 97, 63)])
+        self.assertFalse(r['desktop_confirmed'])
+        self.assertNotIn('private', repr(r))
+        # Each visible line needs a subsequent matching timestamp. Busy
+        # controller events can be dropped without erasing earlier rows.
+        r = summarize(fixture(steps[1:], 4, text), b'a'*16)
+        self.assertEqual(r['post'], [(30, 4, 0, 97, 63)])
+        for bad in (text.replace(b'mask=63', b'mask=64'),
+                    text.replace(b'phase=2', b'phase=8'), text + text):
+            with self.assertRaises(ValueError):
+                summarize(fixture(steps, 4, bad), b'a'*16)
+
     def test_invalid(self):
         for block in [fixture(self.steps, 5), fixture([(10, 6, 6, 7)]),
                       fixture([(20, 1, 1, 1), (10, 6, 1, 1)]),
