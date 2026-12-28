@@ -16,7 +16,7 @@ MOUNT = r"""#if !CONFIG_ROSV_STARTUP
 	native_owner_data_stage = 2;
 	error = kernel_mount("apfs", NULLVP, NULLVP, NATIVE_OWNER_DATA_MOUNT_POINT,
 	    vnode_mount(rootvnode), 0, MNT_NOFOLLOW | MNT_DONTBROWSE,
-	    KERNEL_MOUNT_DATAVOL, vfs_context_current());
+	    KERNEL_MOUNT_DATAVOL, vfs_context_kernel());
 	if (error) goto done;
 	native_owner_data_stage = 3;
 	error = vnode_lookup(NATIVE_OWNER_DATA_MOUNT_POINT, VNODE_LOOKUP_NOFOLLOW, &data_root, vfs_context_current());
@@ -40,5 +40,10 @@ def transform(data):
                 '\t\terror = ice_vm(root, device);\n\t}')
     # Only numeric failure information, even before launchd is running.
     text = text[:start] + body + text[end:]
+    # PID 1 is executing load_init_program. Only the two internal APFS
+    # mount-by-role operations require the kernel VFS context. Leave the
+    # lookups, validation and firmlinks in their original context.
+    text = once(text, 'KERNEL_MOUNT_VMVOL, vfs_context_current());',
+                'KERNEL_MOUNT_VMVOL, vfs_context_kernel());')
     return once(text, 'panic("offline scratch Data mount failed: %d", data_error);',
                 'panic("RAM Data setup failed: %d stage=%d", data_error, native_owner_data_stage);').encode()

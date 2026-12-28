@@ -30,6 +30,11 @@ class DataRole(unittest.TestCase):
                 'load_init_program_at_path(proc_t', 1)[0]
             for forbidden in ('KERNEL_MOUNT_NOAUTH', 'mount(p,', 'copyout(', 'MNT_UNION'):
                 self.assertNotIn(forbidden, body)
+            for flag in ('KERNEL_MOUNT_DATAVOL', 'KERNEL_MOUNT_VMVOL'):
+                self.assertEqual(source.count(flag + ', vfs_context_kernel());'), 1)
+                self.assertNotIn(flag + ', vfs_context_current());', source)
+            self.assertIn('VNODE_LOOKUP_NOFOLLOW, &data_root, vfs_context_current()', body)
+            self.assertIn('native_owner_data_firmlinks(vfs_context_current(), data_mount)', body)
             self.assertEqual(body.count('kernel_mount('), 1)
             for step in ('native_ram_block_volume_seed(', 'ice_seed(', 'ice_device(', 'ice_role(',
                          'kernel_mount("apfs"', 'vnode_mount(rootvnode)', 'MNT_NOFOLLOW',
