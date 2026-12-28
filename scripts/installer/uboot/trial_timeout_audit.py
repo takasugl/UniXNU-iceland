@@ -76,12 +76,13 @@ STAGES = {'bsd_init': (3, 11, 12, 13), 'load_init_program': (14, 15),
 
 
 DETAILED = dict(STAGES, bsd_init=(3, *range(16, 24), 11, 12, 13), bsd_autoconf=(24, 25, 26))
+PROBES = dict(DETAILED, native_legacy_display_late_probe=tuple(range(27, 46)))
 
 
 def _symbols(blob, base, *, journal=False):
     kinds = KINDS.copy()
     if journal:
-        kinds.update(bsd_autoconf=0x0f, opd_ufs_read10=0x0e, opd_ufs_scsi=0x0e,
+        kinds.update(native_legacy_display_late_probe=0x0f, bsd_autoconf=0x0f, opd_ufs_read10=0x0e, opd_ufs_scsi=0x0e,
                      iceland_trial_stage=0x0f, ice_log_save_locked=0x0e,
                      iceland_system_resume=0x0f, _ZN9NativeUfs5startEP9IOService=0x0f)
     # Fileset members use absolute file offsets, including LC_SYMTAB.
@@ -257,11 +258,12 @@ def _stages(blob, base, stages=STAGES):
     _need(len(calls('iceland_trial_stage', 'ice_log_save_locked')) == 1, 'missing stage recorder')
 
 
-def verify_stages(native: bytes, kernel: bytes, *, trace_bsd=False) -> dict:
+def verify_stages(native: bytes, kernel: bytes, *, trace_bsd=False, trace_probes=False) -> dict:
     """Require the reviewed stage calls in both timed diagnostic executables."""
     report = verify(native, kernel)
-    _need(type(trace_bsd) is bool, 'choose a journal profile')
-    stages = DETAILED if trace_bsd else STAGES
+    _need(type(trace_bsd) is type(trace_probes) is bool and (trace_bsd or not trace_probes),
+          'choose a journal profile')
+    stages = PROBES if trace_probes else DETAILED if trace_bsd else STAGES
     _stages(native, 0, stages)
     _stages(kernel, _kernel(kernel), stages)
     return dict(report, journal_stages=len(set().union(*stages.values())))

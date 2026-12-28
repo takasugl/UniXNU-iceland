@@ -15,7 +15,11 @@ REASONS = ('', 'storage', 'read', 'bsd', 'reset', 'panic', 'early panic', 'panic
            'audit result', 'RAM binding', 'disk ready', 'root discovery', 'root mount',
            'root mounted', 'owner mounts', 'before launchd', 'vfs init', 'APFS probe', 'graphics probe',
            'mbuf init', 'socket init', 'device configuration', 'device configuration complete',
-           'network startup', 'console ready', 'pseudo devices ready', 'IOBSD published')
+           'network startup', 'console ready', 'pseudo devices ready', 'IOBSD published',
+           'late probe entry', 'before software AES', 'before keystore', 'before ACM', 'before Ethernet',
+           'before Adreno', 'before software GPU', 'before HID', 'before touch', 'before USB',
+           'before audio', 'before Wi-Fi', 'before Bluetooth', 'before keyboard', 'before power',
+           'before video', 'before camera', 'before display', 'before DisplayPort')
 
 
 def require(ok, error):

@@ -84,10 +84,10 @@ static __attribute__((noinline)) void ice_log_event(unsigned reason)
 void iceland_trial_stage(unsigned reason);
 void iceland_trial_stage(unsigned reason)
 {
-    static unsigned recorded;
-    if (reason != 3 && (reason < 8 || reason > 26)) return;
+    static uint64_t recorded;
+    if (reason != 3 && (reason < 8 || reason > 45)) return;
     if (__atomic_test_and_set(&opd_ufs_hw_lock, __ATOMIC_ACQUIRE)) return;
-    const unsigned bit = 1U << reason;
+    const uint64_t bit = 1ULL << reason;
     if (!(recorded & bit) && ice_log_seq < 63) {
         uint32_t prior = ice_log_seq;
         ice_log_save_locked(reason);

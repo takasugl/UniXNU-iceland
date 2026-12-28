@@ -57,6 +57,26 @@ def mount_stages(name, data):
     return ('extern void iceland_trial_stage(unsigned);\n'+text).encode()
 
 
+def trace_probes(data):
+    """Trace the exact plus37 board entry separately from the IOBSD boundary."""
+    require(ram.sha(data) == 'b29662cc26dc0296405f2695a19b4375652df98c8f68d8edea333b85f23f687a',
+            'unknown board probe source')
+    text = data.decode()
+    entry = 'void native_legacy_display_late_probe(void) {'
+    text = once(text, entry, entry+'\n    iceland_trial_stage(27);')
+    probes = ('sheng_software_aes_probe', 'native_keystore_probe', 'minimal_appleacm_probe',
+              'sheng_ethernet_probe', 'iceland_adreno840_probe', 'native_soft_gpu_probe',
+              'iceland_hid_probe', 'iceland_touch_probe', 'iceland_usb_probe', 'iceland_audio_probe',
+              'iceland_wifi_probe', 'iceland_bluetooth_probe', 'iceland_pogo_probe', 'iceland_power_probe',
+              'iceland_video_probe', 'iceland_camera_init')
+    markers = ['    '+name+'();' for name in probes]
+    markers += ['    IOService *display = pendingLegacyDisplay;', ' '*28+'iceland_dp_init();']
+    for n, line in enumerate(markers, 28):
+        indent = line[:len(line)-len(line.lstrip())]
+        text = once(text, line, indent+f'iceland_trial_stage({n});\n'+line)
+    return ('extern "C" void iceland_trial_stage(unsigned);\n'+text).encode()
+
+
 def trace_bsd_init(data):
     text = data.decode()
     for n, call in enumerate(('vfsinit', 'native_apfs_load_probe', 'native_mobile_graphics_load_probe',
