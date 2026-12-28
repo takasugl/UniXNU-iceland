@@ -35,6 +35,16 @@ class DataRole(unittest.TestCase):
                 self.assertNotIn(flag + ', vfs_context_current());', source)
             self.assertIn('VNODE_LOOKUP_NOFOLLOW, &data_root, vfs_context_current()', body)
             self.assertIn('native_owner_data_firmlinks(vfs_context_current(), data_mount)', body)
+            probe = source.split('ice_trial_update(proc_t', 1)[1].split('struct ice_role_request', 1)[0]
+            self.assertNotIn('MNT_FORCE', probe)
+            self.assertNotIn('KERNEL_MOUNT_NOAUTH', probe)
+            self.assertEqual(probe.count('mount(p, &request, &result)'), 1)
+            for check in ('role != ICE_DATA_ROLE', 'role != ICE_VM_ROLE', 'ice_device(',
+                          'ice_readonly_member(', 'MNT_UPDATE | MNT_NOFOLLOW', 'mount(p,',
+                          'vnode_lookup(', 'vnode_mount(after) != mp', 'ice_mounted('):
+                self.assertIn(check, probe)
+                probe = probe.split(check, 1)[1]
+            self.assertIn('ice_trial_update(p, scratch, vm, root, selected, disk, ICE_VM_ROLE)', source)
             self.assertNotIn('kernel_mount(', body)
             worker = source.split('struct ice_role_request {', 1)[1].split('ice_vm(dev_t', 1)[0]
             self.assertNotIn('KERNEL_MOUNT_NOAUTH', worker)
@@ -51,10 +61,15 @@ class DataRole(unittest.TestCase):
             self.assertIn('NATIVE_OWNER_DATA_MOUNT_POINT', worker)
             self.assertIn('MNT_NOFOLLOW | MNT_DONTBROWSE', worker)
             for step in ('native_ram_block_volume_seed(', 'ice_seed(', 'ice_device(', 'ice_role(',
-                         'vnode_mount(rootvnode)', 'ice_role_start(KERNEL_MOUNT_DATAVOL)', 'if (error) goto done;', 'VNODE_LOOKUP_NOFOLLOW',
-                         'actual != device', 'MNT_RDONLY', 'ice_mounted(', 'vfs_setmntsystem(',
+                         'vnode_mount(rootvnode)', 'ice_role_start(KERNEL_MOUNT_DATAVOL)', 'if (error) ice_role_failed(data_root, error);', 'VNODE_LOOKUP_NOFOLLOW',
+                         'ice_trial_update(', 'actual != device', 'MNT_RDONLY', 'ice_mounted(', 'vfs_setmntsystem(',
                          'native_owner_data_firmlinks(', 'ice_vm(', 'ice_recheck(', 'ice_recheck('):
                 self.assertIn(step, body)
                 body = body.split(step, 1)[1]
             self.assertIn('RAM Data setup failed: %d stage=%d', source)
             self.assertIn('iceland_trial_mount_done()', source)
+            self.assertIn('if (error || !cache_authorized || !root_recheck)', source)
+            self.assertLess(source.index('RAM Preboot verification failed:'),
+                            source.index('if (!native_owner_publish_boot_manifest('))
+            self.assertNotIn('goto done;', source.split('native_owner_macos_data_prepare(proc_t', 1)[1]
+                             .split('load_init_program_at_path(proc_t', 1)[0])
