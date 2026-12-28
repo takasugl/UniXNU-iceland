@@ -320,6 +320,11 @@ def assemble_volatile(files, proof, pins, *, native, native_sha256, screen_log=F
     files = files.copy()
     _components(files, proof, pins)
     _volatile_report(proof.audit, files[KERNEL], files[SEED], native, native_sha256)
+    # A repinned report cannot reclassify the separate rawdump writer as RAM-only.
+    for blob in (native, files[KERNEL]):
+        require(not any(name in blob for name in
+                        (b'_ice_log_command\0', b'_ice_log_save_locked\0', b'_ice_log_event\0')),
+                'diagnostic writer in RAM-only profile')
     _transport(files, proof)
     _volatile_readback(native, files[KERNEL], proof, mount_timeout=mount_timeout)
     if mount_timeout:

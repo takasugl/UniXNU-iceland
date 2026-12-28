@@ -196,6 +196,19 @@ class VolatileEsp(unittest.TestCase):
                                   audit_sha256=esp.digest(proof.audit))
         return esp.assemble_volatile(files, proof, pins, native=native, native_sha256=pin or esp.digest(native))
 
+    def test_ram_profile_rejects_diagnostic_writer(self):
+        for marker in (b'_ice_log_command\0', b'_ice_log_save_locked\0', b'_ice_log_event\0'):
+            for target in ('native', 'prelink'):
+                data = json.loads(self.proof.audit)
+                native = self.native + (marker if target == 'native' else b'')
+                kernel = self.files[esp.KERNEL] + (marker if target == 'prelink' else b'')
+                pair = data['trial']
+                pair['native'].update(sha256=esp.digest(native), bytes=len(native))
+                pair['prelink']['input']['native_sha256'] = esp.digest(native)
+                pair['prelink'].update(sha256=esp.digest(kernel), fileset_bytes=len(kernel))
+                with self.subTest(target=target, marker=marker), self.assertRaisesRegex(ValueError, 'diagnostic writer'):
+                    self.pack(json.dumps(data).encode(), native=native, files=self.files | {esp.KERNEL: kernel})
+
     def test_timer_requires_separate_diagnostic_profile(self):
         files, proof, pins, native = volatile_fixture(timed=True)
         def pack(**kw):
