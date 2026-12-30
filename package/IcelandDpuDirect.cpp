@@ -8,6 +8,7 @@
 #include <kern/clock.h>
 #include <kern/task.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
@@ -15,6 +16,15 @@
 
 extern "C" {
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+extern volatile uint64_t native_legacy_swap_timeouts __attribute__((weak_import));
+extern volatile uint32_t native_legacy_ov_diag[8] __attribute__((weak_import));
+void iceland_touch_sleep(bool asleep) __attribute__((weak_import));
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
+uint64_t mach_continuous_time(void);
 bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32_t stride);
 int iceland_dpu_dfps_set(uint32_t hz);
 uint32_t iceland_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
@@ -24,6 +34,29 @@ bool iceland_dpu_faulted(void);
 uint32_t iceland_dpu_panel_iova(void);
 bool iceland_dpu_refresh_probe(void);
 bool iceland_dpu_refresh(uint32_t *frame, uint64_t *since_ns, uint32_t *since_q16);
+int iceland_dpu_vblank_register(void (*cb)(void *), void *ctx);
+void iceland_dpu_vblank_arm(bool enable);
+uint64_t iceland_dpu_vblank_last_abs(void);
+void iceland_dpu_sleep(bool asleep);
+void iceland_dpu_vblank_stat(char *out, uint32_t outSz);
+void iceland_dpu_topo_stat(char *out, uint32_t outSz);
+struct IcelandDpuOvReq {
+    uint32_t iova;
+    uint32_t stride;
+    uint32_t src_x, src_y, dst_x, dst_y, width, height;
+    uint8_t  opaque_rgb; // 0=BGRA8888 premulti, 1=BGRX8888 opaque
+    uint8_t  reserved[3];
+};
+bool iceland_dpu_ov_ready(void);
+uint32_t iceland_dpu_ov_max_layers(void);
+uint32_t iceland_dpu_ov_map(unsigned slot, const uint64_t *pages, unsigned count);
+bool iceland_dpu_ov_can_plan(const struct IcelandDpuOvReq *reqs, unsigned count);
+bool iceland_dpu_ov_stage_scene(const struct IcelandDpuOvReq *reqs, unsigned count);
+bool iceland_dpu_ov_disable(bool flushNow);
+bool iceland_dpu_ov_commit_only(void);
+int iceland_dpu_ov_enable_get(void);
+int iceland_dpu_ov_enable_set(int en);
+void iceland_dpu_ov_stat(char *out, uint32_t outSz);
 typedef int (*dpo_prep_t)(void *ctx, const struct iceland_dp_link *l, uint64_t *pages, uint32_t max, uint32_t *count);
 typedef void (*dpo_plug_t)(void *ctx, int on);
 uint32_t iceland_dpout_max_width(void);
@@ -98,6 +131,29 @@ constexpr uint32_t kSlots      = 4u;
 constexpr uint32_t kDpoIova    = kSlotBase + kSlots * kSlotBytes; // 0x88000000 (2 x 32 MiB DP-out window)
 constexpr uint32_t kDpoHalf    = 32u << 20;
 constexpr uint32_t kDpoL3      = (2u * kDpoHalf) >> 21;           // 32 L3 tables = 64 MiB
+// Extra Layers 1..3 (Stages 6..8, dynamic DMA1..DMA5 pool) zero-copy IOVA window:
+// 144 L3 tables = 288 MiB @ 0x8C000000..0x9DFFFFFF:
+//   slots 0..7  : 8 x 32 MiB (128 L3 tables @ 0x8C000000..0x9BFFFFFF) for Layers 1/2 & large Layer 3
+//   slots 8..15 : 8 x  2 MiB (  8 L3 tables @ 0x9C000000..0x9CFFFFFF) fast cursor pool for Layer 3
+constexpr uint32_t kOvMaxLayers   = 3u;
+constexpr uint32_t kOvMaxPipes    = 5u;
+constexpr uint32_t kOvLargeSlots  = 8u;
+constexpr uint32_t kOvSmallSlots  = 8u;
+constexpr uint32_t kOvTotalSlots  = kOvLargeSlots + kOvSmallSlots; // 16
+constexpr uint32_t kOvSlotBytes   = 32u << 20;
+constexpr uint32_t kOvSmallBytes  = 2u << 20;
+constexpr uint32_t kOvIovaBase    = kDpoIova + 2u * kDpoHalf;      // 0x8C000000
+constexpr uint32_t kOvL3          = 144u;                          // 288 MiB total
+constexpr uint32_t kOvIovaEnd     = kOvIovaBase + (kOvL3 << 21);   // 0x9E000000
+constexpr uint32_t kOvStage0Off   = 0x40u + 6u * 0x30u;            // LM0..LM3 Stage 6 (Stages 6,7,8 step 0x30)
+constexpr uint32_t kOvLmFlush     = (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9); // LM0..LM3
+constexpr uint32_t kOvAllDmaFlush = (1u << 12) | (1u << 24) | (1u << 25) | (1u << 13) | (1u << 14);
+constexpr uint32_t kVigPipeMask   = 0x000f0000u;                   // VIG0..3 CTL FETCH/PIPE_ACTIVE bits
+// DMA1..DMA5 (DMA1..4 CORE GDSC, DMA5 INT2 GDSC; zero conflict with DP-out DMA0 on CTL_1/LM_4)
+constexpr uint32_t kOvDmaBase[kOvMaxPipes]  = { 0x0a1000u, 0x0aa000u, 0x0b3000u, 0x0bc000u, 0x0c5000u };
+constexpr uint32_t kOvDmaFetch[kOvMaxPipes] = { 1u << 1,   1u << 2,   1u << 3,   1u << 4,   1u << 5   };
+constexpr uint32_t kOvDmaFlush[kOvMaxPipes] = { 1u << 12,  1u << 24,  1u << 25,  1u << 13,  1u << 14  };
+constexpr uint32_t kOvDmaSel[kOvMaxPipes]   = { 0x01u,     0x02u,     0x03u,     0x04u,     0x05u     };
 
 static void dpoKill(int how);
 
@@ -133,12 +189,29 @@ void cleanRange(uintptr_t va, size_t size) {
 }
 
 struct DpuState {
-    MapWin mdss, gr0, gr1, cb, cb0;
+    MapWin mdss, gr0, gr1, cb, cb0, dispCc, gccDispAhb;
     IOBufferMemoryDescriptor *ptBuf = nullptr;
     uintptr_t ptVa = 0;
     uint64_t ptPa = 0;
     uint32_t bank = 0, panel = 0, stride = 0, height = 0, flushMask = kFlushBits;
-    uint32_t panelL3 = 0, dpL3 = 0, faults = 0;
+    uint32_t panelL3 = 0, dpL3 = 0, ovL3 = 0, faults = 0;
+    // Extra Layers 1..3 (dynamic DMA1..DMA5 pool + LM0..LM3 Stages 6..8) hardware state
+    bool ovReady = false, ovActive = false, ovSaved = false;
+    uint32_t ovPipeCount = 4u, ovMaxLayers = 1u;
+    uint32_t ovActiveLayerMask = 0u; // bit e (0..2) = Layer(e+1) active on Stage(6+e)
+    uint8_t ovCurOpaque[kOvMaxLayers] = {};
+    uint32_t ovCurSel[kOvMaxLayers][2] = {};
+    volatile uint32_t ovEnabled = 1u;
+    uint32_t ovActiveMask = 0u;      // bit p (0..4) = DMA(p+1) active
+    uint32_t ovClkForced = 0u;       // bit p = SSPP_CMN_CLK_CTRL forced on
+    uint32_t ovSavedClk[kOvMaxPipes] = {};
+    uint32_t ovSavedLm[4][kOvMaxLayers][3] = {};
+    uint32_t ovPendingFlush = 0u;    // extra CTL_0_FLUSH bits staged for next commit
+    uint32_t ovLastFlush = 0u;       // extra CTL_0_FLUSH bits currently awaiting hardware latch
+    uint32_t ovRetireClkMask = 0u;
+    uint32_t ovCurDstX = 0u, ovCurDstY = 0u, ovCurW = 0u, ovCurH = 0u;
+    uint32_t ovSlotPages[kOvTotalSlots] = {};
+    uint64_t ovStages = 0ULL, ovOnlyCommits = 0ULL, ovDisables = 0ULL, ovMaps = 0ULL;
     bool live = false, va64 = false, tried = false;
     bool ubwcWs = false, ubwcActive = false, ubwcErr = false;
     uint32_t ubwcFlips = 0, ubwcErrs = 0, ubwcRegs = 0;
@@ -148,7 +221,76 @@ struct DpuState {
     uint32_t linFmt[4] = {}, linUnpack[4] = {}, linOp[4] = {}, linMeta[4] = {}, linStr0[4] = {}, linStr1[4] = {}, linUctl[4] = {};
     uint32_t found[8] = {};
     uint32_t ufs[4] = {};
+    // Read-only boot topology census for Phase B multi-layer planning (zero MMIO writes).
+    uint32_t topoCtlTop = 0, topoIntfAct = 0, topoFetchAct = 0, topoPipeAct = 0, topoLayerAct = 0;
+    uint32_t topoInt2Gdsc = 0;
+    uint32_t topoLmSize[4] = {}, topoLmBg[4] = {}, topoLmUsed[4] = {}, topoLmSrc[4] = {};
+    uint32_t topoVigOutSize[4] = {}, topoVigOutXy[4] = {};
+    bool topoValid = false;
 } gDpu;
+
+// SM8850P (Kaanapali) MDSS clock/GDSC & GICv3 SPI 83 (INTID 115) VBlank IRQ state.
+constexpr uint64_t kGccDispAhbPage  = 0x00124000ULL; // 16 KiB aligned; GCC_DISP_AHB_CBCR @ +0x3004 (0x00127004)
+constexpr uint32_t kGccDispAhbOff   = 0x3004u;
+constexpr uint64_t kDispCcPage      = 0x09ba0000ULL; // 16 KiB aligned; DISPCC base @ +0x2000 (0x09ba2000)
+constexpr uint32_t kDispCcBaseOff   = 0x2000u;
+constexpr uint32_t kDispCcMdpOff    = kDispCcBaseOff + 0x8010u;
+constexpr uint32_t kDispCcAhbOff    = kDispCcBaseOff + 0x80c4u;
+constexpr uint32_t kDispCcGdscOff   = kDispCcBaseOff + 0x9000u;
+constexpr uint32_t kDispCcInt2Off   = kDispCcBaseOff + 0xb000u;
+constexpr uint32_t kMdssIntid       = 32u + 83u;     // GICv3 SPI 83 -> INTID 115
+constexpr uint32_t kMdssHwIntrSt    = 0x000010u;
+constexpr uint32_t kMdpIntr2En      = 0x001008u;
+constexpr uint32_t kMdpIntr2St      = 0x00100cu;
+constexpr uint32_t kMdpIntr2Clr     = 0x00102cu;
+constexpr uint32_t kMdpIntrEn       = 0x001010u;
+constexpr uint32_t kMdpIntrSt       = 0x001014u;
+constexpr uint32_t kMdpIntrClr      = 0x001018u;
+constexpr uint32_t kMdpHistEn       = 0x00101cu;
+constexpr uint32_t kMdpHistSt       = 0x001020u;
+constexpr uint32_t kMdpHistClr      = 0x001024u;
+constexpr uint32_t kIrqIntf1Ur      = 1u << 26;
+constexpr uint32_t kIrqIntf1Vsync   = 1u << 27;
+constexpr uint32_t kIrqIntf2Ur      = 1u << 28;
+constexpr uint32_t kVblankStormMax  = 64u;
+constexpr uint32_t kVblankHoldVbls  = 4u;
+
+struct VblankIrqState {
+    IOLock *lock = nullptr;
+    thread_call_t disarmCall = nullptr;
+    uint32_t attachState = 0; // 0=idle, 1=initing, 2=ready, 3=failed
+    volatile uint32_t asleep = 0;
+    volatile uint32_t isrActive = 0;
+    volatile uint32_t wanted = 0;
+    volatile uint32_t holdVbls = 0;
+    volatile uint32_t stormTripped = 0;
+    bool intf1Armed = false;
+    void (*volatile cb)(void *) = nullptr;
+    void *volatile ctx = nullptr;
+    uint64_t ticksPerSec = 24000000ULL;
+    volatile uint64_t lastAbs = 0;
+    volatile uint64_t count = 0;
+    volatile uint32_t dtLastUs = 0, dtMinUs = 0, dtMaxUs = 0, dtSamples = 0;
+    volatile uint32_t spuriousTotal = 0, spuriousStreak = 0;
+    volatile uint32_t panelUr[2] = {};
+    uint32_t attachRb = 0;
+    uint64_t attachRouter = 0;
+} gVb;
+
+static bool mdssClocksAlive() {
+    if (__atomic_load_n(&gVb.asleep, __ATOMIC_ACQUIRE) != 0u) return false;
+    const uintptr_t gcc = __atomic_load_n(&gDpu.gccDispAhb.va, __ATOMIC_ACQUIRE);
+    if (gcc) {
+        const uint32_t disp = rd(gcc, kGccDispAhbOff);
+        if ((disp & (1u << 31)) != 0u && (disp & 3u) != 3u) return false;
+    }
+    const uintptr_t cc = __atomic_load_n(&gDpu.dispCc.va, __ATOMIC_ACQUIRE);
+    if (!cc) return gDpu.mdss.va != 0;
+    const uint32_t gdsc = rd(cc, kDispCcGdscOff);
+    const uint32_t ahb  = rd(cc, kDispCcAhbOff);
+    const uint32_t mdp  = rd(cc, kDispCcMdpOff);
+    return (gdsc & (1u << 31)) != 0u && ((ahb | mdp) & (1u << 31)) == 0u;
+}
 
 inline uint64_t *ptTable(uint32_t n) {
     return reinterpret_cast<uint64_t *>(gDpu.ptVa + (uintptr_t)n * 0x1000u);
@@ -157,9 +299,11 @@ inline uint64_t ptTablePa(uint32_t n) {
     return gDpu.ptPa + (uint64_t)n * 0x1000ULL;
 }
 
+// SM8850P QSMMU-v500: strictly CB_TLBIASID (0x610) + CB_TLBSYNC (0x7F0)=1. NEVER CB_TLBIALL (0x618)!
 void tlbAll() {
-    wr(gDpu.cb.va, 0x618u, 0u);
-    wr(gDpu.cb.va, 0x7f0u, 0u);
+    if (!gDpu.cb.va || !mdssClocksAlive()) return;
+    wr(gDpu.cb.va, 0x610u, kAsid);
+    wr(gDpu.cb.va, 0x7f0u, 1u);
     for (int i = 0; i < 1000 && (rd(gDpu.cb.va, 0x7f4u) & 1u); ++i) IODelay(10);
 }
 
@@ -181,14 +325,17 @@ void ubwcRestoreLinearLocked() {
 }
 
 bool pipesToPanel(bool wait) {
+    if (gDpu.ovActive || gDpu.ovActiveMask) (void)iceland_dpu_ov_disable(false);
     if (gDpu.ubwcActive) ubwcRestoreLinearLocked();
     for (unsigned p = 0; p < 4u; ++p) wr(gDpu.mdss.va, kRec0[p] + kRecAddr, gDpu.panel);
-    wr(gDpu.mdss.va, kCtl0Flush, gDpu.flushMask);
+    const uint32_t fl = gDpu.flushMask | gDpu.ovPendingFlush;
+    gDpu.ovPendingFlush = 0u;
+    wr(gDpu.mdss.va, kCtl0Flush, fl);
     for (int i = 0; wait && i < 100; ++i) {
-        if ((rd(gDpu.mdss.va, kCtl0Flush) & gDpu.flushMask) == 0u) return true;
+        if ((rd(gDpu.mdss.va, kCtl0Flush) & fl) == 0u) return true;
         IODelay(500);
     }
-    return (rd(gDpu.mdss.va, kCtl0Flush) & gDpu.flushMask) == 0u;
+    return (rd(gDpu.mdss.va, kCtl0Flush) & fl) == 0u;
 }
 
 void bankBack() {
@@ -471,22 +618,25 @@ extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint
     const uint32_t slotL3 = kSlots * (kSlotBytes >> 21);
     uint32_t dpoBits = 0;
     gDpu.dpL3 = (PE_parse_boot_argn("icedp_out", &dpoBits, sizeof dpoBits) && dpoBits != 0u) ? kDpoL3 : 0u;
-    const uint32_t nPages = 3u + slotL3 + gDpu.dpL3 + gDpu.panelL3;
+    uint32_t dpuLayersArg = 4u;
+    (void)PE_parse_boot_argn("dpu-layers", &dpuLayersArg, sizeof dpuLayersArg);
+    if (dpuLayersArg > 4u) dpuLayersArg = 4u;
+    gDpu.ovL3 = (dpuLayersArg >= 2u) ? kOvL3 : 0u;
+    const uint32_t nPages = 3u + slotL3 + gDpu.dpL3 + gDpu.panelL3 + gDpu.ovL3;
     const size_t totalBytes = (size_t)nPages * 0x1000u;
 
     gDpu.ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits>(kIODirectionInOut),
-        totalBytes, 0x000000fffffff000ULL);
+        totalBytes, 0x000000fffffff000ULL & ~static_cast<uint64_t>(PAGE_MASK));
     if (!gDpu.ptBuf || gDpu.ptBuf->prepare() != kIOReturnSuccess) {
-        iceland_power_log("icedpu: REFUSED: page table alloc failed (%u pages)\n", nPages);
+        iceland_power_log("icedpu: pt %u\n", nPages);
         return false;
     }
     IOByteCount segLen = 0;
     gDpu.ptPa = gDpu.ptBuf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
     gDpu.ptVa = reinterpret_cast<uintptr_t>(gDpu.ptBuf->getBytesNoCopy());
     if (!gDpu.ptPa || !gDpu.ptVa || segLen < totalBytes) {
-        iceland_power_log("icedpu: REFUSED: page table non-contiguous (seg=%llu < %zu)\n",
-                          (unsigned long long)segLen, totalBytes);
+        iceland_power_log("icedpu: seg %llu<%zu\n", (unsigned long long)segLen, totalBytes);
         return false;
     }
     memset(reinterpret_cast<void *>(gDpu.ptVa), 0, totalBytes);
@@ -498,6 +648,9 @@ extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint
     }
     for (uint32_t k = 0; k < gDpu.dpL3; ++k) {
         ptTable(1)[((kDpoIova >> 21) & 0x1ffu) + k] = ptTablePa(3u + slotL3 + k) | 3ULL;
+    }
+    for (uint32_t k = 0; k < gDpu.ovL3; ++k) {
+        ptTable(1)[((kOvIovaBase >> 21) & 0x1ffu) + k] = ptTablePa(3u + slotL3 + gDpu.dpL3 + gDpu.panelL3 + k) | 3ULL;
     }
     for (uint32_t k = 0; k < gDpu.panelL3; ++k) {
         ptTable(2)[((gDpu.panel >> 21) & 0x1ffu) + k] = ptTablePa(3u + slotL3 + gDpu.dpL3 + k) | 3ULL;
@@ -540,15 +693,57 @@ extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint
     const uint32_t fsr = rd(gDpu.cb.va, 0x58u);
     const uint32_t frame1 = rd(gDpu.mdss.va, 0x18f0acu);
     if ((fsr & kFsrFault) || frame1 == frame0) {
-        iceland_power_log("icedpu: FAULT/STALL after enable FSR=%08x FAR=%08x%08x frames=%u->%u: reverting\n",
+        iceland_power_log("icedpu: fault %08x %08x%08x f=%u->%u\n",
                           fsr, rd(gDpu.cb.va, 0x64u), rd(gDpu.cb.va, 0x60u), frame0, frame1);
         gDpu.live = false;
         bankBack();
         return false;
     }
 
-    iceland_power_log("icedpu: ACTIVE zero-copy DPU 13.0 direct scanout bank=%u (SMR=%u, %u x 32MiB @ 0x%x, frames %u->%u/100ms)\n",
+    iceland_power_log("icedpu: ON cb=%u smr=%u %ux32M@%x f=%u->%u\n",
                       gDpu.bank, smrN, kSlots, kSlotBase, frame0, frame1);
+    (void)mapMmio(gDpu.dispCc, kDispCcPage, 0x10000ULL);
+    (void)mapMmio(gDpu.gccDispAhb, kGccDispAhbPage, 0x4000ULL);
+    // Read-only boot topology census (CTL_0, LM0..LM3, VIG0..3, INT2 GDSC) for Phase B multi-layer.
+    {
+        const uintptr_t m = gDpu.mdss.va;
+        gDpu.topoCtlTop   = rd(m, 0x20014u);
+        gDpu.topoIntfAct  = rd(m, 0x200f4u);
+        gDpu.topoFetchAct = rd(m, 0x200fcu);
+        gDpu.topoPipeAct  = rd(m, 0x2012cu);
+        gDpu.topoLayerAct = rd(m, 0x20130u);
+        gDpu.topoInt2Gdsc = gDpu.dispCc.va ? rd(gDpu.dispCc.va, kDispCcInt2Off) : 0u;
+        for (unsigned i = 0; i < 4u; ++i) {
+            const uint32_t lm = 0x104000u + i * 0x8000u;
+            gDpu.topoLmSize[i] = rd(m, lm + 0x04u);
+            gDpu.topoLmBg[i]   = rd(m, lm + 0x14u);
+            uint32_t used = 0u, src = 0xc0c0u;
+            for (unsigned j = 0; j < 11u; ++j) {
+                const uint32_t s = rd(m, lm + 0x44u + j * 0x30u);
+                if (s != 0xc0c0u) { used |= (1u << j); src = s; }
+            }
+            gDpu.topoLmUsed[i] = used;
+            gDpu.topoLmSrc[i]  = src;
+            gDpu.topoVigOutSize[i] = rd(m, kRec0[i] + 0x1cu);
+            gDpu.topoVigOutXy[i]   = rd(m, kRec0[i] + 0x20u);
+        }
+        gDpu.topoValid = true;
+        // Verify exact OPD2513 4-LM dual-pair topology (VIG0..3 on Stage 5, LM0..LM3, Stages 6..8 free)
+        // before marking hardware 4-layer dynamic DMA1..DMA5 pool ready.
+        if (gDpu.ovL3 > 0u &&
+            gDpu.topoPipeAct == kVigPipeMask && gDpu.topoFetchAct == kVigPipeMask &&
+            gDpu.topoLayerAct == 0xfu &&
+            gDpu.topoLmUsed[0] == 0x20u && gDpu.topoLmUsed[1] == 0x20u &&
+            gDpu.topoLmUsed[2] == 0x20u && gDpu.topoLmUsed[3] == 0x20u &&
+            gDpu.topoLmSrc[0] == 0x4140u && gDpu.topoLmSrc[1] == 0x4140u &&
+            gDpu.topoLmSrc[2] == 0x4342u && gDpu.topoLmSrc[3] == 0x4342u) {
+            const bool dma5Ok = ((gDpu.topoInt2Gdsc & (1u << 31)) != 0u) &&
+                                (rd(m, kOvDmaBase[4]) != 0xffffffffu);
+            gDpu.ovPipeCount = dma5Ok ? 5u : 4u;
+            gDpu.ovMaxLayers = dpuLayersArg;
+            gDpu.ovReady = true;
+        }
+    }
     for (unsigned p = 0; p < 4u; ++p) {
         const uint32_t r = kRec0[p];
         gDpu.linFmt[p]    = rd(gDpu.mdss.va, r + kRecFmt);
@@ -638,7 +833,7 @@ static bool dfpsEnsureMap() {
     gDfps.saved.vactive = (v0 >> 16) - (v0 & 0xffffu);
     gDfps.saved.htotal120 = (gDfps.saved.intf[0][0] >> 16);
     gDfps.saved.vtotal120 = gDfps.saved.htotal120 ? (gDfps.saved.intf[0][1] / gDfps.saved.htotal120) : 0u;
-    gDfps.saved.curHz = 120u;
+    __atomic_store_n(&gDfps.saved.curHz, 120u, __ATOMIC_RELEASE);
     gDfps.saved.valid = true;
     gDfps.mapped = true;
     return true;
@@ -748,20 +943,35 @@ extern "C" int iceland_dpu_dfps_set(uint32_t hz) {
     const uint32_t mode = (hz >> 16) & 0xffu;
     hz &= 0xfffu;
     if (hz == 0u) return 0;
-    if (hz != 120u && hz != 144u) return -2;
     const uint32_t hact = gDfps.saved.hactive;
     const uint32_t vact = gDfps.saved.vactive;
     if (hact < 400u || hact > 2000u || vact != 2400u) return -3;
+    if (hz != 60u && hz != 90u && hz != 120u && hz != 144u) return -2;
+    if (hz == gDfps.saved.curHz && mode == 0u) return 0;
+    const bool tddiReload = (hz != gDfps.saved.curHz);
+    if (tddiReload && iceland_touch_sleep) iceland_touch_sleep(true);
+    // Factory XN251_P_D_A0024 DFPS timings (qcom,dsi-supported-dfps-list).
     if (hz == 120u) {
         dfpsWriteTiming(hact, 32u, 52u, 50u, vact, 2u, 272u, 26u, true, mode);
         __atomic_store_n(&gDfpsVtotal, gDfps.saved.vtotal120, __ATOMIC_RELEASE);
-    } else {
+    } else if (hz == 144u) {
         dfpsWriteTiming(hact, 16u, 20u, 32u, vact, 2u, 52u, 26u, false, mode);
         __atomic_store_n(&gDfpsVtotal, 2480u, __ATOMIC_RELEASE);
+    } else if (hz == 90u) {
+        dfpsWriteTiming(hact, 80u, 160u, 210u, vact, 2u, 52u, 26u, false, mode);
+        __atomic_store_n(&gDfpsVtotal, 2480u, __ATOMIC_RELEASE);
+    } else {
+        dfpsWriteTiming(hact, 32u, 52u, 50u, vact, 2u, 272u, 2726u, false, mode);
+        __atomic_store_n(&gDfpsVtotal, 5400u, __ATOMIC_RELEASE);
     }
-    gDfps.saved.curHz = hz;
+    __atomic_store_n(&gDfps.saved.curHz, hz, __ATOMIC_RELEASE);
+    if (tddiReload && iceland_touch_sleep) iceland_touch_sleep(false);
     iceland_power_log("dfps=%u\n", hz);
     return 0;
+}
+
+extern "C" uint32_t iceland_dpu_dfps_hz(void) {
+    return __atomic_load_n(&gDfps.saved.curHz, __ATOMIC_ACQUIRE);
 }
 
 extern "C" uint32_t iceland_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
@@ -778,10 +988,11 @@ extern "C" uint32_t iceland_dpu_map(unsigned slot, const uint64_t *pages, unsign
 
 extern "C" bool iceland_dpu_faulted(void) {
     if (!gDpu.live) return true;
+    if (!mdssClocksAlive()) return false;
     const uint32_t fsr = rd(gDpu.cb.va, 0x58u);
     if (!(fsr & kFsrFault)) return false;
     gDpu.faults++;
-    iceland_power_log("icedpu: SMMU FAULT #%u FSR=%08x FAR=%08x%08x: reverting to GOP\n",
+    iceland_power_log("icedpu: smmu#%u %08x %08x%08x\n",
                       gDpu.faults, fsr, rd(gDpu.cb.va, 0x64u), rd(gDpu.cb.va, 0x60u));
     gDpu.live = false;
     dpoKill(1);
@@ -791,7 +1002,9 @@ extern "C" bool iceland_dpu_faulted(void) {
 }
 
 extern "C" bool iceland_dpu_flip_ubwc(uint32_t iova) {
-    if (!gDpu.live || iceland_dpu_faulted()) return false;
+    if (!gDpu.live) return false;
+    if (!mdssClocksAlive()) return true;
+    if (iceland_dpu_faulted()) return false;
     if (gDpu.ubwcErr) return false;
     if (__atomic_load_n(&gUbwcTestBusy, __ATOMIC_ACQUIRE) != 0u) return true;
     const uintptr_t m = gDpu.mdss.va;
@@ -818,23 +1031,43 @@ extern "C" bool iceland_dpu_flip_ubwc(uint32_t iova) {
         wr(m, r + kRecMetaAddr, iova);
         wr(m, r + kRecAddr,     iova + kUbwcMetaBytes);
     }
-    wr(m, kCtl0Flush, gDpu.flushMask);
+    const uint32_t ovFl = gDpu.ovPendingFlush;
+    gDpu.ovPendingFlush = 0u;
+    gDpu.ovLastFlush |= ovFl;
+    wr(m, kCtl0Flush, gDpu.flushMask | ovFl);
     gDpu.ubwcFlips++;
     return true;
 }
 
 extern "C" bool iceland_dpu_flip(uint32_t iova) {
-    if (!gDpu.live || iceland_dpu_faulted()) return false;
+    if (!gDpu.live) return false;
+    if (!mdssClocksAlive()) return true;
+    if (iceland_dpu_faulted()) return false;
     if (__atomic_load_n(&gUbwcTestBusy, __ATOMIC_ACQUIRE) != 0u) return true;
     if (gDpu.ubwcActive) ubwcRestoreLinearLocked();
     for (unsigned p = 0; p < 4u; ++p) wr(gDpu.mdss.va, kRec0[p] + kRecAddr, iova);
-    wr(gDpu.mdss.va, kCtl0Flush, gDpu.flushMask);
+    const uint32_t ovFl = gDpu.ovPendingFlush;
+    gDpu.ovPendingFlush = 0u;
+    gDpu.ovLastFlush |= ovFl;
+    wr(gDpu.mdss.va, kCtl0Flush, gDpu.flushMask | ovFl);
     return true;
 }
 
 extern "C" bool iceland_dpu_flushed(void) {
-    if (!gDpu.live) return true;
-    if ((rd(gDpu.mdss.va, kCtl0Flush) & gDpu.flushMask) != 0u) return false;
+    if (!gDpu.live || !mdssClocksAlive()) return true;
+    const uint32_t mask = gDpu.flushMask | gDpu.ovLastFlush;
+    if ((rd(gDpu.mdss.va, kCtl0Flush) & mask) != 0u) return false;
+    gDpu.ovLastFlush = 0u;
+    if (gDpu.ovRetireClkMask != 0u) {
+        const uint32_t ret = gDpu.ovRetireClkMask;
+        gDpu.ovRetireClkMask = 0u;
+        for (unsigned p = 0; p < kOvMaxPipes; ++p) {
+            if ((ret & (1u << p)) && (gDpu.ovClkForced & (1u << p))) {
+                wr(gDpu.mdss.va, kOvDmaBase[p], gDpu.ovSavedClk[p]);
+                gDpu.ovClkForced &= ~(1u << p);
+            }
+        }
+    }
     if (gDpu.ubwcActive) {
         uint32_t e0 = rd(gDpu.mdss.va, kRec0[0] + kRecUbwcErr);
         uint32_t e1 = rd(gDpu.mdss.va, kRec0[1] + kRecUbwcErr);
@@ -889,7 +1122,7 @@ extern "C" bool iceland_dpu_refresh_probe(void) {
     uint32_t lock = 0;
     if (!PE_parse_boot_argn("vsync-lock", &lock, sizeof lock) || lock == 0u) return false;
     if (!mapMmio(gRr.intf, kMdssPa + kIntf1Off, kIntfCount * kIntfStep)) {
-        iceland_power_log("icedpu: refresh lock: INTF MMIO map failed\n");
+        iceland_power_log("icedpu: rr map fail\n");
         return false;
     }
     uint32_t f0[kIntfCount], l0[kIntfCount], v0[kIntfCount];
@@ -907,7 +1140,7 @@ extern "C" bool iceland_dpu_refresh_probe(void) {
         const uint32_t en = rd(b, kTearEn), cfg = rd(b, kTearVsync), init = rd(b, kTearInit), ptr = rd(b, kTearRdptr);
         const uint32_t f1 = rd(b, kIntfFrames), engine = rd(b, kIntfEngine), hsync = rd(b, kIntfHsync), vper = rd(b, kIntfVperiod);
         const uint32_t line = rd(b, kIntfLines), htotal = hsync >> 16, vtotal = htotal ? vper / htotal : 0u;
-        iceland_power_log("icedpu: refresh lock: intf%u frames %u->%u/25ms eng=%08x %ux%u line=%u->%u tear=(%08x,%08x,%08x->%08x,ar=%08x)\n",
+        iceland_power_log("icedpu: rr i%u %u->%u %x %ux%u %u->%u %x,%x,%x->%x,%x\n",
                           i + 1u, f0[i], f1, engine, htotal, vtotal, v0[i], line, en, cfg, l0[i], ptr, rd(b, kTearAutoref));
         if (f1 == 0xffffffffu || en == 0xffffffffu || engine == 0xffffffffu) continue;
         if (gRr.frames == ~0u && f1 != f0[i]) gRr.frames = i * kIntfStep;
@@ -931,7 +1164,7 @@ extern "C" bool iceland_dpu_refresh_probe(void) {
 extern "C" bool iceland_dpu_refresh(uint32_t *frame, uint64_t *since_ns, uint32_t *since_q16) {
     *since_ns = ~0ULL;
     *since_q16 = ~0u;
-    if (!gRr.ok) return false;
+    if (!gRr.ok || !mdssClocksAlive()) return false;
     if (gRr.video != ~0u) {
         const uint32_t line = rd(gRr.intf.va, gRr.video + kIntfLines);
         const uint32_t vt = __atomic_load_n(&gDfpsVtotal, __ATOMIC_ACQUIRE);
@@ -944,6 +1177,694 @@ extern "C" bool iceland_dpu_refresh(uint32_t *frame, uint64_t *since_ns, uint32_
     }
     *frame = rd(gRr.intf.va, gRr.frames + kIntfFrames);
     return true;
+}
+
+// ---- SM8850P DPU 13.0 Hardware VBlank IRQ (GICv3 SPI 83 / INTID 115, INTF_1 BIT(27)) ----
+namespace {
+void sanitizeMdssIrqs(uintptr_t m) {
+    const uint32_t initHw = rd(m, kMdssHwIntrSt);
+    wr(m, kMdpIntrEn, 0u);
+    wr(m, kMdpIntr2En, 0u);
+    wr(m, kMdpHistEn, 0u);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        wr(m, 0x18e000u + i * 0x1000u + 0x1c0u, 0u);
+    }
+    wr(m, 0x18f800u, 0u);
+    wr(m, 0x190800u, 0u);
+
+    wr(m, kMdpIntrClr, 0xffffffffu);
+    wr(m, kMdpIntr2Clr, 0xffffffffu);
+    wr(m, kMdpHistClr, 0xffffffffu);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        wr(m, 0x18e000u + i * 0x1000u + 0x1c8u, 0xffffffffu);
+    }
+    wr(m, 0x18f808u, 0xffffffffu);
+    wr(m, 0x190808u, 0xffffffffu);
+
+    // Clear any stray DSI0/DSI1 interrupts left latched by UEFI/ABL on shared level-high SPI 83.
+    const uint64_t dsiPa[2] = { kDsi0Pa, kDsi1Pa };
+    for (unsigned i = 0; i < 2u; ++i) {
+        if ((initHw & (1u << (4u + i))) != 0u) {
+            MapWin dw = {};
+            if (mapMmio(dw, dsiPa[i], kDsiSize)) {
+                wr(dw.va, 0x10cu, 0xffffffffu);
+                wr(dw.va, 0x110u, 0x51115501u);
+                wr(dw.va, 0x110u, 0u);
+                if (dw.map) dw.map->release();
+            }
+        }
+    }
+}
+
+void updateVblankIrqMaskLocked() {
+    if (!gDpu.mdss.va || __atomic_load_n(&gVb.attachState, __ATOMIC_ACQUIRE) != 2u) return;
+    uint32_t mask = 0u;
+    if (__atomic_load_n(&gVb.asleep, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&gVb.stormTripped, __ATOMIC_ACQUIRE) == 0u &&
+        (__atomic_load_n(&gVb.wanted, __ATOMIC_ACQUIRE) != 0u ||
+         __atomic_load_n(&gVb.holdVbls, __ATOMIC_ACQUIRE) != 0u)) {
+        mask = kIrqIntf1Vsync;
+    }
+    if (mask == 0u && armcpu_spi_mask) {
+        (void)armcpu_spi_mask(kMdssIntid, true);
+    }
+    if (!mdssClocksAlive()) {
+        if (mask == 0u) gVb.intf1Armed = false;
+        return;
+    }
+    const uint32_t cur = rd(gDpu.mdss.va, kMdpIntrEn);
+    const uint32_t added = mask & ~cur;
+    if (added != 0u) {
+        wr(gDpu.mdss.va, kMdpIntrClr, added);
+    }
+    wr(gDpu.mdss.va, kMdpIntrEn, mask);
+    gVb.intf1Armed = (mask & kIrqIntf1Vsync) != 0u;
+    if (mask != 0u && armcpu_spi_mask) {
+        (void)armcpu_spi_mask(kMdssIntid, false);
+    }
+}
+
+void vblankDisarmWorker(thread_call_param_t, thread_call_param_t) {
+    if (!gVb.lock || __atomic_load_n(&gVb.attachState, __ATOMIC_ACQUIRE) != 2u) return;
+    IOLockLock(gVb.lock);
+    updateVblankIrqMaskLocked();
+    IOLockUnlock(gVb.lock);
+}
+
+// Primary GICv3 SPI 83 (INTID 115) video-mode VSync ISR: O(1), zero locks, zero allocs, zero logging.
+void icelandMdssVblankIsr(void *) {
+    __atomic_fetch_add(&gVb.isrActive, 1u, __ATOMIC_ACQ_REL);
+    const uintptr_t m = gDpu.mdss.va;
+    const bool asleep = __atomic_load_n(&gVb.asleep, __ATOMIC_ACQUIRE) != 0u;
+    const bool tripped = __atomic_load_n(&gVb.stormTripped, __ATOMIC_ACQUIRE) != 0u;
+    if (!m || asleep || tripped || !mdssClocksAlive()) {
+        if (armcpu_spi_mask) (void)armcpu_spi_mask(kMdssIntid, true);
+        if (m && !asleep && tripped && mdssClocksAlive()) wr(m, kMdpIntrEn, 0u);
+        __atomic_fetch_sub(&gVb.isrActive, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    const uint32_t en = rd(m, kMdpIntrEn);
+    const uint32_t st = rd(m, kMdpIntrSt);
+    const uint32_t handled = st & en;
+    if (__builtin_expect((st & (kIrqIntf1Ur | kIrqIntf2Ur)) != 0u, 0)) {
+        if (st & kIrqIntf1Ur) __atomic_fetch_add(&gVb.panelUr[0], 1u, __ATOMIC_RELAXED);
+        if (st & kIrqIntf2Ur) __atomic_fetch_add(&gVb.panelUr[1], 1u, __ATOMIC_RELAXED);
+    }
+    if (handled != 0u) {
+        wr(m, kMdpIntrClr, handled | (st & (kIrqIntf1Ur | kIrqIntf2Ur)));
+        const uint64_t now = mach_absolute_time();
+        __atomic_store_n(&gVb.spuriousStreak, 0u, __ATOMIC_RELAXED);
+        if ((handled & kIrqIntf1Vsync) != 0u) {
+            const uint64_t prev = __atomic_load_n(&gVb.lastAbs, __ATOMIC_RELAXED);
+            if (prev && now > prev) {
+                const uint64_t dtUs64 = ((now - prev) * 1000000ULL) / gVb.ticksPerSec;
+                if (dtUs64 < 50000ULL) {
+                    const uint32_t dtUs = static_cast<uint32_t>(dtUs64);
+                    const uint32_t nSamp = gVb.dtSamples;
+                    gVb.dtLastUs = dtUs;
+                    if (nSamp == 0u || dtUs < gVb.dtMinUs) gVb.dtMinUs = dtUs;
+                    if (nSamp == 0u || dtUs > gVb.dtMaxUs) gVb.dtMaxUs = dtUs;
+                    gVb.dtSamples = nSamp + 1u;
+                }
+            }
+            __atomic_store_n(&gVb.lastAbs, now, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&gVb.count, 1ULL, __ATOMIC_RELAXED);
+            void (*cb)(void *) = __atomic_load_n(&gVb.cb, __ATOMIC_ACQUIRE);
+            if (cb && __atomic_load_n(&gVb.wanted, __ATOMIC_ACQUIRE) != 0u) {
+                cb(__atomic_load_n(&gVb.ctx, __ATOMIC_ACQUIRE));
+            } else {
+                uint32_t hold = __atomic_load_n(&gVb.holdVbls, __ATOMIC_ACQUIRE);
+                while (hold > 0u) {
+                    if (__atomic_compare_exchange_n(&gVb.holdVbls, &hold, hold - 1u,
+                                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        if (hold == 1u && gVb.disarmCall &&
+                            __atomic_load_n(&gVb.wanted, __ATOMIC_ACQUIRE) == 0u) {
+                            (void)thread_call_enter(gVb.disarmCall);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        if (st & (kIrqIntf1Ur | kIrqIntf2Ur)) wr(m, kMdpIntrClr, st & (kIrqIntf1Ur | kIrqIntf2Ur));
+        const uint32_t st2 = rd(m, kMdpIntr2St);
+        if (st2 != 0u) wr(m, kMdpIntr2Clr, st2);
+        const uint32_t sth = rd(m, kMdpHistSt);
+        if (sth != 0u) wr(m, kMdpHistClr, sth);
+        __atomic_fetch_add(&gVb.spuriousTotal, 1u, __ATOMIC_RELAXED);
+        const uint32_t streak = __atomic_add_fetch(&gVb.spuriousStreak, 1u, __ATOMIC_RELAXED);
+        if (streak >= kVblankStormMax) {
+            __atomic_store_n(&gVb.stormTripped, 1u, __ATOMIC_RELEASE);
+            wr(m, kMdpIntrEn, 0u);
+            wr(m, kMdpIntrClr, 0xffffffffu);
+            if (armcpu_spi_mask) (void)armcpu_spi_mask(kMdssIntid, true);
+        }
+    }
+    __atomic_fetch_sub(&gVb.isrActive, 1u, __ATOMIC_RELEASE);
+}
+
+bool ensureVblankIrqAttached() {
+    for (;;) {
+        const uint32_t st = __atomic_load_n(&gVb.attachState, __ATOMIC_ACQUIRE);
+        if (st == 2u) return true;
+        if (st == 3u) return false;
+        if (st == 0u) {
+            uint32_t exp = 0u;
+            if (__atomic_compare_exchange_n(&gVb.attachState, &exp, 1u, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+        }
+        IODelay(50);
+    }
+    uint32_t hwVb = 1u;
+    (void)PE_parse_boot_argn("dpu-hw-vblank", &hwVb, sizeof hwVb);
+    if (hwVb == 0u || !armcpu_spi_attach || !mapMmio(gDpu.mdss, kMdssPa, kMdssSize)) {
+        __atomic_store_n(&gVb.attachState, 3u, __ATOMIC_RELEASE);
+        return false;
+    }
+    (void)mapMmio(gDpu.dispCc, kDispCcPage, 0x10000ULL);
+    (void)mapMmio(gDpu.gccDispAhb, kGccDispAhbPage, 0x4000ULL);
+    if (!gVb.lock) gVb.lock = IOLockAlloc();
+    if (!gVb.lock) {
+        __atomic_store_n(&gVb.attachState, 3u, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (!gVb.disarmCall) gVb.disarmCall = thread_call_allocate(&vblankDisarmWorker, nullptr);
+    uint64_t freq = 0ULL;
+    nanoseconds_to_absolutetime(1000000000ULL, &freq);
+    gVb.ticksPerSec = freq ? freq : 24000000ULL;
+
+    if (mdssClocksAlive()) {
+        sanitizeMdssIrqs(gDpu.mdss.va);
+    }
+    uint32_t rb = 0u;
+    uint64_t router = 0ULL;
+    const IOReturn rc = armcpu_spi_attach(kMdssIntid, false, &icelandMdssVblankIsr, nullptr, &rb, &router);
+    if (rc != kIOReturnSuccess) {
+        iceland_power_log("icedpu: spi%u fail %x\n", kMdssIntid, (unsigned)rc);
+        __atomic_store_n(&gVb.attachState, 3u, __ATOMIC_RELEASE);
+        return false;
+    }
+    gVb.attachRb = rb;
+    gVb.attachRouter = router;
+    __atomic_store_n(&gVb.attachState, 2u, __ATOMIC_RELEASE);
+    IOLockLock(gVb.lock);
+    updateVblankIrqMaskLocked();
+    IOLockUnlock(gVb.lock);
+    iceland_power_log("icedpu: vb%u rb=%x rt=%llx\n",
+                      kMdssIntid, rb, (unsigned long long)router);
+    return true;
+}
+}  // namespace
+
+extern "C" int iceland_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+    if (!ensureVblankIrqAttached()) return -1;
+    __atomic_store_n(&gVb.ctx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gVb.cb, cb, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" void iceland_dpu_vblank_arm(bool enable) {
+    if (!ensureVblankIrqAttached() || !gVb.lock) return;
+    const uint32_t want = enable ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gVb.wanted, want, __ATOMIC_ACQ_REL);
+    if (want != 0u) {
+        __atomic_store_n(&gVb.holdVbls, kVblankHoldVbls, __ATOMIC_RELEASE);
+        if (!gVb.intf1Armed || prev == 0u) {
+            IOLockLock(gVb.lock);
+            updateVblankIrqMaskLocked();
+            IOLockUnlock(gVb.lock);
+        }
+    } else if (prev != 0u) {
+        if (!gVb.disarmCall || __atomic_load_n(&gVb.asleep, __ATOMIC_ACQUIRE) != 0u) {
+            __atomic_store_n(&gVb.holdVbls, 0u, __ATOMIC_RELEASE);
+            IOLockLock(gVb.lock);
+            updateVblankIrqMaskLocked();
+            IOLockUnlock(gVb.lock);
+        } else {
+            // Hold INTF1_VSYNC unmasked for 4 idle VBlanks to avoid per-frame GIC churn.
+            __atomic_store_n(&gVb.holdVbls, kVblankHoldVbls, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+extern "C" uint64_t iceland_dpu_vblank_last_abs(void) {
+    if (__atomic_load_n(&gVb.asleep, __ATOMIC_ACQUIRE) != 0u) return 0ULL;
+    return __atomic_load_n(&gVb.lastAbs, __ATOMIC_ACQUIRE);
+}
+
+static uint32_t gIntfEnSaved[2] = {};
+static bool gIntfGated = false;
+
+extern "C" void iceland_dpu_sleep(bool asleep) {
+    const uint32_t v = asleep ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gVb.asleep, v, __ATOMIC_ACQ_REL);
+    if (prev == v) return;
+    if (!asleep && gIntfGated && gDpu.live && mdssClocksAlive()) {
+        const uintptr_t m = gDpu.mdss.va;
+        if (gIntfEnSaved[0]) wr(m, kIntfDsi0Off, gIntfEnSaved[0]);
+        if (gIntfEnSaved[1]) wr(m, kIntfDsi1Off, gIntfEnSaved[1]);
+        wr(m, 0x20110u, 0x6u);
+        wr(m, kCtl0Flush, gDpu.flushMask | 0x80000000u);
+        gIntfGated = false;
+    }
+    if (gVb.lock && __atomic_load_n(&gVb.attachState, __ATOMIC_ACQUIRE) == 2u) {
+        IOLockLock(gVb.lock);
+        if (asleep) {
+            __atomic_store_n(&gVb.holdVbls, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gVb.lastAbs, 0ULL, __ATOMIC_RELEASE);
+            if (armcpu_spi_mask) (void)armcpu_spi_mask(kMdssIntid, true);
+            if (gDpu.mdss.va) wr(gDpu.mdss.va, kMdpIntrEn, 0u);
+            gVb.intf1Armed = false;
+        } else {
+            updateVblankIrqMaskLocked();
+        }
+        IOLockUnlock(gVb.lock);
+        if (asleep) {
+            for (int i = 0; i < 200 && __atomic_load_n(&gVb.isrActive, __ATOMIC_ACQUIRE) != 0u; ++i) {
+                IODelay(10);
+            }
+        }
+    }
+    if (asleep) {
+        uint32_t gate = 1u;
+        PE_parse_boot_argn("dpu-sleep-intf", &gate, sizeof gate);
+        if (gate != 0u && gDpu.live && mdssClocksAlive()) {
+            const uintptr_t m = gDpu.mdss.va;
+            gIntfEnSaved[0] = rd(m, kIntfDsi0Off);
+            gIntfEnSaved[1] = rd(m, kIntfDsi1Off);
+            if (gIntfEnSaved[0] || gIntfEnSaved[1]) {
+                wr(m, kIntfDsi0Off, 0u);
+                wr(m, kIntfDsi1Off, 0u);
+                gIntfGated = true;
+                IOSleep(20);
+            }
+        }
+    }
+}
+
+extern "C" void iceland_dpu_vblank_stat(char *out, uint32_t outSz) {
+    if (!out || !outSz) return;
+    snprintf(out, outSz,
+             "st=%u arm=%u w=%u slp=%u cnt=%llu dt=%u/%u/%uus(%u) spur=%u storm=%u ur=%u/%u rb=%x",
+             __atomic_load_n(&gVb.attachState, __ATOMIC_ACQUIRE),
+             gVb.intf1Armed ? 1u : 0u,
+             __atomic_load_n(&gVb.wanted, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gVb.asleep, __ATOMIC_ACQUIRE),
+             (unsigned long long)__atomic_load_n(&gVb.count, __ATOMIC_RELAXED),
+             gVb.dtLastUs, gVb.dtMinUs, gVb.dtMaxUs, gVb.dtSamples,
+             __atomic_load_n(&gVb.spuriousTotal, __ATOMIC_RELAXED),
+             __atomic_load_n(&gVb.stormTripped, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gVb.panelUr[0], __ATOMIC_RELAXED),
+             __atomic_load_n(&gVb.panelUr[1], __ATOMIC_RELAXED),
+             gVb.attachRb);
+}
+
+extern "C" void iceland_dpu_topo_stat(char *out, uint32_t outSz) {
+    if (!out || !outSz) return;
+    if (!gDpu.topoValid) {
+        snprintf(out, outSz, "topo=0");
+        return;
+    }
+    snprintf(out, outSz,
+             "ctl=t:%x,i:%x,f:%x,p:%x,l:%x int2=%x "
+             "lm0=%x/%x/%x/%x lm1=%x/%x/%x/%x lm2=%x/%x/%x/%x lm3=%x/%x/%x/%x "
+             "vxy=%x,%x,%x,%x vsz=%x,%x,%x,%x",
+             gDpu.topoCtlTop, gDpu.topoIntfAct, gDpu.topoFetchAct, gDpu.topoPipeAct, gDpu.topoLayerAct,
+             gDpu.topoInt2Gdsc,
+             gDpu.topoLmSize[0], gDpu.topoLmBg[0], gDpu.topoLmUsed[0], gDpu.topoLmSrc[0],
+             gDpu.topoLmSize[1], gDpu.topoLmBg[1], gDpu.topoLmUsed[1], gDpu.topoLmSrc[1],
+             gDpu.topoLmSize[2], gDpu.topoLmBg[2], gDpu.topoLmUsed[2], gDpu.topoLmSrc[2],
+             gDpu.topoLmSize[3], gDpu.topoLmBg[3], gDpu.topoLmUsed[3], gDpu.topoLmSrc[3],
+             gDpu.topoVigOutXy[0], gDpu.topoVigOutXy[1], gDpu.topoVigOutXy[2], gDpu.topoVigOutXy[3],
+             gDpu.topoVigOutSize[0], gDpu.topoVigOutSize[1], gDpu.topoVigOutSize[2], gDpu.topoVigOutSize[3]);
+}
+
+// ---- SM8850P DPU 13.0 Dynamic-Pooled 4-Layer Zero-Copy (DMA1..DMA5 + LM0..LM3 Stages 6..8) ----
+namespace {
+struct OvSlice {
+    uint8_t pipe; // 0..4 (DMA1..5), 0xff = unused
+    uint32_t sz, srcXy, dstXy;
+};
+struct OvScenePlan {
+    OvSlice sl[kOvMaxLayers][4];
+    uint32_t sel[kOvMaxLayers][2]; // [stage 0..2][0=LM0+1, 1=LM2+3]
+    uint8_t opaque[kOvMaxLayers];
+    uint32_t activeLayerMask;      // 3-bit mask: bit e = Layer(e+1) active
+    uint32_t pipeMask;             // 5-bit mask: bit p = DMA(p+1) used
+    uint32_t fetchBits;
+    uint32_t dmaFlush;
+    uint32_t topX, topY, topW, topH;
+};
+
+bool ovEnsureClk(unsigned p) {
+    if (p >= gDpu.ovPipeCount || p >= kOvMaxPipes) return false;
+    if ((gDpu.ovClkForced & (1u << p)) != 0u) return true;
+    const uintptr_t m = gDpu.mdss.va;
+    const uint32_t cur = rd(m, kOvDmaBase[p]);
+    if (cur == 0xffffffffu) return false;
+    gDpu.ovSavedClk[p] = cur;
+    if ((cur & 1u) == 0u) {
+        wr(m, kOvDmaBase[p], cur | 1u);
+        gDpu.ovClkForced |= (1u << p);
+    }
+    return true;
+}
+
+void ovSaveStagesOnce() {
+    if (gDpu.ovSaved) return;
+    const uintptr_t m = gDpu.mdss.va;
+    for (unsigned i = 0; i < 4u; ++i) {
+        for (unsigned e = 0; e < kOvMaxLayers; ++e) {
+            const uint32_t st = 0x104000u + i * 0x8000u + kOvStage0Off + e * 0x30u;
+            for (unsigned k = 0; k < 3u; ++k) gDpu.ovSavedLm[i][e][k] = rd(m, st + k * 4u);
+        }
+    }
+    gDpu.ovSaved = true;
+}
+
+bool ovPlanScene(const struct IcelandDpuOvReq *reqs, unsigned count, bool requireIova, OvScenePlan &plan) {
+    plan = {};
+    for (unsigned e = 0; e < kOvMaxLayers; ++e) {
+        plan.sel[e][0] = 0xc0c0u;
+        plan.sel[e][1] = 0xc0c0u;
+        for (unsigned lm = 0; lm < 4u; ++lm) plan.sl[e][lm].pipe = 0xffu;
+    }
+    if (!gDpu.ovReady || count > kOvMaxLayers || (count > 0u && !reqs)) return false;
+
+    uint8_t lmHit[kOvMaxLayers][4] = {};
+    uint32_t usedPipes = 0u;
+    const unsigned nPipes = gDpu.ovPipeCount <= kOvMaxPipes ? gDpu.ovPipeCount : kOvMaxPipes;
+
+    // Pass 1: validate geometry & compute LM intersections; assign natural-affinity pipes (pipe == lm) first.
+    for (unsigned e = 0; e < count; ++e) {
+        const auto &r = reqs[e];
+        if (r.width == 0u && r.height == 0u) continue;
+        if (!r.width || !r.height || r.width > 3392u || r.height > 2400u ||
+            r.dst_x > 3392u - r.width || r.dst_y > 2400u - r.height ||
+            !r.stride || r.stride > 0xffffu || (r.stride & 3u) != 0u ||
+            (uint64_t)r.src_x + r.width > r.stride / 4u) return false;
+        if (requireIova && (r.iova < kOvIovaBase || r.iova >= kOvIovaEnd)) return false;
+
+        const uint32_t endX = r.dst_x + r.width;
+        bool any = false;
+        for (unsigned lm = 0; lm < 4u; ++lm) {
+            const uint32_t left = lm * 848u, right = left + 848u;
+            const uint32_t x1 = r.dst_x > left ? r.dst_x : left;
+            const uint32_t x2 = endX < right ? endX : right;
+            if (x2 <= x1) continue;
+            const uint32_t pairBase = (lm < 2u) ? 0u : 1696u;
+            plan.sl[e][lm].sz    = (r.height << 16) | (x2 - x1);
+            plan.sl[e][lm].srcXy = (r.src_y << 16) | (r.src_x + x1 - r.dst_x);
+            plan.sl[e][lm].dstXy = (r.dst_y << 16) | (x1 - pairBase);
+            lmHit[e][lm] = 1u;
+            if (lm < nPipes && (usedPipes & (1u << lm)) == 0u) {
+                plan.sl[e][lm].pipe = (uint8_t)lm;
+                usedPipes |= (1u << lm);
+            }
+            any = true;
+        }
+        if (!any) return false;
+        plan.activeLayerMask |= (1u << e);
+        plan.opaque[e] = r.opaque_rgb ? 1u : 0u;
+        plan.topX = r.dst_x; plan.topY = r.dst_y; plan.topW = r.width; plan.topH = r.height;
+    }
+
+    // Pass 2: assign remaining LM slices from any free pipe in DMA1..DMA5 pool.
+    for (unsigned e = 0; e < count; ++e) {
+        for (unsigned lm = 0; lm < 4u; ++lm) {
+            if (!lmHit[e][lm] || plan.sl[e][lm].pipe != 0xffu) continue;
+            uint8_t pick = 0xffu;
+            for (unsigned p = 0; p < nPipes; ++p) {
+                if ((usedPipes & (1u << p)) == 0u) { pick = (uint8_t)p; break; }
+            }
+            if (pick == 0xffu) return false; // exceeds dynamic DMA pool budget
+            plan.sl[e][lm].pipe = pick;
+            usedPipes |= (1u << pick);
+        }
+    }
+
+    // Pass 3: build LM pair selectors (LM0+1, LM2+3) and CTL active/flush bitmasks.
+    for (unsigned e = 0; e < count; ++e) {
+        if ((plan.activeLayerMask & (1u << e)) == 0u) continue;
+        for (unsigned pair = 0; pair < 2u; ++pair) {
+            const uint8_t pL = plan.sl[e][pair * 2u].pipe;
+            const uint8_t pR = plan.sl[e][pair * 2u + 1u].pipe;
+            if (pL != 0xffu && pR != 0xffu) {
+                plan.sel[e][pair] = ((uint32_t)kOvDmaSel[pR] << 8) | kOvDmaSel[pL];
+            } else if (pL != 0xffu) {
+                plan.sel[e][pair] = 0xc000u | kOvDmaSel[pL];
+            } else if (pR != 0xffu) {
+                plan.sel[e][pair] = 0xc000u | kOvDmaSel[pR];
+            } else {
+                plan.sel[e][pair] = 0xc0c0u;
+            }
+        }
+        for (unsigned lm = 0; lm < 4u; ++lm) {
+            const uint8_t p = plan.sl[e][lm].pipe;
+            if (p == 0xffu) continue;
+            plan.pipeMask  |= (1u << p);
+            plan.fetchBits |= kOvDmaFetch[p];
+            plan.dmaFlush  |= kOvDmaFlush[p];
+        }
+    }
+    return true;
+}
+}  // namespace
+
+extern "C" bool iceland_dpu_ov_ready(void) {
+    return gDpu.live && gDpu.ovReady && gDpu.ovL3 > 0u;
+}
+
+extern "C" uint32_t iceland_dpu_ov_max_layers(void) {
+    return iceland_dpu_ov_ready() ? gDpu.ovMaxLayers : 1u;
+}
+
+extern "C" uint32_t iceland_dpu_ov_map(unsigned slot, const uint64_t *pages, unsigned count) {
+    if (!iceland_dpu_ov_ready() || slot >= kOvTotalSlots || !pages || count == 0u) return 0u;
+    uint32_t l3Off = 0u, maxPages = 0u, iova = 0u;
+    if (slot < kOvLargeSlots) {
+        l3Off    = slot * (kOvSlotBytes >> 21);
+        maxPages = kOvSlotBytes / 0x1000u;
+        iova     = kOvIovaBase + slot * kOvSlotBytes;
+    } else {
+        const uint32_t s = slot - kOvLargeSlots;
+        l3Off    = kOvLargeSlots * (kOvSlotBytes >> 21) + s * (kOvSmallBytes >> 21);
+        maxPages = kOvSmallBytes / 0x1000u;
+        iova     = kOvIovaBase + kOvLargeSlots * kOvSlotBytes + s * kOvSmallBytes;
+    }
+    if (count > maxPages) return 0u;
+    const uint32_t slotL3 = kSlots * (kSlotBytes >> 21);
+    const uint32_t basePage = 3u + slotL3 + gDpu.dpL3 + gDpu.panelL3 + l3Off;
+    uint64_t *l3 = ptTable(basePage);
+    const uint32_t prev = gDpu.ovSlotPages[slot];
+    const uint32_t hi = (count > prev) ? count : prev;
+    for (uint32_t i = 0; i < count; ++i) l3[i] = leafEntry(pages[i]);
+    for (uint32_t i = count; i < prev; ++i) l3[i] = 0ULL;
+    cleanRange(reinterpret_cast<uintptr_t>(l3), (size_t)hi * 8u);
+    gDpu.ovSlotPages[slot] = count;
+    if (prev > 0u) tlbAll();
+    gDpu.ovMaps++;
+    return iova;
+}
+
+extern "C" bool iceland_dpu_ov_can_plan(const struct IcelandDpuOvReq *reqs, unsigned count) {
+    OvScenePlan plan;
+    return ovPlanScene(reqs, count, false, plan);
+}
+
+extern "C" bool iceland_dpu_ov_stage_scene(const struct IcelandDpuOvReq *reqs, unsigned count) {
+    if (!iceland_dpu_ov_ready() || !mdssClocksAlive()) return false;
+    OvScenePlan plan;
+    if (!ovPlanScene(reqs, count, true, plan)) return false;
+    if (plan.activeLayerMask == 0u) {
+        return iceland_dpu_ov_disable(false);
+    }
+
+    const uintptr_t m = gDpu.mdss.va;
+    ovSaveStagesOnce();
+
+    for (unsigned p = 0; p < kOvMaxPipes; ++p) {
+        if ((plan.pipeMask & (1u << p)) && !ovEnsureClk(p)) return false;
+    }
+
+    for (unsigned e = 0; e < count; ++e) {
+        if ((plan.activeLayerMask & (1u << e)) == 0u) continue;
+        const auto &r = reqs[e];
+        const uint32_t fmt = r.opaque_rgb ? 0x000236ffu : 0x000237ffu;
+        for (unsigned lm = 0; lm < 4u; ++lm) {
+            const uint8_t p = plan.sl[e][lm].pipe;
+            if (p == 0xffu) continue;
+            const uint32_t sb = kOvDmaBase[p];
+            const uint32_t r0 = sb + 0x1000u;
+            const uint32_t vig = kRec0[lm] - 0x1000u;
+            wr(m, sb + 0x10u, 0u);
+            for (uint32_t q = 0x28u; q <= 0x38u; q += 4u) {
+                wr(m, sb + q, rd(m, vig + q));
+            }
+            wr(m, r0 + 0x00u, fmt);
+            wr(m, r0 + 0x04u, 0x03020001u); // BGRA unpack
+            wr(m, r0 + 0x08u, 0x80000000u); // PE_OVERRIDE
+            wr(m, r0 + 0x14u, plan.sl[e][lm].sz);
+            wr(m, r0 + 0x18u, plan.sl[e][lm].srcXy);
+            wr(m, r0 + 0x1cu, plan.sl[e][lm].sz);
+            wr(m, r0 + 0x20u, plan.sl[e][lm].dstXy);
+            wr(m, r0 + 0x24u, 0u);
+            wr(m, r0 + 0x28u, 0u);
+            wr(m, r0 + 0x40u, 0u);
+            wr(m, r0 + 0x44u, 0u);
+            wr(m, r0 + 0x4cu, r.iova);
+            wr(m, r0 + 0x50u, 0u);
+            wr(m, r0 + 0x54u, 0u);
+            wr(m, r0 + 0x58u, 0u);
+            wr(m, r0 + 0x5cu, r.stride);
+            wr(m, r0 + 0x60u, 0u);
+            wr(m, r0 + 0x78u, rd(m, kRec0[lm] + 0x78u));
+        }
+    }
+
+    bool routeChanged = (!gDpu.ovActive) || (plan.pipeMask != gDpu.ovActiveMask) ||
+                        (plan.activeLayerMask != gDpu.ovActiveLayerMask);
+    for (unsigned e = 0; !routeChanged && e < kOvMaxLayers; ++e) {
+        if (plan.sel[e][0] != gDpu.ovCurSel[e][0] ||
+            plan.sel[e][1] != gDpu.ovCurSel[e][1] ||
+            plan.opaque[e] != gDpu.ovCurOpaque[e]) routeChanged = true;
+    }
+
+    const uint32_t retired = gDpu.ovActiveMask & ~plan.pipeMask;
+    if (retired != 0u) gDpu.ovRetireClkMask |= retired;
+    gDpu.ovRetireClkMask &= ~plan.pipeMask;
+
+    uint32_t dmaFlush = plan.dmaFlush;
+    if (routeChanged) {
+        for (unsigned e = 0; e < kOvMaxLayers; ++e) {
+            const uint32_t blendOp = plan.opaque[e] ? 0x40000100u : 0x40000600u;
+            for (unsigned i = 0; i < 4u; ++i) {
+                const uint32_t st = 0x104000u + i * 0x8000u + kOvStage0Off + e * 0x30u;
+                const uint32_t sel = plan.sel[e][i < 2u ? 0u : 1u];
+                if (sel != 0xc0c0u) {
+                    wr(m, st + 0x00u, blendOp);
+                    wr(m, st + 0x04u, sel);
+                    wr(m, st + 0x08u, 0x03ff0000u);
+                } else {
+                    for (unsigned k = 0; k < 3u; ++k) wr(m, st + k * 4u, gDpu.ovSavedLm[i][e][k]);
+                }
+            }
+            gDpu.ovCurSel[e][0] = plan.sel[e][0];
+            gDpu.ovCurSel[e][1] = plan.sel[e][1];
+            gDpu.ovCurOpaque[e] = plan.opaque[e];
+        }
+        const uint32_t pipes = kVigPipeMask | plan.fetchBits;
+        wr(m, 0x200fcu, pipes); // CTL_0 FETCH_ACTIVE
+        wr(m, 0x2012cu, pipes); // CTL_0 PIPE_ACTIVE
+        dmaFlush |= kOvLmFlush | (1u << 17);
+    }
+
+    gDpu.ovActive = true;
+    gDpu.ovActiveMask = plan.pipeMask;
+    gDpu.ovActiveLayerMask = plan.activeLayerMask;
+    gDpu.ovPendingFlush = dmaFlush;
+    gDpu.ovCurDstX = plan.topX;
+    gDpu.ovCurDstY = plan.topY;
+    gDpu.ovCurW = plan.topW;
+    gDpu.ovCurH = plan.topH;
+    gDpu.ovStages++;
+    return true;
+}
+
+extern "C" bool iceland_dpu_ov_disable(bool flushNow) {
+    if (!gDpu.ovActive && !gDpu.ovActiveMask && !gDpu.ovPendingFlush) return true;
+    const uint32_t prev = gDpu.ovActiveMask;
+    gDpu.ovActive = false;
+    gDpu.ovActiveMask = 0u;
+    gDpu.ovActiveLayerMask = 0u;
+    gDpu.ovCurW = 0u;
+    gDpu.ovCurH = 0u;
+    for (unsigned e = 0; e < kOvMaxLayers; ++e) {
+        gDpu.ovCurSel[e][0] = 0xc0c0u;
+        gDpu.ovCurSel[e][1] = 0xc0c0u;
+        gDpu.ovCurOpaque[e] = 0u;
+    }
+    if (prev != 0u) gDpu.ovRetireClkMask |= prev;
+    if (!gDpu.live || !mdssClocksAlive()) {
+        gDpu.ovPendingFlush = 0u;
+        return true;
+    }
+    const uintptr_t m = gDpu.mdss.va;
+    if (gDpu.ovSaved) {
+        for (unsigned i = 0; i < 4u; ++i) {
+            for (unsigned e = 0; e < kOvMaxLayers; ++e) {
+                const uint32_t st = 0x104000u + i * 0x8000u + kOvStage0Off + e * 0x30u;
+                for (unsigned k = 0; k < 3u; ++k) wr(m, st + k * 4u, gDpu.ovSavedLm[i][e][k]);
+            }
+        }
+    }
+    wr(m, 0x200fcu, kVigPipeMask);
+    wr(m, 0x2012cu, kVigPipeMask);
+    const uint32_t fl = kOvLmFlush | (1u << 17);
+    gDpu.ovDisables++;
+    if (flushNow) {
+        gDpu.ovPendingFlush = 0u;
+        gDpu.ovLastFlush = (gDpu.ovLastFlush & ~kOvAllDmaFlush) | fl;
+        wr(m, kCtl0Flush, fl);
+    } else {
+        gDpu.ovPendingFlush = fl;
+    }
+    return true;
+}
+
+extern "C" bool iceland_dpu_ov_commit_only(void) {
+    if (!gDpu.live || !mdssClocksAlive()) return true;
+    if (iceland_dpu_faulted()) return false;
+    const uint32_t fl = gDpu.ovPendingFlush;
+    gDpu.ovPendingFlush = 0u;
+    if (!fl) return true;
+    gDpu.ovLastFlush = (gDpu.ovLastFlush & ~kOvAllDmaFlush) | fl;
+    wr(gDpu.mdss.va, kCtl0Flush, fl);
+    gDpu.ovOnlyCommits++;
+    return true;
+}
+
+extern "C" int iceland_dpu_ov_enable_get(void) {
+    return (int)__atomic_load_n(&gDpu.ovEnabled, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int iceland_dpu_ov_enable_set(int en) {
+    if (en != 0 && en != 1) return -1;
+    __atomic_store_n(&gDpu.ovEnabled, (uint32_t)en, __ATOMIC_RELEASE);
+    if (en == 0) {
+        (void)iceland_dpu_ov_disable(true);
+        for (int i = 0; i < 16 && !iceland_dpu_flushed(); ++i) IOSleep(1);
+    }
+    return 0;
+}
+
+extern "C" void iceland_dpu_ov_stat(char *out, uint32_t outSz) {
+    if (!out || !outSz) return;
+    const uint32_t l0 = (&native_legacy_direct != nullptr) ? native_legacy_direct[0] : 0u;
+    const uint32_t lt = (&native_legacy_direct != nullptr) ? native_legacy_direct[3] : 0u;
+    const uint32_t fw = (&native_legacy_direct != nullptr) ? native_legacy_direct[9] : 0u;
+    const uint32_t vd = (&native_legacy_swapstat != nullptr) ? native_legacy_swapstat[15] : 0u;
+    const uint32_t to = (&native_legacy_swap_timeouts != nullptr) ? (uint32_t)native_legacy_swap_timeouts : 0u;
+    const uint32_t vf = (&native_legacy_ov_diag != nullptr) ? native_legacy_ov_diag[0] : 0u;
+    const uint32_t vr = (&native_legacy_ov_diag != nullptr) ? native_legacy_ov_diag[1] : 0u;
+    const uint32_t vu = (&native_legacy_ov_diag != nullptr) ? native_legacy_ov_diag[2] : 0u;
+    const uint32_t vo = (&native_legacy_ov_diag != nullptr) ? native_legacy_ov_diag[3] : 0u;
+    snprintf(out, outSz,
+             "rdy=%u/%up en=%u act=%x mask=%x clk=%x maps=%llu stg=%llu only=%llu dis=%llu top=%u,%u+%ux%u "
+             "l0=%u lt=%u fw=%u vd=%u to=%u vf=%u(%x/%x) vo=%u",
+             gDpu.ovReady ? gDpu.ovMaxLayers : 0u, gDpu.ovPipeCount,
+             __atomic_load_n(&gDpu.ovEnabled, __ATOMIC_ACQUIRE),
+             gDpu.ovActiveLayerMask, gDpu.ovActiveMask, gDpu.ovClkForced,
+             (unsigned long long)gDpu.ovMaps,
+             (unsigned long long)gDpu.ovStages,
+             (unsigned long long)gDpu.ovOnlyCommits,
+             (unsigned long long)gDpu.ovDisables,
+             gDpu.ovCurDstX, gDpu.ovCurDstY, gDpu.ovCurW, gDpu.ovCurH,
+             l0, lt, fw, vd, to, vf, vr, vu, vo);
 }
 
 // ---- SM8850P DPU 13.0 DP-out second scanout pipe (DMA0 -> LM_4 -> PP_4 -> INTF_0 on CTL_1) ----

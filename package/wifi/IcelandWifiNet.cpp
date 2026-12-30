@@ -57,6 +57,7 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+extern "C" void iceland_wifi_runtime_sleep(bool asleep) __attribute__((weak_import));
 extern "C" void iceland_wifi_runtime_wake(void) __attribute__((weak_import));
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
@@ -499,7 +500,15 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
 }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
 void on_rx(const uint8_t *eth, size_t length) { on_rx_packet(const_cast<uint8_t *>(eth), length, flat_read); }
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update };
+const struct nw_wifi_events gEvents = {
+  .scan_done = on_scan_done,
+  .connect_done = on_connect_done,
+  .link_lost = on_link_lost,
+  .rx = on_rx,
+  .rx_flush = flush_rx,
+  .rx_packet = on_rx_packet,
+  .link_update = on_link_update,
+};
 
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
@@ -699,7 +708,12 @@ int apple80211(bool set, apple80211req &rq) {
   nw_wifi_status st; visible_status(st);
   const int type = rq.req_type;
   // (not on the stack: CHANNELS_INFO is 10016 bytes)
-  union Out { uint8_t raw[10240]; channels_list chans; channels_info info; scan_result res; };
+  struct MultipleScan {
+    uint8_t request[SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY];
+    sheng_wifi_scan_multiple names;
+  };
+  union Out { uint8_t raw[10240]; channels_list chans; channels_info info; scan_result res; MultipleScan scan; };
+  static_assert(sizeof(MultipleScan) <= sizeof(Out::raw), "multiple scan fits in the existing workspace");
   Out *outp = static_cast<Out *>(IOMallocData(sizeof(Out)));
   if (!outp) return ENOMEM;
   memset(outp, 0, sizeof(Out));
@@ -746,18 +760,16 @@ int apple80211(bool set, apple80211req &rq) {
         frequencies = sheng_wifi_scan_frequencies(out.raw, rq.req_len < copied ? rq.req_len : copied, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT,
                                                   SHENG_WIFI_SCAN_ONE_CHANNELS, mhz);
       } else {
-        // Names the networks (WifiScan.h): what airportd sends for a saved network it counts as hidden. The names stay in out.raw,
-        // behind the channels read.
-        const uint32_t copied = SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
-        static_assert(0x600 >= SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY &&
-                      0x600 + sizeof(sheng_wifi_scan_multiple) <= sizeof(Out), "parsed names fit behind the request");
-        if (copy_in(rq, out.raw, copied)) return EFAULT;
-        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x600);
+        // Parsing clears names before we read the channel list. Keep both live through scan submission.
+        auto &scan = out.scan;
+        constexpr uint32_t copied = sizeof(scan.request);
+        if (copy_in(rq, scan.request, copied)) return EFAULT;
         const uint32_t held = rq.req_len < copied ? rq.req_len : copied;
-        const int bad = sheng_wifi_scan_multiple_parse(out.raw, held, names);
-        if (!bad) frequencies = sheng_wifi_scan_frequencies(out.raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);
-        if (bad) return EINVAL;
-        scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
+        if (sheng_wifi_scan_multiple_parse(scan.request, held, &scan.names)) return EINVAL;
+        frequencies = sheng_wifi_scan_frequencies(scan.request, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT,
+                                                  SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);
+        scanType = scan.names.scan_type;
+        sheng_wifi_scan_multiple_target(&scan.names, &ssid, &ssidLength);
       }
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
@@ -1278,7 +1290,10 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
 // leaves WCN7860 dp_tx completing with peer_id 0). On wake, refresh PCIe0 MSI delivery
 // and clear the scan-policy throttle so Ath12kWifi resumes seamlessly.
 extern "C" void iceland_wifi_net_sleep(bool asleep) {
-  if (asleep) return;
+  if (asleep) {
+    if (iceland_wifi_runtime_sleep) iceland_wifi_runtime_sleep(true);
+    return;
+  }
   if (!gPower) return;
   gAir = {};
   if (iceland_wifi_runtime_wake) iceland_wifi_runtime_wake();

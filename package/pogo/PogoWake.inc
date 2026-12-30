@@ -98,8 +98,9 @@ bool setWakeGate(uintptr_t base, uint32_t ms) {
 }
 
 void publishRxForSleep(uintptr_t base) {
-    unsigned requested=0;
-    if (!base || !PE_parse_boot_argn("pogo-w",&requested,sizeof(requested)) || requested!=1 ||
+    unsigned requested=1u;
+    (void)PE_parse_boot_argn("pogo-w",&requested,sizeof(requested));
+    if (!base || requested!=1u ||
         !armcpu_spi_attach || !armcpu_spi_mask ||
         (pogoWakeStatus() & (kWakePublished|kWakeBadRoute))) return;
     __atomic_fetch_and(&wakeState,kWakeRegistered,__ATOMIC_ACQ_REL);

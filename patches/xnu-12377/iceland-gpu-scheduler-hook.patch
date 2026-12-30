@@ -1,0 +1,33 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5127,6 +5127,29 @@ sched_p_cluster_cpu_mask(void)
+ #endif
+ }
+ 
++/*
++ * Adreno740 calls this weak hook after a successful non-compositor GPU
++ * submission.  A renderer that is not already bound gets a soft binding to
++ * the P cluster so repeated submits do not drift back to the efficiency
++ * cores.  Explicit affinity and existing soft bindings are never replaced,
++ * and repeated calls for the same thread are a no-op.
++ */
++void
++sheng_sched_note_gpu_client_thread(void)
++{
++#if __AMP__
++	thread_t thread = current_thread();
++
++	if (thread == THREAD_NULL ||
++	    thread->bound_processor != PROCESSOR_NULL ||
++	    thread->sched_pri >= BASEPRI_RTQUEUES ||
++	    thread->th_bound_pset_id != THREAD_BOUND_PSET_NONE) {
++		return;
++	}
++	(void)thread_soft_bind_pset_type(thread, 'P');
++#endif
++}
++
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,

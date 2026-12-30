@@ -6,6 +6,8 @@
 // Data overlay hooks into the upper ~283 GiB of unixnu, and runs periodic Core-5 Guardian heartbeat + log flush.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBSD.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <libkern/OSKextLib.h>
@@ -16,6 +18,8 @@
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/crypto/sha2.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <sys/param.h>
@@ -48,12 +52,37 @@ extern void __GLOBAL__sub_I_NativeRamBlock_cpp(void)       __asm__("__GLOBAL__su
 
 /* Expected sizeof(IOBlockStorageDevice) compiled with TARGET_OS_OSX=1 (generated header) */
 extern const uint32_t iceland_expected_ioblockstoragedevice_size;
+int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 }
 
 namespace {
 
+constexpr uint32_t kUfsSpiIntid   = 32u + 0x109u; /* SM8850P ufshc@1d84000 GIC SPI 0x109 level-high */
+constexpr uint32_t kMqSlots       = 16u;
+constexpr uint32_t kMqSlotBytes   = 1024u * 1024u; /* 1 MiB (256 sectors) per slot */
+constexpr uint64_t kMqUcdPa       = 0x82A00000ULL; /* 64 KiB = 16 * 4 KiB Normal-WB UCDs (excluded in arm_vm_init.c) */
+constexpr uint64_t kMqDataPa      = 0x82B00000ULL; /* 16 MiB = 16 * 1 MiB Normal-WB Data (excluded in arm_vm_init.c) */
+
 static const OSMetaClass *g_storage_parent = nullptr;
-static IOLock *g_ufs_io_lock = nullptr;
+static IORWLock *g_ufs_rwlock = nullptr;
+static IOLock *g_slot_lock = nullptr;
+static uint32_t g_slot_free = 0;
+static bool g_mq_active = false;
+static uint32_t g_mq_active_slots = 0;
+static uint32_t g_mq_slot_secs = 0;
+static IOMemoryMap *g_mq_ucd_map = nullptr;
+static IOMemoryMap *g_mq_data_map = nullptr;
+static uint8_t *g_mq_slot_va[kMqSlots] = {};
+static uint64_t g_mq_slot_pa[kMqSlots] = {};
+static char g_mq_stat_prefix[128] = "mq=0";
+static volatile uint32_t g_slot_wait_ev[kMqSlots] = {};
+static volatile uint32_t g_ufs_irq_attached = 0;
+static volatile uint64_t g_ufs_irq_count = 0;
+static volatile uint32_t g_mq_cur_qd = 0;
+static volatile uint32_t g_mq_peak_qd = 0;
+static int g_mq_coherent = -1;
+static IOService *g_native_ufs_svc = nullptr;
+
 static bool g_storage_started = false;
 static uint64_t g_unixnu_first_lba = 0;
 static uint64_t g_unixnu_last_lba = 0;
@@ -65,6 +94,60 @@ static bool g_data_store_open = false;
 static thread_call_t g_hb_call = nullptr;
 static uint32_t g_hb_ticks = 0;
 static uint32_t g_auto_reboot_secs = 0;
+
+static void ufsIrqHandler(void *)
+{
+    const uint32_t doneMask = opd_ufs_irq_handle();
+    __atomic_fetch_add(&g_ufs_irq_count, 1ULL, __ATOMIC_RELAXED);
+    uint32_t m = doneMask & ((1u << kMqSlots) - 1u);
+    while (m) {
+        const uint32_t s = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= ~(1u << s);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&g_slot_wait_ev[s])));
+    }
+}
+
+static void ufsSlotWait(uint32_t slot, uint32_t hw_bit)
+{
+    if (slot >= kMqSlots) return;
+    /* Up to 1000 iterations * 2 ms = 2 seconds safety bound */
+    for (unsigned tries = 0; tries < 1000u; ++tries) {
+        if (!opd_ufs_slot_busy(hw_bit)) return;
+        assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&g_slot_wait_ev[slot])),
+                            THREAD_UNINT, 2u, NSEC_PER_MSEC);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (!opd_ufs_slot_busy(hw_bit)) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+static bool tryAttachUfsIrq(void)
+{
+    if (__atomic_load_n(&g_ufs_irq_attached, __ATOMIC_ACQUIRE)) return true;
+    if (!armcpu_spi_attach) return false;
+    if (armcpu_spi_attach(kUfsSpiIntid, false, ufsIrqHandler, nullptr, nullptr, nullptr) == 0) {
+        opd_ufs_irq_set_enabled(1);
+        __atomic_store_n(&g_ufs_irq_attached, 1u, __ATOMIC_RELEASE);
+        return true;
+    }
+    return false;
+}
+
+static void updateFastDmaStatProp(const char *prefix)
+{
+    if (!g_native_ufs_svc) return;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s irq=%u(n=%llu) peak_qd=%u coh=%d",
+             prefix ? prefix : "mq=16",
+             __atomic_load_n(&g_ufs_irq_attached, __ATOMIC_ACQUIRE),
+             static_cast<unsigned long long>(__atomic_load_n(&g_ufs_irq_count, __ATOMIC_RELAXED)),
+             __atomic_load_n(&g_mq_peak_qd, __ATOMIC_RELAXED),
+             g_mq_coherent);
+    g_native_ufs_svc->setProperty("IcelandFastDma", buf);
+}
 
 static bool parse_hex32(const char *hex, uint8_t out[32])
 {
@@ -100,24 +183,34 @@ static void heartbeat_tick(thread_call_param_t, thread_call_param_t)
     g_hb_ticks++;
     uint32_t elapsed = g_hb_ticks;
 
-    // Only flush UFS every 5s and strictly while holding g_ufs_io_lock so we never
-    // race with APFS/IcelandUfs DMA transactions on the UFS UTRL slot.
+    // Retry SPI 0x109 IRQ attach once ArmCpu is ready if early attach deferred
+    if (g_mq_active && !__atomic_load_n(&g_ufs_irq_attached, __ATOMIC_ACQUIRE)) {
+        if (tryAttachUfsIrq()) {
+            IOLog("IcelandUfs: late SPI 0x109 (INTID %u) IRQ attached at t=%us\n", kUfsSpiIntid, elapsed);
+        }
+    }
+
+    // Only flush UFS every 5s and strictly while holding exclusive g_ufs_rwlock so we never
+    // race with in-flight multi-slot DMA transactions on UTRL slots 1..16.
     if ((elapsed % 5u) == 0u) {
-        if (!g_ufs_io_lock || IOLockTryLock(g_ufs_io_lock)) {
+        if (g_mq_active) {
+            updateFastDmaStatProp(g_mq_stat_prefix);
+        }
+        if (!g_ufs_rwlock || IORWLockTryWrite(g_ufs_rwlock)) {
             char tag[48];
             snprintf(tag, sizeof(tag), "xnu-alive-%us", elapsed);
             opd2513_ufs_heartbeat_flush(tag);
-            if (g_ufs_io_lock) {
-                IOLockUnlock(g_ufs_io_lock);
+            if (g_ufs_rwlock) {
+                IORWLockUnlock(g_ufs_rwlock);
             }
         }
     }
 
     if (g_auto_reboot_secs > 0 && elapsed >= g_auto_reboot_secs) {
-        bool locked = (!g_ufs_io_lock || IOLockTryLock(g_ufs_io_lock));
+        bool locked = (!g_ufs_rwlock || IORWLockTryWrite(g_ufs_rwlock));
         opd2513_psci_reset_now("auto-reboot-timeout");
-        if (locked && g_ufs_io_lock) {
-            IOLockUnlock(g_ufs_io_lock);
+        if (locked && g_ufs_rwlock) {
+            IORWLockUnlock(g_ufs_rwlock);
         }
         return;
     }
@@ -192,16 +285,96 @@ extern "C" {
 
 void iceland_ufs_io_lock(void)
 {
-    if (g_ufs_io_lock) {
-        IOLockLock(g_ufs_io_lock);
+    if (g_ufs_rwlock) {
+        IORWLockWrite(g_ufs_rwlock);
     }
 }
 
 void iceland_ufs_io_unlock(void)
 {
-    if (g_ufs_io_lock) {
-        IOLockUnlock(g_ufs_io_lock);
+    if (g_ufs_rwlock) {
+        IORWLockUnlock(g_ufs_rwlock);
     }
+}
+
+int iceland_ufs_mq_acquire(uint8_t **out_slot_va, uint32_t *out_max_secs)
+{
+    if (!g_mq_active || !g_slot_lock || !g_mq_active_slots) {
+        return -1;
+    }
+    IOLockLock(g_slot_lock);
+    while (!g_slot_free) {
+        IOLockSleep(g_slot_lock, &g_slot_free, THREAD_UNINT);
+    }
+    const int s = __builtin_ctz(g_slot_free);
+    g_slot_free &= ~(1u << s);
+    IOLockUnlock(g_slot_lock);
+    const uint32_t cur = __atomic_add_fetch(&g_mq_cur_qd, 1u, __ATOMIC_RELAXED);
+    uint32_t pk = __atomic_load_n(&g_mq_peak_qd, __ATOMIC_RELAXED);
+    while (cur > pk && !__atomic_compare_exchange_n(&g_mq_peak_qd, &pk, cur, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    if (out_slot_va) *out_slot_va = g_mq_slot_va[s];
+    if (out_max_secs) *out_max_secs = g_mq_slot_secs;
+    return s;
+}
+
+void iceland_ufs_mq_release(int slot)
+{
+    if (slot < 0 || static_cast<uint32_t>(slot) >= g_mq_active_slots || !g_slot_lock) {
+        return;
+    }
+    __atomic_sub_fetch(&g_mq_cur_qd, 1u, __ATOMIC_RELAXED);
+    IOLockLock(g_slot_lock);
+    g_slot_free |= (1u << slot);
+    IOLockWakeup(g_slot_lock, &g_slot_free, true);
+    IOLockUnlock(g_slot_lock);
+}
+
+int iceland_ufs_mq_read_unixnu(int slot, uint64_t rel_lba, uint32_t sectors, void *dst)
+{
+    if (slot < 0 || !g_mq_active) {
+        iceland_ufs_io_lock();
+        int r = opd_ufs_unixnu_read(rel_lba, sectors, dst);
+        iceland_ufs_io_unlock();
+        return r;
+    }
+    IORWLockRead(g_ufs_rwlock);
+    int r = opd_ufs_mq_read(static_cast<uint32_t>(slot), rel_lba, sectors, dst);
+    IORWLockUnlock(g_ufs_rwlock);
+    if (r != 0) {
+        IORWLockWrite(g_ufs_rwlock);
+        int rec = opd_ufs_recover();
+        IORWLockUnlock(g_ufs_rwlock);
+        if (rec == 0) {
+            IORWLockRead(g_ufs_rwlock);
+            r = opd_ufs_mq_read(static_cast<uint32_t>(slot), rel_lba, sectors, dst);
+            IORWLockUnlock(g_ufs_rwlock);
+        }
+    }
+    return r;
+}
+
+int iceland_ufs_mq_write_unixnu(int slot, uint64_t rel_lba, uint32_t sectors, const void *src, int fua)
+{
+    if (slot < 0 || !g_mq_active) {
+        iceland_ufs_io_lock();
+        int r = opd_ufs_unixnu_write(rel_lba, sectors, src, fua);
+        iceland_ufs_io_unlock();
+        return r;
+    }
+    IORWLockRead(g_ufs_rwlock);
+    int r = opd_ufs_mq_write(static_cast<uint32_t>(slot), rel_lba, sectors, src, fua);
+    IORWLockUnlock(g_ufs_rwlock);
+    if (r != 0) {
+        IORWLockWrite(g_ufs_rwlock);
+        int rec = opd_ufs_recover();
+        IORWLockUnlock(g_ufs_rwlock);
+        if (rec == 0) {
+            IORWLockRead(g_ufs_rwlock);
+            r = opd_ufs_mq_write(static_cast<uint32_t>(slot), rel_lba, sectors, src, fua);
+            IORWLockUnlock(g_ufs_rwlock);
+        }
+    }
+    return r;
 }
 
 const OSMetaClass *native_source_storage_parent(void)
@@ -322,9 +495,9 @@ int native_ufs_store_read(uint64_t block, uint32_t count, void *dst)
     if (!g_data_store_open || !dst || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
         return 0;
     }
-    iceland_ufs_io_lock();
-    int r = opd_ufs_unixnu_read(g_data_store_rel_lba + block, count, dst);
-    iceland_ufs_io_unlock();
+    int slot = iceland_ufs_mq_acquire(nullptr, nullptr);
+    int r = iceland_ufs_mq_read_unixnu(slot, g_data_store_rel_lba + block, count, dst);
+    if (slot >= 0) iceland_ufs_mq_release(slot);
     return r == 0 ? 1 : 0;
 }
 
@@ -333,9 +506,9 @@ int native_ufs_store_write(uint64_t block, uint32_t count, const void *src)
     if (!g_data_store_open || !src || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
         return 0;
     }
-    iceland_ufs_io_lock();
-    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 1);
-    iceland_ufs_io_unlock();
+    int slot = iceland_ufs_mq_acquire(nullptr, nullptr);
+    int r = iceland_ufs_mq_write_unixnu(slot, g_data_store_rel_lba + block, count, src, 1);
+    if (slot >= 0) iceland_ufs_mq_release(slot);
     return r == 0 ? 1 : 0;
 }
 
@@ -344,9 +517,9 @@ int native_ufs_store_write_cached(uint64_t block, uint32_t count, const void *sr
     if (!g_data_store_open || !src || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
         return 0;
     }
-    iceland_ufs_io_lock();
-    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 0);
-    iceland_ufs_io_unlock();
+    int slot = iceland_ufs_mq_acquire(nullptr, nullptr);
+    int r = iceland_ufs_mq_write_unixnu(slot, g_data_store_rel_lba + block, count, src, 0);
+    if (slot >= 0) iceland_ufs_mq_release(slot);
     return r == 0 ? 1 : 0;
 }
 
@@ -399,11 +572,13 @@ bool NativeUfs::start(IOService *provider)
     }
     g_storage_started = true;
 
-    g_ufs_io_lock = IOLockAlloc();
-    if (!g_ufs_io_lock) {
-        IOLog("IcelandUfs: IOLockAlloc failed\n");
+    g_ufs_rwlock = IORWLockAlloc();
+    g_slot_lock = IOLockAlloc();
+    if (!g_ufs_rwlock || !g_slot_lock) {
+        IOLog("IcelandUfs: lock alloc failed\n");
         return false;
     }
+    g_native_ufs_svc = this;
 
     /* Start periodic Core-5 Guardian heartbeat & UFS log flush right away! */
     (void)PE_parse_boot_argn("opd2513-auto-reboot", &g_auto_reboot_secs, sizeof(g_auto_reboot_secs));
@@ -456,6 +631,122 @@ bool NativeUfs::start(IOService *provider)
         IOFree(hdr, 4096);
         IOLog("IcelandUfs: SHNGROOT header SHA-256 mismatch!\n");
         return false;
+    }
+
+    /* Step 1+2: Read-only UniPro Gear probe + 16-slot Normal-WB Multi-Queue in dedicated
+     * Low_Kernel_RAM DMA arena (0x82A00000..0x83B00000, strictly excluded from arm_vm_init.c extra_runs!)
+     * + SPI 0x109 IRQ completion + strict 16-slot read-only self-test against verified hdr[4096]. */
+    {
+        char linkInfo[160] = {};
+        iceland_ufs_io_lock();
+        (void)opd_ufs_probe_gear(linkInfo, sizeof(linkInfo));
+        iceland_ufs_io_unlock();
+        IOLog("IcelandUfs: UniPro link: %s\n", linkInfo);
+        setProperty("IcelandUfsLink", linkInfo);
+
+        char fastStat[160] = "fallback-map";
+        IODeviceMemory *ucdMem = IODeviceMemory::withRange(kMqUcdPa, kMqSlots * 4096u);
+        IODeviceMemory *dataMem = IODeviceMemory::withRange(kMqDataPa, kMqSlots * kMqSlotBytes);
+        IOMemoryMap *ucdMap = ucdMem ? ucdMem->map(kIOMapAnywhere | kIOMapCopybackCache) : nullptr;
+        IOMemoryMap *dataMap = dataMem ? dataMem->map(kIOMapAnywhere | kIOMapCopybackCache) : nullptr;
+        if (ucdMem) ucdMem->release();
+        if (dataMem) dataMem->release();
+
+        if (ucdMap && dataMap) {
+            uint8_t *ucdVa = reinterpret_cast<uint8_t *>(ucdMap->getVirtualAddress());
+            uint8_t *dataVa = reinterpret_cast<uint8_t *>(dataMap->getVirtualAddress());
+            void *slotVas[kMqSlots] = {};
+            uint64_t slotPas[kMqSlots] = {};
+            bool testOk = false;
+            if (ucdVa && dataVa && (((uintptr_t)ucdVa) & 4095UL) == 0 && (((uintptr_t)dataVa) & 4095UL) == 0) {
+                for (uint32_t s = 0; s < kMqSlots; ++s) {
+                    slotVas[s] = dataVa + static_cast<size_t>(s) * kMqSlotBytes;
+                    slotPas[s] = kMqDataPa + static_cast<uint64_t>(s) * kMqSlotBytes;
+                }
+                iceland_ufs_io_lock();
+                int cfgRc = opd_ufs_mq_configure(ucdVa, kMqUcdPa, slotVas, slotPas,
+                                                 kMqSlots, kMqSlotBytes, ufsSlotWait);
+                if (cfgRc == 0) {
+                    (void)tryAttachUfsIrq();
+                    g_mq_coherent = opd_ufs_mq_probe_coherent(hdr);
+                    int useCoh = (g_mq_coherent == 1) ? 1 : 0;
+                    unsigned failSlot = 99u;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        opd_ufs_mq_set_coherent(useCoh);
+                        testOk = true;
+                        failSlot = 99u;
+                        for (uint32_t s = 0; s < kMqSlots; ++s) {
+                            uint8_t *sva = static_cast<uint8_t *>(slotVas[s]);
+                            memset(sva, static_cast<int>(0xA5u ^ s), 4096);
+                            int r = opd_ufs_mq_read(s, 0, 1, sva);
+                            if (r != 0 || memcmp(sva, hdr, 4096) != 0) {
+                                testOk = false;
+                                failSlot = s;
+                                break;
+                            }
+                        }
+                        if (testOk) {
+                            uint8_t *tmp320k = static_cast<uint8_t *>(IOMalloc(80u * 4096u));
+                            if (tmp320k) {
+                                memset(tmp320k, 0x5A, 4096);
+                                int r2 = opd_ufs_mq_read(kMqSlots - 1u, 0, 80u, tmp320k);
+                                if (r2 != 0 || memcmp(tmp320k, hdr, 4096) != 0) {
+                                    testOk = false;
+                                    failSlot = 100u;
+                                }
+                                IOFree(tmp320k, 80u * 4096u);
+                            } else {
+                                testOk = false;
+                                failSlot = 101u;
+                            }
+                        }
+                        if (testOk || !useCoh) break;
+                        useCoh = 0;
+                        g_mq_coherent = 0;
+                    }
+                    if (!testOk) {
+                        opd_ufs_mq_set_coherent(0);
+                        opd_ufs_irq_set_enabled(0);
+                        opd_ufs_mq_configure(nullptr, 0, nullptr, nullptr, 0, 0, nullptr);
+                        snprintf(fastStat, sizeof(fastStat), "fallback-mq-selftest-fail slot=%u coh=%d",
+                                 failSlot, g_mq_coherent);
+                    }
+                } else {
+                    snprintf(fastStat, sizeof(fastStat), "fallback-mq-cfg rc=%d", cfgRc);
+                }
+                iceland_ufs_io_unlock();
+            }
+            if (testOk) {
+                g_mq_ucd_map = ucdMap;
+                g_mq_data_map = dataMap;
+                for (uint32_t s = 0; s < kMqSlots; ++s) {
+                    g_mq_slot_va[s] = static_cast<uint8_t *>(slotVas[s]);
+                    g_mq_slot_pa[s] = slotPas[s];
+                }
+                g_mq_active_slots = kMqSlots;
+                g_mq_slot_secs = kMqSlotBytes / 4096u;
+                g_slot_free = (1u << kMqSlots) - 1u;
+                g_mq_active = true;
+                snprintf(g_mq_stat_prefix, sizeof(g_mq_stat_prefix),
+                         "mq=%u ucd=0x%llx data=0x%llx kib=%u selftest=PASS",
+                         kMqSlots, static_cast<unsigned long long>(kMqUcdPa),
+                         static_cast<unsigned long long>(kMqDataPa), kMqSlotBytes >> 10);
+                updateFastDmaStatProp(g_mq_stat_prefix);
+            } else {
+                ucdMap->release();
+                dataMap->release();
+                setProperty("IcelandFastDma", fastStat);
+            }
+        } else {
+            if (ucdMap) ucdMap->release();
+            if (dataMap) dataMap->release();
+            setProperty("IcelandFastDma", fastStat);
+        }
+        IOLog("IcelandUfs: MQ status active=%u slots=%u kib=%u irq=%u(n=%llu) coh=%d\n",
+              g_mq_active ? 1u : 0u, g_mq_active_slots, g_mq_slot_secs * 4u,
+              __atomic_load_n(&g_ufs_irq_attached, __ATOMIC_ACQUIRE),
+              static_cast<unsigned long long>(__atomic_load_n(&g_ufs_irq_count, __ATOMIC_RELAXED)),
+              g_mq_coherent);
     }
 
     uint32_t version = rd_le32(hdr + 8);

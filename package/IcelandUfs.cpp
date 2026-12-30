@@ -189,7 +189,15 @@ IOReturn IcelandUfsWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
     uint64_t done = 0;
     IOReturn status = kIOReturnSuccess;
 
-    iceland_ufs_io_lock();
+    uint8_t *slotBuf = nullptr;
+    uint32_t slotSecs = 0;
+    const int slot = iceland_ufs_mq_acquire(&slotBuf, &slotSecs);
+    const bool useMq = (slot >= 0 && slotBuf != nullptr && slotSecs > 0);
+    if (!useMq) {
+        iceland_ufs_io_lock();
+    }
+    uint8_t *ioBuf = useMq ? slotBuf : bounce_;
+    const uint32_t maxSecs = useMq ? slotSecs : kMaxChunkSectors;
     while (online_ && done < totalBytes) {
         const uint64_t curByte = baseByte + done;
         const uint64_t startLba = curByte / kUfsSectorBytes;
@@ -197,40 +205,50 @@ IOReturn IcelandUfsWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
         const uint64_t remain = totalBytes - done;
         const uint64_t needBytes = skip + remain;
         uint32_t secs = static_cast<uint32_t>((needBytes + kUfsSectorBytes - 1) / kUfsSectorBytes);
-        if (secs > kMaxChunkSectors) {
-            secs = kMaxChunkSectors;
+        if (secs > maxSecs) {
+            secs = maxSecs;
         }
         uint64_t avail = static_cast<uint64_t>(secs) * kUfsSectorBytes - skip;
         uint32_t take = static_cast<uint32_t>(remain < avail ? remain : avail);
 
         if (isWrite) {
             if (skip != 0 || take != secs * kUfsSectorBytes) {
-                if (opd_ufs_unixnu_read(startLba, secs, bounce_) != 0) {
+                int rr = useMq ? iceland_ufs_mq_read_unixnu(slot, startLba, secs, ioBuf)
+                               : opd_ufs_unixnu_read(startLba, secs, ioBuf);
+                if (rr != 0) {
                     status = kIOReturnIOError;
                     break;
                 }
             }
-            if (buffer->readBytes(done, bounce_ + skip, take) != take) {
+            if (buffer->readBytes(done, ioBuf + skip, take) != take) {
                 status = kIOReturnIOError;
                 break;
             }
-            if (opd_ufs_unixnu_write(startLba, secs, bounce_, 0) != 0) {
+            int wr = useMq ? iceland_ufs_mq_write_unixnu(slot, startLba, secs, ioBuf, 0)
+                           : opd_ufs_unixnu_write(startLba, secs, ioBuf, 0);
+            if (wr != 0) {
                 status = kIOReturnIOError;
                 break;
             }
         } else {
-            if (opd_ufs_unixnu_read(startLba, secs, bounce_) != 0) {
+            int rr = useMq ? iceland_ufs_mq_read_unixnu(slot, startLba, secs, ioBuf)
+                           : opd_ufs_unixnu_read(startLba, secs, ioBuf);
+            if (rr != 0) {
                 status = kIOReturnIOError;
                 break;
             }
-            if (buffer->writeBytes(done, bounce_ + skip, take) != take) {
+            if (buffer->writeBytes(done, ioBuf + skip, take) != take) {
                 status = kIOReturnIOError;
                 break;
             }
         }
         done += take;
     }
-    iceland_ufs_io_unlock();
+    if (useMq) {
+        iceland_ufs_mq_release(slot);
+    } else {
+        iceland_ufs_io_unlock();
+    }
 
     completion->action(completion->target, completion->parameter, status, done);
     return kIOReturnSuccess;

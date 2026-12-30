@@ -1233,16 +1233,13 @@ void audioWorker(void *arg, wait_result_t) {
                         iceland_power_log("iceland-audio: TFA0 POR r00=%04x r01=%04x r02=%04x r04=%04x r20=%04x r21=%04x r22=%04x\n",
                                           p00, p01, p02, p04, p20, p21, p22);
                     }
+                    // Silent 80 ms I2S/TFA9866 bring-up verification (audible 750 Hz boot chime disabled).
                     if (a->outSamples) {
-                        for (uint32_t i = 0; i < kRingFrames; ++i) {
-                            const int16_t s = (int16_t)(kSine[i & 63u] / 4);
-                            a->outSamples[i * 2u + 0u] = s;
-                            a->outSamples[i * 2u + 1u] = s;
-                        }
+                        memset(a->outSamples, 0, kRingFrames * kChannels * sizeof(int16_t));
                     }
                     a->tone = true;
                     startOutput(a);
-                    const uint64_t endTone = nowMs() + 450ULL;
+                    const uint64_t endTone = nowMs() + 80ULL;
                     while (nowMs() < endTone) {
                         ArAnswer ans;
                         if (nextAnswer(a, ans, 40u)) handleAnswer(a, ans);

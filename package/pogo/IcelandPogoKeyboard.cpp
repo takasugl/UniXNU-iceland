@@ -90,6 +90,7 @@ constexpr uint32_t kGeniTxFifoSt   = 0x0800u;
 constexpr uint32_t kGeniRxFifoSt   = 0x0804u;
 constexpr uint32_t kGeniRxWm       = 0x0810u;
 constexpr uint32_t kGeniRxRfrWm    = 0x0814u;
+constexpr uint32_t kGeniIos        = 0x0908u;
 constexpr uint32_t kStartRead      = 1u << 27;
 constexpr uint32_t kRfrOpen        = 1u << 7;
 constexpr uint32_t kSerialDiv      = 1u;
@@ -300,6 +301,13 @@ int setSpmiGpio(uint32_t ppid, bool high, uint8_t drive, SpmiGpio &found) {
 // The worker is the sole transmitter. PM requests a fresh epoch and waits
 // for completion of the off command, never for an unbounded dock reply.
 uint32_t lampRequest, lampComplete, lampFence, lampOnline, lampTimeouts, lampLast;
+char gPogoDiag[384];
+uint32_t gPogoDiagLen = 0;
+void pogoDiagStr(const char *s) {
+    while (*s && gPogoDiagLen + 1u < sizeof(gPogoDiag)) gPogoDiag[gPogoDiagLen++] = *s++;
+    gPogoDiag[gPogoDiagLen] = '\0';
+    if (auto *root = IOService::getPMRootDomain()) root->setProperty("OPDPogoDiag", gPogoDiag);
+}
 bool blockPogoInput() {
     return (__atomic_load_n(&lampRequest, __ATOMIC_ACQUIRE) & 1u) || iceland_lid_closed();
 }
@@ -459,6 +467,7 @@ bool sendGeneral(PogoContext &ctx, uint8_t sub, uint8_t value) {
     if (released) released = spmiWrite8(channel, 0x200u, ctx.txGate.apid, 0x44u, 0u);
     wr32(ctx.tlmmUart.va, 0u, 3u << 6);
     iceland_power_log("iceland-pogo: sub=%x enable=%d complete=%u release=%d\n", sub, enabled, complete ? 1u : 0u, released);
+    char d[40]; snprintf(d, sizeof(d), "T%x/%d/%u/%d ", sub, enabled, complete ? 1u : 0u, released); pogoDiagStr(d);
     return !released && complete;
 }
 
@@ -495,9 +504,26 @@ void initUart(PogoContext &ctx) {
     wr32(base, kGeniManualRfr, 0u);
 }
 
+void logUartRegs(const PogoContext &ctx, const char *tag) {
+    const uintptr_t base = ctx.se.va;
+    char d[200];
+    snprintf(d, sizeof(d),
+             "[%s c=%x/%x v=%x h=%x r=%x st=%x cm=%x io=%x lb=%x rc=%x rf=%x ck=%x/%x is=%x rx=%x si=%x] ",
+             tag, rd32(ctx.tlmmUart.va, 0u), rd32(ctx.tlmmUart.va, 0x1000u),
+             rd32(ctx.gccVote.va, kVoteOff & 0xfffu), rd32(ctx.gccS4.va, kHaltS4 & 0xfffu),
+             rd32(ctx.gccS4.va, (kRcgS4 & 0xfffu) + 4u), rd32(base, kGeniStatus),
+             rd32(base, kGeniSCmd0), rd32(base, kGeniIoMacro), rd32(base, kGeniLoopback),
+             rd32(base, kGeniRxCfg), rd32(base, kGeniManualRfr),
+             rd32(base, kGeniSClk), rd32(base, kGeniClkSel), rd32(base, kGeniIos),
+             rd32(base, kGeniRxFifoSt), rd32(base, kGeniSIrqSt));
+    iceland_power_log("iceland-pogo: %s\n", d);
+    pogoDiagStr(d);
+}
+
 bool startRx(PogoContext &ctx) {
     const uintptr_t base = ctx.se.va;
     if (rd32(base, kGeniStatus) & (1u << 12)) {
+        logUartRegs(ctx, "rx-busy");
         for (unsigned poll = 0; poll < 256u && (rd32(base, kGeniRxFifoSt) & 0x01ffffffu); ++poll)
             (void)rd32(base, kGeniRxFifo);
         wr32(base, kGeniSIrqClr, 0xffffffffu);
@@ -609,6 +635,7 @@ void runKeyboard(uint32_t mode) {
         !mapRegion(kTlmm + 151ULL * 0x1000ULL, 0x1000, ctx.tlmmWake) ||
         !mapRegion(kUartSe, 0x4000, ctx.se)) {
         iceland_power_log("iceland-pogo: MMIO map failed\n");
+        pogoDiagStr("F:map ");
         return;
     }
 
@@ -620,48 +647,71 @@ void runKeyboard(uint32_t mode) {
           cfg22, cfg23, wakeCfg, wakeIo);
 
     const uint32_t voteOffset = kVoteOff & 0xfffu;
-    const uint32_t voteBefore = rd32(ctx.gccVote.va, voteOffset);
     const uint32_t rcgOffset = kRcgS4 & 0xfffu;
-    const uint32_t rcgCfgBefore = rd32(ctx.gccS4.va, rcgOffset + 0x04u);
-    const uint32_t dfsBefore = rd32(ctx.gccS4.va, rcgOffset + 0x14u);
-    if (voteBefore & (1u << 16)) {
-        iceland_power_log("iceland-pogo: SE4 already voted, leaving clock untouched\n");
-        return;
-    }
-    const bool rcgOk = programRcg(ctx.gccS4.va, rcgOffset, 6u, 768u * kSerialDiv, 15625u);
-    if (!rcgOk) {
-        iceland_power_log("iceland-pogo: SE4 clock setup failed\n");
-        return;
-    }
-    wr32(ctx.gccVote.va, voteOffset, rd32(ctx.gccVote.va, voteOffset) | kSe4VoteBits);
+    uint32_t voteBefore = 0, rcgCfgBefore = 0, dfsBefore = 0, rcgCfgAfter = 0, dfsAfter = 0;
+    uint64_t rcgHz = 0;
+    bool rcgOk = false, clockReady = false;
+    for (unsigned clkTry = 0; clkTry < 5u; ++clkTry) {
+        voteBefore = rd32(ctx.gccVote.va, voteOffset);
+        rcgCfgBefore = rd32(ctx.gccS4.va, rcgOffset + 0x04u);
+        dfsBefore = rd32(ctx.gccS4.va, rcgOffset + 0x14u);
+        const uint64_t curHz = rcgEntryHz(rcgCfgBefore,
+                                          rd32(ctx.gccS4.va, rcgOffset + 0x08u),
+                                          rd32(ctx.gccS4.va, rcgOffset + 0x0cu));
+        if ((voteBefore & (1u << 16)) && curHz == kSerialRate) {
+            rcgOk = true;
+            if (clkTry == 0u) pogoDiagStr("V1 ");
+        } else {
+            if (voteBefore & (1u << 16)) {
+                if (clkTry == 0u) pogoDiagStr("V1r ");
+                iceland_power_log("iceland-pogo: SE4 already voted (hz=%llu), reprogramming RCG\n",
+                                  (unsigned long long)curHz);
+            }
+            rcgOk = programRcg(ctx.gccS4.va, rcgOffset, 6u, 768u * kSerialDiv, 15625u);
+            if (!rcgOk) {
+                iceland_power_log("iceland-pogo: SE4 clock setup failed (try=%u)\n", clkTry);
+                IOSleep(500);
+                continue;
+            }
+        }
+        wr32(ctx.gccVote.va, voteOffset, rd32(ctx.gccVote.va, voteOffset) | kSe4VoteBits);
 
-    bool clockReady = false;
-    for (unsigned attempt = 0; attempt < 200u; ++attempt) {
-        const uint32_t halted = rd32(ctx.gccHalt.va, kHaltMAhb & 0xfffu) |
-                                rd32(ctx.gccHalt.va, kHaltSAhb & 0xfffu) |
-                                rd32(ctx.gccHalt.va, kHaltCore & 0xfffu) |
-                                rd32(ctx.gccS4.va, kHaltS4 & 0xfffu);
-        if ((halted & (1u << 31)) == 0u) { clockReady = true; break; }
-        IODelay(20);
+        clockReady = false;
+        for (unsigned attempt = 0; attempt < 200u; ++attempt) {
+            const uint32_t halted = rd32(ctx.gccHalt.va, kHaltMAhb & 0xfffu) |
+                                    rd32(ctx.gccHalt.va, kHaltSAhb & 0xfffu) |
+                                    rd32(ctx.gccHalt.va, kHaltCore & 0xfffu) |
+                                    rd32(ctx.gccS4.va, kHaltS4 & 0xfffu);
+            if ((halted & (1u << 31)) == 0u) { clockReady = true; break; }
+            IODelay(20);
+        }
+        if (!clockReady) {
+            iceland_power_log("iceland-pogo: clock timeout (try=%u)\n", clkTry);
+            IOSleep(500);
+            continue;
+        }
+        rcgCfgAfter = rd32(ctx.gccS4.va, rcgOffset + 0x04u);
+        dfsAfter = rd32(ctx.gccS4.va, rcgOffset + 0x14u);
+        rcgHz = rcgEntryHz(rcgCfgAfter,
+                           rd32(ctx.gccS4.va, rcgOffset + 0x08u),
+                           rd32(ctx.gccS4.va, rcgOffset + 0x0cu));
+        ctx.fwRev = rd32(ctx.se.va, kGeniFwRev);
+        if (rcgHz == kSerialRate && ((ctx.fwRev >> 8) & 0xffu) == 2u) break;
+        IOSleep(500);
     }
 
-    if (!clockReady) {
-        iceland_power_log("iceland-pogo: clock timeout\n");
-        return;
-    }
-    const uint32_t rcgCfgAfter = rd32(ctx.gccS4.va, rcgOffset + 0x04u);
-    const uint32_t dfsAfter = rd32(ctx.gccS4.va, rcgOffset + 0x14u);
-    const uint64_t rcgHz = rcgEntryHz(rcgCfgAfter,
-                                     rd32(ctx.gccS4.va, rcgOffset + 0x08u),
-                                     rd32(ctx.gccS4.va, rcgOffset + 0x0cu));
-
-    ctx.fwRev = rd32(ctx.se.va, kGeniFwRev);
     iceland_power_log("iceland-pogo: clk vote=0x%08x->0x%08x ready=%d rcg cfg=(0x%08x->0x%08x dfs 0x%08x->0x%08x ok=%d hz=%llu) fw=0x%08x\n",
           voteBefore, rd32(ctx.gccVote.va, voteOffset), clockReady ? 1 : 0,
           rcgCfgBefore, rcgCfgAfter, dfsBefore, dfsAfter, rcgOk ? 1 : 0,
           (unsigned long long)rcgHz, ctx.fwRev);
 
-    if (rcgHz != kSerialRate || ((ctx.fwRev >> 8) & 0xffu) != 2u) return;
+    if (!rcgOk || !clockReady || rcgHz != kSerialRate || ((ctx.fwRev >> 8) & 0xffu) != 2u) {
+        char d[64];
+        snprintf(d, sizeof(d), "F:clk(ok=%u,r=%u,hz=%llu,fw=%x) ",
+                 rcgOk ? 1u : 0u, clockReady ? 1u : 0u, (unsigned long long)rcgHz, ctx.fwRev);
+        pogoDiagStr(d);
+        return;
+    }
     wr32(ctx.tlmmUart.va, 0u, 3u << 6);
     wr32(ctx.tlmmUart.va, 0x1000u, 1u << 2);
     wr32(ctx.tlmmWake.va, 0u, 0u);
@@ -684,38 +734,72 @@ void runKeyboard(uint32_t mode) {
 
     if (ctx.mode >= 3u) {
         SpmiGpio &txGate = ctx.txGate;
-        const int rc = setSpmiGpio(kPpidTxEnable, false, 3u, txGate);
+        int rc = -1;
+        for (unsigned tryG = 0; tryG < 5u; ++tryG) {
+            txGate = SpmiGpio{};
+            rc = setSpmiGpio(kPpidTxEnable, false, 3u, txGate);
+            if (!rc) break;
+            IOSleep(300);
+        }
         iceland_power_log("iceland-pogo: tx-gate low ppid=0x%x apid=%d map=0x%x type=%02x/%02x "
               "post=(m=%02x vin=%02x out=%02x drv=%02x en=%02x st=%02x) rc=%d\n",
               kPpidTxEnable, txGate.apid, txGate.map, txGate.type, txGate.subtype,
               txGate.postMode, txGate.postVin, txGate.postOut, txGate.postDrv,
               txGate.postEn, txGate.postSt, rc);
-        if (rc) return;
+        if (rc) {
+            char d[32]; snprintf(d, sizeof(d), "F:txg=%d ", rc); pogoDiagStr(d);
+            return;
+        }
         if (mode == 4u) {
             Region core;
             if (!mapRegion(kSpmiCore, 0x1000, core) || rd32(core.va, 0u) < 0x80000000u ||
-                !mapRegion(kSpmiChnls, 0x400000, ctx.txChannel)) return;
+                !mapRegion(kSpmiChnls, 0x400000, ctx.txChannel)) {
+                pogoDiagStr("F:spmi ");
+                return;
+            }
         }
     }
     if (mode == 1u) {
         if (startRx(ctx)) (void)receiveKeyboard(ctx);
         return;
     }
+    {
+        char d[32]; snprintf(d, sizeof(d), "OK(g=%u) ", rd32(ctx.tlmmWake.va, 4u) & 1u);
+        pogoDiagStr(d);
+    }
     bool rearm = false;
+    bool didIsoTest = false;
+    bool hadGoodSession = false;
+    unsigned bootRetries = 0;
     uint8_t savedLight = ctx.parser.lightLevel;
     for (;;) {
         iceland_power_log("iceland-pogo: waiting for attach rearm=%u\n", rearm ? 1u : 0u);
         waitForAttach(ctx, rearm);
-        if (!rearm && mode == 4u && rd32(ctx.tlmmUart.va, 0u) == (3u << 6) &&
+        if (!didIsoTest && mode == 4u && rd32(ctx.tlmmUart.va, 0u) == (3u << 6) &&
             !(ctx.txGate.postOut & 0x80u) && !(rd32(ctx.se.va, kGeniStatus) & 1u) &&
             !(rd32(ctx.se.va, kGeniTxFifoSt) & 0xfffffffu)) {
-            if (!isolatedUartTest(ctx)) return;
+            didIsoTest = true;
+            if (!isolatedUartTest(ctx)) {
+                pogoDiagStr("F:iso1 ");
+                initUart(ctx);
+                IOSleep(100);
+                if (!isolatedUartTest(ctx)) {
+                    pogoDiagStr("F:iso2 ");
+                    initUart(ctx);
+                }
+            }
         }
         static_cast<RxSession &>(ctx) = RxSession{};
         ctx.parser.lightLevel = savedLight;
         ctx.parser.forward = mode >= 3u;
         SpmiGpio power;
-        const int rc = setSpmiGpio(kPpidPower, true, 2u, power);
+        int rc = -1;
+        for (unsigned tryP = 0; tryP < 3u; ++tryP) {
+            power = SpmiGpio{};
+            rc = setSpmiGpio(kPpidPower, true, 2u, power);
+            if (!rc) break;
+            IOSleep(200);
+        }
         iceland_power_log("iceland-pogo: keyboard power ppid=0x%x apid=%d map=0x%x type=%02x/%02x "
               "post=(m=%02x vin=%02x out=%02x drv=%02x en=%02x st=%02x) rc=%d\n",
               kPpidPower, power.apid, power.map, power.type, power.subtype,
@@ -724,14 +808,39 @@ void runKeyboard(uint32_t mode) {
         const bool idle = !rc && waitForRxIdle(ctx);
         const bool ready = idle && startRx(ctx);
         iceland_power_log("iceland-pogo: idle=%u ready=%u\n", idle ? 1u : 0u, ready ? 1u : 0u);
+        if (!ready) {
+            char d[32]; snprintf(d, sizeof(d), "F:r(p=%d,i=%u) ", rc, idle ? 1u : 0u);
+            pogoDiagStr(d);
+        }
         if (ready && mode==4u) publishRxForSleep(ctx.se.va);
         const bool retry = ready && receiveKeyboard(ctx);
+        if (ctx.parser.frames > 0u) hadGoodSession = true;
         savedLight = ctx.parser.lightLevel;
         unpublishRxForSleep();
         SpmiGpio shutdown;
-        const int off = setSpmiGpio(kPpidPower, false, 2u, shutdown);
+        int off = -1;
+        for (unsigned tryO = 0; tryO < 3u; ++tryO) {
+            shutdown = SpmiGpio{};
+            off = setSpmiGpio(kPpidPower, false, 2u, shutdown);
+            if (!off) break;
+            IOSleep(100);
+        }
         iceland_power_log("iceland-pogo: power off rc=%d\n", off);
-        if (off || rc || mode != 4u || (idle && !retry)) return;
+        if (off) {
+            char d[24]; snprintf(d, sizeof(d), "F:off=%d ", off); pogoDiagStr(d);
+        }
+        if (mode != 4u) {
+            if (off || rc || (idle && !retry)) return;
+        }
+        if (!hadGoodSession && bootRetries < 3u && !(rd32(ctx.tlmmWake.va, 4u) & 1u)) {
+            ++bootRetries;
+            char d[16]; snprintf(d, sizeof(d), "BR%u ", bootRetries); pogoDiagStr(d);
+            initUart(ctx);
+            IOSleep(600);
+            rearm = false;
+            continue;
+        }
+        initUart(ctx);
         IOSleep(500);
         rearm = true;
     }
@@ -750,6 +859,8 @@ bool receiveKeyboard(PogoContext &ctx) {
     uint32_t reopenCount=0, resumedTx=0, resumedState=~0u;
     uint32_t touchAtResume=0, acceptedAtResume=0, ackAtResume=0, syncAtResume=0;
     bool blocked = false;
+    unsigned exitReason = 0;
+    uint64_t exitElapsed = 0, exitLastRxAgo = 0;
     if (mode == 4u) __atomic_store_n(&lampOnline, 1u, __ATOMIC_RELEASE);
     for (;;) {
         Parser &p = ctx.parser;
@@ -810,6 +921,9 @@ bool receiveKeyboard(PogoContext &ctx) {
             ++wakeAttempts;
             if (!notifyAwake(ctx)) {
                 retry = false;
+                exitReason = 1u;
+                exitElapsed = elapsed;
+                exitLastRxAgo = p.lastRx ? (now - p.lastRx) : 0u;
                 break;
             }
             nextWake = now + 100u;
@@ -850,6 +964,7 @@ bool receiveKeyboard(PogoContext &ctx) {
                 iceland_power_log("iceland-pogo: bursts=%u periods=%u bitNs=%u lowNs=%u highNs=%u\n",
                       timing.bursts, timing.periods, (unsigned)(timing.totalNs / (2u * periods)),
                       (unsigned)(timing.lowNs / periods), (unsigned)((timing.totalNs - timing.lowNs) / periods));
+                logUartRegs(ctx, "no-rx-5s");
             }
             iceland_power_log("iceland-pogo: headers=%u parity=%u framing=%u break=%u/%u fifoErr=%u/%u peakWords=%u\n",
                   ctx.headers, ctx.parityErrors, ctx.frameErrors, ctx.breakStart, ctx.breakEnd,
@@ -878,8 +993,14 @@ bool receiveKeyboard(PogoContext &ctx) {
             sendKeys(ctx.parser, released);
             nextRelease = now + 100u;
         }
-        if ((!ctx.parser.forward || !ctx.parser.lastRx) && elapsed >= 20000u) break;
-        if (ctx.parser.forward && ctx.parser.lastRx && now - ctx.parser.lastRx > 2000u) break;
+        if ((!ctx.parser.forward || !ctx.parser.lastRx) && elapsed >= 20000u) {
+            exitReason = 2u; exitElapsed = elapsed; exitLastRxAgo = ctx.parser.lastRx ? (now - ctx.parser.lastRx) : 0u;
+            break;
+        }
+        if (ctx.parser.forward && ctx.parser.lastRx && now - ctx.parser.lastRx > 2000u) {
+            exitReason = 3u; exitElapsed = elapsed; exitLastRxAgo = now - ctx.parser.lastRx;
+            break;
+        }
         IOSleep(1);
     }
     __atomic_store_n(&lampOnline, 0u, __ATOMIC_RELEASE);
@@ -890,8 +1011,15 @@ bool receiveKeyboard(PogoContext &ctx) {
         sendKeys(ctx.parser, released);
     }
     if (mode == 4u) wr32(ctx.tlmmUart.va, 0u, 3u << 6);
-    iceland_power_log("iceland-pogo: probe finished rx=%llu frames=%u\n",
-          (unsigned long long)ctx.rxTotal, ctx.parser.frames);
+    char d[96];
+    snprintf(d, sizeof(d), "E%u t=%llu g=%llu rx=%llu f=%u p=%u a=%u hb=%u k=%u tc=%u la=%u rt=%u ",
+             exitReason, (unsigned long long)exitElapsed, (unsigned long long)exitLastRxAgo,
+             (unsigned long long)ctx.rxTotal, ctx.parser.frames, ctx.parser.plugFrames,
+             ctx.parser.wakeAcks, ctx.parser.heartbeats, ctx.parser.keyFrames,
+             ctx.parser.touchFrames, ctx.parser.lightAcks, retry ? 1u : 0u);
+    iceland_power_log("iceland-pogo: %s\n", d);
+    pogoDiagStr(d);
+    logUartRegs(ctx, "ex");
     return retry;
 }
 
@@ -936,8 +1064,9 @@ extern "C" int iceland_pogo_sleep_check(void) { return consumeWakeRx() ? 1 : 0; 
 extern "C" void iceland_pogo_sleep_restore(bool fromPogo) { restoreWakeRx(fromPogo); }
 
 extern "C" void iceland_pogo_probe(void) {
-    unsigned mode = 0;
-    if (!PE_parse_boot_argn("pogo-kbd", &mode, sizeof(mode)) || mode == 0u || mode > 4u) return;
+    unsigned mode = 4u;
+    (void)PE_parse_boot_argn("pogo-kbd", &mode, sizeof(mode));
+    if (mode == 0u || mode > 4u) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(pogoWorker, reinterpret_cast<void *>(static_cast<uintptr_t>(mode)), &thread) == KERN_SUCCESS)
         thread_deallocate(thread);

@@ -326,18 +326,21 @@ public:
  bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
   auto self=reinterpret_cast<unsigned char *>(this);
   auto bytes=reinterpret_cast<const unsigned char *>(request);
-  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
-  memcpy(&current,self+{D['current']},8);memcpy(&head,self+{D['head']},8);memcpy(&tail,self+{D['tail']},8);
-  if(!request || current || head!=request)return false;
+  const void *current=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr,*prevTarget=nullptr;
+  memcpy(&current,self+{D['current']},8);memcpy(&tail,self+{D['tail']},8);
+  if(!request || current)return false;
   memcpy(&next,bytes+{R['next']},8);memcpy(&previous,bytes+{R['prev']},8);
-  if(previous!=self+{D['head']})return false;
+  if(!previous)return false;
+  memcpy(&prevTarget,previous,8);
+  if(prevTarget!=request)return false;
   if(next) {{
-   const void *link=self+{D['head']};
-   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{R['prev']},&link,8);
-  }} else if(tail!=bytes+{R['next']})return false;
+   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{R['prev']},&previous,8);
+  }} else {{
+   if(tail!=bytes+{R['next']})return false;
+   memcpy(self+{D['tail']},&previous,8);
+  }}
+  memcpy(const_cast<void *>(previous),&next,8);
   memcpy(self+{D['current']},&request,8);
-  if(next) {{memcpy(self+{D['head']},&next,8);}}
-  else {{const void *empty=nullptr,*emptyTail=self+{D['head']};memcpy(self+{D['head']},&empty,8);memcpy(self+{D['tail']},&emptyTail,8);}}
   return true;
  }}
  void free() override;
@@ -703,6 +706,15 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
     )
 
     # 7. Archive into libNativeLegacyDisplay.late.a + emit build-report.json
+    # Reuse build_video's helper to keep plain S_REGULAR __TEXT,__const inside __DATA_CONST,__const
+    # so __PRELINK_TEXT fits comfortably after adding PR #10 (pogo + MTP).
+    from build_video import _move_text_const_to_data_const
+    for _obj in (*pogo_objs, *audio_objs, *camera_objs,
+                 out / 'touch/NativeHidInput.late.o', out / 'touch/IcelandMtpDevice.late.o',
+                 out / 'usb/IcelandDwc3.late.o',
+                 out / 'wifi/IcelandWifiRuntime.o', out / 'dp/IcelandDp.o',
+                 aks_late, aes_late, disp_late, gop_late, eth_late):
+        _move_text_const_to_data_const(_obj)
     archive = out / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
     archive_objs = [

@@ -34,7 +34,7 @@ enum : uint32_t {
     RingCacheFlush7 = 0x32,
     RingCacheInvalidate7 = 0x33,
     RingWaitForIdle = 0x26,
-    RingPrologueWords = 11,
+    RingPrologueWords = 9,
     RingResetContextState = 0x1f,
     RingResetAll = 0xf,
     RingLrzFlushInvalidate = 0x26,
@@ -43,7 +43,7 @@ enum : uint32_t {
     RingPerfctrSramInitStatus = 0x019f, /* A8XX RBBM_PERFCTR_SRAM_INIT_STATUS */
     RingWaitRegMem = 0x3c,
     RingWaitWriteEq = 3,
-    RingResetWords = 26,
+    RingResetWords = 28,
     RingSmmuTableUpdate = 0x53,
     RingTableWords = 7,
     RingMemWrite = 0x3d,
@@ -209,9 +209,10 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
         if(n)n=packet(words,n,RingFenceOpcode,&invalidate,1);
         const uint32_t sram[6]={RingWaitWriteEq,RingPerfctrSramInitStatus,0,1,1,0};
         if(n)n=packet(words,n,RingWaitRegMem,sram,6);
+        const uint32_t flush=RingCacheFlush7;
+        if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
     }
-    const uint32_t flush=RingCacheFlush7,invalidate7=RingCacheInvalidate7;
-    if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
+    const uint32_t invalidate7=RingCacheInvalidate7;
     if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
     if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
     if(n && stamps_)n=stamp(words,n,fence_iova_,number,false);
@@ -396,6 +397,57 @@ IOReturn NativeAdrenoRing::nudgePreemptYield(uint32_t hw_wptr)
     next_=end;
     restore_wptr_=false;
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoRing::restorePreemptState(uint64_t (*now_us)(void *),void *clock_cookie,uint32_t timeout_us)
+{
+    if(!attached_ || poisoned_ || !preempt_ || !current_)return kIOReturnNotReady;
+    const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
+    uint32_t rptr=0;IOReturn status=readRptr(&rptr);
+    if(status)return status;
+    const uint32_t used=(next_-rptr)&mask;
+    /*
+     * Re-seed the volatile GX-domain SQE state before yielding out of an
+     * idle ring: THREAD_CONTROL(BOTH), MARKER(0x101), THREAD_CONTROL(SYNC|BR),
+     * SET_PSEUDO_REG, SET_AMBLE, THREAD_CONTROL(BOTH), MARKER(0x100), YIELD.
+     * This is 32 dwords (four CP blocks), matching the A7XX/A8XX ring layout.
+     */
+    constexpr uint32_t RingRestorePreemptWords=2u+2u+2u+13u+4u+2u+2u+5u;
+    if(RingRestorePreemptWords+8>size_words-used)return kIOReturnNoResources;
+    uint32_t words[RingRestorePreemptWords]={0};
+    const uint32_t br=RingSyncThreads|RingThreadBr,both=RingThreadBoth,mStart=0x101,mEnd=0x100;
+    const uint32_t pseudo[12]={RingPseudoSmmuInfo,0,0,RingPseudoNonSecureSave,(uint32_t)record_iova_,(uint32_t)(record_iova_>>32),
+        RingPseudoNonPrivSave,0,0,RingPseudoCounter,0,0};
+    const uint64_t ambleAddr=fence_iova_+RingPostambleOffset;
+    const uint32_t amble[3]={(uint32_t)ambleAddr,(uint32_t)(ambleAddr>>32),RingPostambleWords|(3u<<20)};
+    const uint32_t floor[4]={0,0,1,0};
+    size_t n=packet(words,0,RingThreadControl,&both,1);
+    if(n)n=packet(words,n,RingSetMarker,&mStart,1);
+    if(n)n=packet(words,n,RingThreadControl,&br,1);
+    if(n)n=packet(words,n,RingSetPseudoReg,pseudo,12);
+    if(n)n=packet(words,n,RingSetAmble,amble,3);
+    if(n)n=packet(words,n,RingThreadControl,&both,1);
+    if(n)n=packet(words,n,RingSetMarker,&mEnd,1);
+    if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
+    if(n!=RingRestorePreemptWords)return poison();
+    for(uint32_t i=0;i<RingRestorePreemptWords;++i)ring_[(next_+i)&mask]=words[i];
+    const uint32_t end=(next_+RingRestorePreemptWords)&mask;
+    if(cache_.publish(cache_.cookie,ring_,ring_bytes_) || io_.barrier(io_.cookie))return poison();
+    if(writeWptr(end))return kIOReturnIOError;
+    next_=end;
+    restore_wptr_=false;
+    const uint64_t start=now_us?now_us(clock_cookie):0;
+    for(uint32_t polls=0;;++polls) {
+        status=readRptr(&rptr);
+        if(status)return status;
+        if(rptr==end)return kIOReturnSuccess;
+        if(!secondary_ && io_.read32) {
+            uint32_t hw_rptr=0;
+            if(io_.read32(io_.cookie,RingRptr,&hw_rptr))return poison();
+            if(hw_rptr==end) {rptr_shadow_=end;return kIOReturnSuccess;}
+        }
+        if((now_us && now_us(clock_cookie)-start>=timeout_us) || polls>=timeout_us)return kIOReturnTimeout;
+        IODelay(1);
+    }
 }
 IOReturn NativeAdrenoRing::program()
 {

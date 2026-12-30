@@ -154,6 +154,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         '-I', str(tree / '.cache/xnu-work/osfmk'),
     ]
     flags = ['-include', str(osx_hdr), '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global']
+    flags.append('-Wno-unknown-warning-option')
     for env_key, def_name in (
         ('UNIXNU_ROOT_OS_UUID', 'ICELAND_OS_VOLUME_UUID'),
         ('UNIXNU_ROOT_OS_SHA256', 'ICELAND_OS_IMAGE_SHA256'),

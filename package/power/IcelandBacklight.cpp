@@ -52,6 +52,12 @@ void iceland_dpu_ubwc_set_op(uint32_t op) __attribute__((weak_import));
 void iceland_dpu_ubwc_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
 void iceland_dpu_dfps_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
 int iceland_dpu_dfps_set(uint32_t hz) __attribute__((weak_import));
+void iceland_dpu_vblank_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+void iceland_dpu_topo_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+void iceland_dpu_ov_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+int iceland_dpu_ov_enable_set(int en) __attribute__((weak_import));
+extern volatile uint32_t iceland_thermal_unlock __attribute__((weak_import));
+extern volatile uint32_t iceland_perf_mode __attribute__((weak_import));
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_backlight_static_init(void) __asm__("__GLOBAL__sub_I_IcelandBacklight.cpp");
 void iceland_backlight_probe(void);
@@ -603,6 +609,78 @@ public:
             if (iceland_dpu_dfps_stat) iceland_dpu_dfps_stat(res, sizeof(res));
             setProperty("dpu-dfps-res", res[0] ? res : "off");
             return kIOReturnSuccess;
+        }
+        if (dict->getObject("dpu-vblank-stat")) {
+            char res[256] = {};
+            if (iceland_dpu_vblank_stat) iceland_dpu_vblank_stat(res, sizeof(res));
+            setProperty("dpu-vblank-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (dict->getObject("dpu-topo-stat")) {
+            char res[384] = {};
+            if (iceland_dpu_topo_stat) iceland_dpu_topo_stat(res, sizeof(res));
+            setProperty("dpu-topo-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (dict->getObject("dpu-layer1-stat")) {
+            char res[256] = {};
+            if (iceland_dpu_ov_stat) iceland_dpu_ov_stat(res, sizeof(res));
+            setProperty("dpu-layer1-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (OSObject *oPm = dict->getObject("perf-mode")) {
+            uint32_t val = 1u;
+            if (OSNumber *nPm = OSDynamicCast(OSNumber, oPm)) val = nPm->unsigned32BitValue();
+            else if (OSString *sPm = OSDynamicCast(OSString, oPm)) {
+                const char *c = sPm->getCStringNoCopy();
+                if (c && c[0] >= '0' && c[0] <= '3') val = (uint32_t)(c[0] - '0');
+            }
+            if (val > 3u) val = 3u;
+            if (&iceland_perf_mode != nullptr) {
+                __atomic_store_n(&iceland_perf_mode, val, __ATOMIC_RELEASE);
+                iceland_power_log("[perf] mode=%u\n", val);
+            }
+            if (iceland_dpu_dfps_set) {
+                (void)iceland_dpu_dfps_set((val == 0u) ? 120u : 144u);
+            }
+            // Extreme mode (3) automatically unlocks CPU/GPU soft thermal wall;
+            // switching back to 0/1/2 restores standard thermal wall automatically.
+            if (&iceland_thermal_unlock != nullptr) {
+                const uint32_t tu = (val >= 3u) ? 1u : 0u;
+                __atomic_store_n(&iceland_thermal_unlock, tu, __ATOMIC_RELEASE);
+                setProperty("thermal-unlock-res", tu ? "1" : "0");
+            }
+            char buf[4] = { (char)('0' + val), '\0', '\0', '\0' };
+            setProperty("perf-mode-res", buf);
+            return kIOReturnSuccess;
+        }
+        if (OSObject *oTu = dict->getObject("thermal-unlock")) {
+            uint32_t val = 0u;
+            if (OSNumber *nTu = OSDynamicCast(OSNumber, oTu)) val = nTu->unsigned32BitValue() ? 1u : 0u;
+            else if (OSString *sTu = OSDynamicCast(OSString, oTu)) {
+                const char *c = sTu->getCStringNoCopy();
+                if (c && c[0] == '1') val = 1u;
+            }
+            if (&iceland_thermal_unlock != nullptr) {
+                __atomic_store_n(&iceland_thermal_unlock, val, __ATOMIC_RELEASE);
+                iceland_power_log("[therm] unlock=%u\n", val);
+            }
+            setProperty("thermal-unlock-res", val ? "1" : "0");
+            return kIOReturnSuccess;
+        }
+        if (OSObject *oEn = dict->getObject("dpu-layer1-en")) {
+            int val = -1;
+            if (OSNumber *nEn = OSDynamicCast(OSNumber, oEn)) {
+                val = (int)nEn->unsigned32BitValue();
+            } else if (OSString *sEn = OSDynamicCast(OSString, oEn)) {
+                const char *c = sEn->getCStringNoCopy();
+                if (c && (c[0] == '0' || c[0] == '1') && c[1] == '\0') val = c[0] - '0';
+            }
+            int rc = iceland_dpu_ov_enable_set ? iceland_dpu_ov_enable_set(val) : -1;
+            char res[256] = {};
+            if (iceland_dpu_ov_stat) iceland_dpu_ov_stat(res, sizeof(res));
+            setProperty("dpu-layer1-res", res[0] ? res : "off");
+            return rc == 0 ? kIOReturnSuccess : kIOReturnError;
         }
         if (OSNumber *nHz = OSDynamicCast(OSNumber, dict->getObject("dpu-dfps-set"))) {
             int rc = iceland_dpu_dfps_set ? iceland_dpu_dfps_set(nHz->unsigned32BitValue()) : -99;

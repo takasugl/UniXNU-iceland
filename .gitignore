@@ -41,3 +41,5 @@ build/
 out/
 .cache/
 __pycache__/
+
+*.icns

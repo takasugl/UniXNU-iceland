@@ -27,10 +27,12 @@ int iceland_wcn_power_get(unsigned radio) __attribute__((weak_import));
 int iceland_wcn_bt_reset(bool high) __attribute__((weak_import));
 int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                       uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 int sheng_fw_open(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
 void sheng_fw_close(void *handle) __attribute__((weak_import));
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void iceland_input_boost(uint32_t ms) __attribute__((weak_import));
 void opd2513_ufs_heartbeat_flush(const char *tag) __attribute__((weak_import));
 extern volatile int native_gpu_addon_stage;
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
@@ -190,6 +192,7 @@ struct BtCtx {
     BtLeAssist le;
 };
 
+volatile uint32_t gBtAsleep = 0u;
 BtCtx *gBt = nullptr;
 
 BtLeLink *btLeFind(BtLeAssist &le, uint32_t h1) {
@@ -276,6 +279,25 @@ void btLeOnTxAcl(BtLeAssist &le, const uint8_t *acl, uint32_t totalLen) {
     }
 }
 
+// Observe a controller->host ACL packet (without H4 0x02 byte): boost CPU/GPU on BLE HOGP HID notifications
+// (ATT Handle Value Notification on CID 0x0004), matching touchscreen iceland_input_boost(260u).
+void btLeOnRxAcl(const uint8_t *acl, uint32_t totalLen) {
+    if (!&iceland_input_boost || totalLen < 11u || totalLen > 64u) return;
+    const uint32_t hf = (uint32_t)acl[0] | ((uint32_t)acl[1] << 8);
+    if (((hf >> 12) & 3u) == 1u) return; // continuing L2CAP fragment
+    const uint32_t aclLen = (uint32_t)acl[2] | ((uint32_t)acl[3] << 8);
+    const uint32_t l2Len  = (uint32_t)acl[4] | ((uint32_t)acl[5] << 8);
+    if (aclLen != totalLen - 4u || l2Len != totalLen - 8u) return;
+    const uint32_t cid = (uint32_t)acl[6] | ((uint32_t)acl[7] << 8);
+    if (cid != 4u || acl[8] != 0x1bu) return; // ATT Handle Value Notification
+    static uint64_t sLastHidBoostMs = 0ULL;
+    const uint64_t now = nowMs();
+    if (now >= sLastHidBoostMs && (now - sLastHidBoostMs) >= 80ULL) {
+        sLastHidBoostMs = now;
+        iceland_input_boost(260u);
+    }
+}
+
 void btH4Feed(BtH4Parser &p, BtLeAssist &le, bool isRx, const uint8_t *data, uint32_t n) {
     for (uint32_t i = 0u; i < n; ++i) {
         const uint8_t ch = data[i];
@@ -322,6 +344,8 @@ void btH4Feed(BtH4Parser &p, BtLeAssist &le, bool isRx, const uint8_t *data, uin
             const uint32_t total = p.hdrNeed + p.bodyGot;
             if (isRx && p.type == 0x04u && total <= sizeof(p.buf)) {
                 btLeOnRxEvent(le, p.buf, total);
+            } else if (isRx && p.type == 0x02u && total <= sizeof(p.buf)) {
+                btLeOnRxAcl(p.buf, total);
             } else if (!isRx && p.type == 0x02u) {
                 btLeOnTxAcl(le, p.buf, total);
             }
@@ -1018,8 +1042,9 @@ void btWorker(void *arg, wait_result_t) {
         iceland_power_log("iceland-bt: S5 RCG initial dfs=0x%x cfg=0x%x unlk=%d\n",
                           dfs0, rcgCfg0, b->rcgUnlocked ? 1 : 0);
 
-        // Vote QUP3 SE5 clocks BEFORE programming RCG / GENI registers
-        wr32(b->gccVote.va, kVoteOff & 0xfffu, voteBefore | kVoteBits);
+        // Vote QUP3 SE5 clocks BEFORE programming RCG / GENI registers.
+        // Re-read 0x52018 live: pogo (SE4, bit 16) votes during the Wi-Fi wait above.
+        wr32(b->gccVote.va, kVoteOff & 0xfffu, rd32(b->gccVote.va, kVoteOff & 0xfffu) | kVoteBits);
         bool clkOk = false;
         for (unsigned t = 0; t < 200u; ++t) {
             const uint32_t h = rd32(b->gccHalt.va, kHaltMAhb & 0xfffu) |
@@ -1304,6 +1329,10 @@ void btWorker(void *arg, wait_result_t) {
     uint8_t txBuf[1024];
     uint64_t txTotal = 0, rxTotal = 0, lastStatMs = nowMs();
     for (;;) {
+        if (__atomic_load_n(&gBtAsleep, __ATOMIC_ACQUIRE)) {
+            btWaitMs(b, 500u);
+            continue;
+        }
         const int pr = __atomic_exchange_n(&b->powerReq, 0, __ATOMIC_ACQ_REL);
         if (pr != 0) {
             iceland_power_log("iceland-bt: BlueTool powerReq=%d fwLoaded=%d baud=%u\n", pr, b->fwLoaded ? 1 : 0, b->activeBaud);
@@ -1372,11 +1401,13 @@ void btWorker(void *arg, wait_result_t) {
                     qbt_transport_tx_pending() != 0u) {
                     continue;
                 }
-                wr32(b->se.va, kGeniSeIrqEn, kSeIrqS);
-                if ((rd32(b->se.va, kGeniRxFifoSt) & 0x01ffffffu) == 0u && qbt_transport_tx_pending() == 0u) {
-                    btWaitMs(b, 50u);
+                if (!__atomic_load_n(&gBtAsleep, __ATOMIC_ACQUIRE)) {
+                    wr32(b->se.va, kGeniSeIrqEn, kSeIrqS);
+                    if ((rd32(b->se.va, kGeniRxFifoSt) & 0x01ffffffu) == 0u && qbt_transport_tx_pending() == 0u) {
+                        btWaitMs(b, 50u);
+                    }
+                    wr32(b->se.va, kGeniSeIrqEn, 0u);
                 }
-                wr32(b->se.va, kGeniSeIrqEn, 0u);
             } else {
                 btWaitMs(b, 1u);
             }
@@ -1384,6 +1415,24 @@ void btWorker(void *arg, wait_result_t) {
     }
 }
 }  // namespace
+
+extern "C" void iceland_bt_sleep(bool asleep) {
+    const uint32_t v = asleep ? 1u : 0u;
+    if (__atomic_exchange_n(&gBtAsleep, v, __ATOMIC_ACQ_REL) == v) return;
+    BtCtx *b = gBt;
+    if (!b) return;
+    if (b->uartReady && b->se.va) {
+        if (asleep) {
+            if (b->irqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(kBtIntid, true);
+            wr32(b->se.va, kGeniSeIrqEn, 0u);
+            wr32(b->se.va, kGeniManualRfr, 0x80000002u);
+        } else {
+            if (!b->rtsPaused) wr32(b->se.va, kGeniManualRfr, 0u);
+            if (b->irqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(kBtIntid, false);
+        }
+    }
+    btOnWake(b);
+}
 
 extern "C" void iceland_bluetooth_probe(void) {
     unsigned mode = 0;

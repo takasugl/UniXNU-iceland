@@ -19,6 +19,7 @@ extern "C" {
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 int armcpu_spi_mask(uint32_t, bool);
+void armcpu_psci_idle_hold(uint32_t bit, bool hold) __attribute__((weak_import));
 int iceland_usb_power_get(void) __attribute__((weak_import));
 int iceland_eusb2_repeater_mode(bool host) __attribute__((weak_import));
 int iceland_wcd939x_ensure_usb(void) __attribute__((weak_import));
@@ -866,6 +867,7 @@ static void roleThread(void *, wait_result_t) {
         const int role = gRoleWanted;
         IOLockUnlock(gRoleLock);
         if (role == kRoleHost) gDeviceStackAllowed = false;
+        if (armcpu_psci_idle_hold) armcpu_psci_idle_hold(1u, role == kRoleHost);
         if (gRoleApplied == kRoleDevice && gController) {
             IOService::getResourceService()->removeProperty("AppleUSBCableType");
             const uint32_t before = native_usb_stats[13];

@@ -16,6 +16,8 @@
 #include <sys/errno.h>
 #include <string.h>
 #include "QcomIrisDevice.h"
+#undef ALIGN
+#include <sys/sysctl.h>
 
 extern "C" {
 #include "QcomMdt.h"
@@ -32,6 +34,38 @@ void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)
 int vt_paravirt_attach(void);
 extern volatile uint32_t iris_media_stats[14];
 void iceland_video_telemetry(uint32_t out[8]);
+int proc_selfpid(void);
+
+struct vt_paravirt_record_diag {
+    uint32_t seq, pid, length, surface_count;
+    uint32_t type, flags;
+    uint64_t request;
+    uint8_t uuid[16];
+    uint32_t surfaces[5];
+    uint32_t reserved;
+    uint8_t payload[64];
+};
+extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_refused, vt_paravirt_closes;
+extern volatile uint32_t vt_paravirt_sent, vt_paravirt_dropped, vt_paravirt_selectors[8];
+extern struct vt_paravirt_record_diag vt_paravirt_log[32];
+extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
+extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
+extern volatile uint32_t vt_host_error_stage, vt_host_replies, vt_host_unknown, vt_host_last_unknown;
+extern volatile int32_t vt_host_error_value;
+extern char vt_host_trace[64][112];
+extern volatile uint32_t vt_host_trace_count;
+
+volatile uint32_t iceland_vpu_lock_tag = 0;
+volatile uint32_t iceland_vpu_lock_sub = 0;
+volatile uint32_t iceland_vpu_lock_arg = 0;
+volatile int32_t  iceland_vpu_lock_pid = 0;
+volatile uint64_t iceland_vpu_lock_ms  = 0;
+volatile uint32_t iceland_vth_stage    = 0;
+volatile int32_t  iceland_vth_pid      = 0;
+volatile uint32_t iceland_vth_wstage   = 0;
+volatile uint32_t iceland_vth_warg     = 0;
+void iceland_vpu_lock_note(uint32_t tag, uint32_t sub, uint32_t arg);
+void iceland_vth_note(uint32_t stage, uint32_t wstage, uint32_t warg);
 
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
@@ -142,7 +176,7 @@ struct TablePages {
         IOBufferMemoryDescriptor *page = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-            4096, (self->limit - 1) & ~UINT64_C(4095));
+            4096, (self->limit - 1) & ~static_cast<uint64_t>(PAGE_MASK));
         if (!page) return 1;
         if (page->prepare() != kIOReturnSuccess) { page->release(); return 1; }
         IOByteCount length = 0;
@@ -324,12 +358,10 @@ void powerOffHardware(void *) {
 }
 
 void powerOffController(void *) {
+    // Match sheng/VideoProbe.cpp: keep VIDEO_CC PLLs/GCC AHB configured and RPMh rails voted once.
+    // Unconfiguring PLLs/GCC_VIDEO_AHB or unvoting MM1 on APPS RSC DRV2 TCS0 during runtime
+    // autosuspend races/collapses the video/MM NoC and causes hard SoC freezes.
     kaanapali_video_cc_controller_off(&v.ccIo, &v.cc);
-    kaanapali_video_cc_unconfigure(&v.ccIo, &v.cc);
-    if (v.voted) {
-        (void)iceland_video_rpmh_unvote();
-        v.voted = false;
-    }
 }
 
 int fileRead(void *context, uint64_t offset, void *to, size_t length) {
@@ -373,7 +405,7 @@ int loadFirmwareImage() {
         meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-            bytes, 0xfffffffffffff000ULL);
+            bytes, ~static_cast<uint64_t>(PAGE_MASK));
         if (!meta || meta->prepare() != kIOReturnSuccess) rc = -ENOMEM;
     }
     if (!rc) {
@@ -571,9 +603,11 @@ void irqThread(void *, wait_result_t) {
             __atomic_store_n(&v.irqPending, 0u, __ATOMIC_RELEASE);
         }
         IOLockLock(v.lock);
+        iceland_vpu_lock_note(1u, 1u, 0u);
         const bool enable = qcom_iris_core_thread(&v.core);
         native_video_stats[4] = native_video_stats[4] + 1;
         note();
+        iceland_vpu_lock_note(0u, 0u, 0u);
         IOLockUnlock(v.lock);
         if (enable) irqDepth(-1);
     }
@@ -583,21 +617,28 @@ void workThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "iceland-video-work");
     for (;;) {
         IOLockLock(v.lock);
+        iceland_vpu_lock_note(2u, 0u, 0u);
         const uint64_t now = nowMs();
         if (v.recoveryAt && now >= v.recoveryAt) {
             v.recoveryAt = 0;
+            iceland_vpu_lock_note(2u, 1u, 0u);
             qcom_iris_core_recover(&v.core);
         }
         if (v.suspendAt && nowMs() >= v.suspendAt) {
             v.suspendAt = 0;
-            const bool was = v.core.suspended;
-            qcom_iris_core_autosuspend(&v.core);
-            if (!was && v.core.suspended) native_video_stats[8] = native_video_stats[8] + 1;
+            // Never power-collapse the VPU while a decode session is open (c->usage is 0 between HFI writes).
+            if (iris_media_stats[0] == iris_media_stats[1]) {
+                const bool was = v.core.suspended;
+                iceland_vpu_lock_note(2u, 2u, 0u);
+                qcom_iris_core_autosuspend(&v.core);
+                if (!was && v.core.suspended) native_video_stats[8] = native_video_stats[8] + 1;
+            }
         }
         note();
         uint64_t next = UINT64_MAX;
         if (v.recoveryAt && v.recoveryAt < next) next = v.recoveryAt;
         if (v.suspendAt && v.suspendAt < next) next = v.suspendAt;
+        iceland_vpu_lock_note(0u, 0u, 0u);
         IOLockUnlock(v.lock);
         if (next == UINT64_MAX) {
             assert_wait(reinterpret_cast<event_t>(&v.workPending), THREAD_UNINT);
@@ -806,7 +847,7 @@ bool start() {
     {
         IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), region,
-            ((UINT64_C(1) << v.mmu.arena.config.output_bits) - 1) & ~UINT64_C(4095));
+            ((UINT64_C(1) << v.mmu.arena.config.output_bits) - 1) & ~static_cast<uint64_t>(PAGE_MASK));
         if (!memory || memory->prepare() != kIOReturnSuccess) {
             if (memory) memory->release();
             fail(StQueues, -ENOMEM);
@@ -908,7 +949,7 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b) {
         ? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
               static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPageable), bytes, 4096)
         : IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-              static_cast<IOOptionBits>(kIODirectionInOut), bytes, (limit - 1) & ~UINT64_C(4095));
+              static_cast<IOOptionBits>(kIODirectionInOut), bytes, (limit - 1) & ~static_cast<uint64_t>(PAGE_MASK));
     const auto refused = [&](int step, int result) {
         native_video_alloc[0] = native_video_alloc[0] + 1;
         native_video_alloc[1] = static_cast<int32_t>(bytes >> 12);
@@ -917,6 +958,7 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b) {
         native_video_alloc[4] = static_cast<int32_t>(v.mmu.arena.config.output_bits);
     };
     if (!memory) { refused(1, 0); return -ENOMEM; }
+    iceland_vpu_lock_sub = 13u;
     if (const IOReturn wired = memory->prepare(); wired != kIOReturnSuccess) {
         refused(2, static_cast<int>(wired));
         memory->release();
@@ -924,7 +966,9 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b) {
     }
     bzero(memory->getBytesNoCopy(), static_cast<size_t>(bytes));
     uint32_t iova = 0;
+    iceland_vpu_lock_sub = 14u;
     const int rc = mapPrepared(memory, 0, bytes, 4096, &iova);
+    iceland_vpu_lock_sub = 15u;
     if (rc) {
         refused(3, rc);
         memory->complete();
@@ -941,10 +985,13 @@ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t leng
     if (!memory || !length || offset + length > memory->getLength() || offset + length < offset) return -EINVAL;
     const uint64_t first = offset & ~UINT64_C(4095);
     const uint64_t end = (offset + length + 4095) & ~UINT64_C(4095);
+    iceland_vpu_lock_sub = 20u;
     if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) return -ENOMEM;
     memory->retain();
     uint32_t iova = 0;
+    iceland_vpu_lock_sub = 21u;
     const int rc = mapPrepared(memory, first, end > memory->getLength() ? memory->getLength() : end, 4096, &iova);
+    iceland_vpu_lock_sub = 22u;
     if (rc) {
         memory->complete(kIODirectionInOut);
         memory->release();
@@ -957,7 +1004,9 @@ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t leng
 
 void QcomIrisDeviceRelease(QcomIrisBuffer *b) {
     if (!b->memory) return;
+    iceland_vpu_lock_sub = 30u;
     if (qcom_iris_mmu_unmap(&v.mmu, b->iova, (b->bytes + 4095) & ~UINT64_C(4095))) { *b = {}; return; }
+    iceland_vpu_lock_sub = 31u;
     b->memory->complete(kIODirectionInOut);
     b->memory->release();
     native_video_stats[17] = native_video_stats[17] - 1;
@@ -1012,6 +1061,106 @@ extern "C" void iceland_video_telemetry(uint32_t out[8]) {
     out[7] = native_video_fw_errors;                            // firmware error count
 }
 
+extern "C" void iceland_vpu_lock_note(uint32_t tag, uint32_t sub, uint32_t arg) {
+    iceland_vpu_lock_tag = tag;
+    iceland_vpu_lock_sub = sub;
+    iceland_vpu_lock_arg = arg;
+    iceland_vpu_lock_pid = tag ? proc_selfpid() : 0;
+    iceland_vpu_lock_ms  = tag ? nowMs() : 0;
+}
+
+extern "C" void iceland_vth_note(uint32_t stage, uint32_t wstage, uint32_t warg) {
+    if (stage != 0xffffffffu) {
+        iceland_vth_stage = stage;
+        iceland_vth_pid = proc_selfpid();
+    }
+    if (wstage != 0xffffffffu) {
+        iceland_vth_wstage = wstage;
+        iceland_vth_warg = warg;
+    }
+}
+
+static void diagAdd(char *buf, size_t cap, size_t *pos, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void diagAdd(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+    if (*pos + 2 >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n > 0) *pos += (static_cast<size_t>(n) < cap - *pos) ? static_cast<size_t>(n) : (cap - *pos - 1);
+}
+
+static int vpu_diag_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    constexpr size_t kCap = 6144;
+    char *buf = static_cast<char *>(IOMallocZeroData(kCap));
+    if (!buf) return ENOMEM;
+    size_t pos = 0;
+    const uint64_t now = nowMs();
+    const uint32_t ltag = iceland_vpu_lock_tag;
+    const uint64_t lms  = iceland_vpu_lock_ms;
+    static const char kF1[] __attribute__((section("__DATA_CONST,__const"))) =
+        "L=%u/%u/%x/%d/%llu VTH=%u(%d)/%u(%x) C=%d/%u/%u/%u/%x/%u/%u/%u/%u cc=%u%u%u\n"
+        "NV=%d,%d,%x,%d/%d,%d/%x,%d,%d,%d,%x,%d/%x,%x,%d,%d,%d AL=%d/%d/%d/%d mmu=%zu/%u\n";
+    static const char kF2[] __attribute__((section("__DATA_CONST,__const"))) =
+        "HQ=%u/%u,%u/%u,%u/%u IM=%u/%u sc=%u fl=%u/%x dp=%x %ux%u q=%u/%u pic=%u eb=%u ioc=%x\n"
+        "PV=%u/%u/%u m=%u s=%u/%u VH=%u in=%u out=%u dr=%u sk=%u e=%u(%u,%d)\n";
+    static const char kF3[] __attribute__((section("__DATA_CONST,__const"))) = "  #%u p%u %c%c%c%c f%x r%llu\n";
+    static const char kF4[] __attribute__((section("__DATA_CONST,__const"))) = "  [%u] %s\n";
+    static const char kF5[] __attribute__((section("__DATA_CONST,__const"))) = "  F%u: %s\n";
+    diagAdd(buf, kCap, &pos, kF1,
+        ltag, iceland_vpu_lock_sub, iceland_vpu_lock_arg, iceland_vpu_lock_pid,
+        (unsigned long long)(ltag && now >= lms ? now - lms : 0),
+        iceland_vth_stage, iceland_vth_pid, iceland_vth_wstage, iceland_vth_warg,
+        gVid ? (int)v.core.state : -1, gVid ? (unsigned)v.core.powered : 0u, gVid ? (unsigned)v.core.suspended : 0u,
+        gVid ? v.core.usage : 0u, gVid ? v.core.last_error : 0u, gVid ? v.core.recoveries : 0u,
+        gVid ? v.irqDepth : 0u, gVid ? v.irqPending : 0u, gVid ? v.workPending : 0u,
+        gVid ? (unsigned)v.cc.configured : 0u, gVid ? (unsigned)v.cc.controller_on : 0u, gVid ? (unsigned)v.cc.hardware_on : 0u,
+        native_video_stats[0], native_video_stats[1], native_video_stats[2],
+        native_video_stats[3], native_video_stats[4], native_video_stats[5], native_video_stats[6],
+        native_video_stats[7], native_video_stats[8], native_video_stats[10], native_video_stats[11],
+        native_video_stats[12], native_video_stats[13], native_video_stats[14],
+        native_video_stats[15], native_video_stats[16], native_video_stats[17],
+        native_video_alloc[0], native_video_alloc[1], native_video_alloc[2], native_video_alloc[3],
+        gVid ? v.mmu.count : 0u, gVid ? (unsigned)v.mmu.poisoned : 0u);
+    uint32_t qr0 = 0, qw0 = 0, qr1 = 0, qw1 = 0, qr2 = 0, qw2 = 0;
+    if (gVid && v.uc.cpu) {
+        const volatile struct qcom_iris_queue_table *qt =
+            reinterpret_cast<const volatile struct qcom_iris_queue_table *>(v.uc.cpu);
+        qr0 = qt->q_hdr[0].read_idx; qw0 = qt->q_hdr[0].write_idx;
+        qr1 = qt->q_hdr[1].read_idx; qw1 = qt->q_hdr[1].write_idx;
+        qr2 = qt->q_hdr[2].read_idx; qw2 = qt->q_hdr[2].write_idx;
+    }
+    diagAdd(buf, kCap, &pos, kF2,
+        qr0, qw0, qr1, qw1, qr2, qw2,
+        iris_media_stats[0], iris_media_stats[1], iris_media_stats[2], iris_media_stats[4], iris_media_stats[5],
+        iris_media_stats[7], iris_media_stats[8] >> 16, iris_media_stats[8] & 0xffffu,
+        iris_media_stats[9], iris_media_stats[10], iris_media_stats[11], iris_media_stats[12], iris_media_stats[13],
+        vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_closes, vt_paravirt_messages,
+        vt_paravirt_sent, vt_paravirt_dropped,
+        vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_frames_skipped,
+        vt_host_errors, vt_host_error_stage, vt_host_error_value);
+    const uint32_t mcnt = vt_paravirt_messages;
+    const uint32_t mstart = mcnt > 8u ? mcnt - 8u : 0u;
+    for (uint32_t i = mstart; i < mcnt; ++i) {
+        const vt_paravirt_record_diag &r = vt_paravirt_log[i % 32u];
+        const uint32_t t = r.type;
+        diagAdd(buf, kCap, &pos, kF3, r.seq, r.pid,
+            (char)((t >> 24) & 0xff), (char)((t >> 16) & 0xff), (char)((t >> 8) & 0xff), (char)(t & 0xff),
+            r.flags, (unsigned long long)r.request);
+    }
+    const uint32_t tcnt = vt_host_trace_count;
+    const uint32_t tstart = tcnt > 16u ? tcnt - 16u : 0u;
+    for (uint32_t i = tstart; i < tcnt; ++i) {
+        diagAdd(buf, kCap, &pos, kF4, i, vt_host_trace[i % 64u]);
+    }
+    for (unsigned i = 0; i < 6u; ++i) if (native_video_fw_error[i][0]) diagAdd(buf, kCap, &pos, kF5, i, native_video_fw_error[i]);
+    const int err = SYSCTL_OUT(req, buf, pos + 1);
+    IOFreeData(buf, kCap);
+    return err;
+}
+
+static struct sysctl_oid vpu_diag_oid;
+
 extern "C" void iceland_video_probe(void) {
     unsigned enabled = 1;
     PE_parse_boot_argn("icevideo", &enabled, sizeof enabled);
@@ -1022,6 +1171,15 @@ extern "C" void iceland_video_probe(void) {
         return;
     }
     const int vtRc = vt_paravirt_attach();
+    vpu_diag_oid.oid_parent = &sysctl__kern_children;
+    vpu_diag_oid.oid_number = OID_AUTO;
+    vpu_diag_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    vpu_diag_oid.oid_name = "vpu_diag";
+    vpu_diag_oid.oid_handler = vpu_diag_sysctl;
+    vpu_diag_oid.oid_fmt = "A";
+    vpu_diag_oid.oid_descr = "Iris VPU 4.0 diagnostics";
+    vpu_diag_oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&vpu_diag_oid);
     iceland_power_log("[video] Iris VPU 4.0 ready (uc=0x%x, spi=%u, vtpv=%d)\n",
                       v.uc.iova, kIntid, vtRc);
 }

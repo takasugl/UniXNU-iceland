@@ -259,7 +259,7 @@ constexpr uint32_t kMsiSpi     = 141u;
 
 uint32_t gEpPcieCap = 0u, gEpMsiCap = 0u;
 volatile uint32_t gMsiPending = 0u, gMsiCount = 0u, gMsiBits = 0u, gMsiWake = 0u;
-volatile uint32_t gWifiInReset = 0u;
+volatile uint32_t gWifiInReset = 0u, gWifiAsleep = 0u, gWifiNeedRecover = 0u;
 bool gMsiAttached = false;
 
 void wifiPcieEnableBusMaster() {
@@ -365,7 +365,8 @@ int wifiMsiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data) {
 }
 
 void wifiMsiIrq(void *) {
-    if (__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gWifiAsleep, __ATOMIC_ACQUIRE)) return;
     const uint32_t st = rd32(gHw.dmCore.va, kMsiStatus0);
     if (st) wr32(gHw.dmCore.va, kMsiStatus0, st);
     gMsiCount = gMsiCount + 1u;

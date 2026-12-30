@@ -516,12 +516,15 @@ wr(vm_offset_t a, uint32_t v)
 static vm_offset_t
 pmap(uint64_t pa, uint32_t size)
 {
-	vm_offset_t v = ml_io_map_unmappable((vm_offset_t)(pa & ~0xfffull), (vm_size_t)((size + 0xfffu) & ~0xfffu), VM_WIMG_IO);
+	uint64_t lead = pa & (uint64_t)PAGE_MASK;
+	vm_size_t map_sz = (vm_size_t)((lead + size + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK);
+	vm_offset_t v = ml_io_map_unmappable((vm_offset_t)(pa - lead), map_sz, VM_WIMG_IO);
 
 	if (v == 0) {
 		say_q("cannot map %#llx\n", pa);
+		return 0;
 	}
-	return v;
+	return v + (vm_offset_t)lead;
 }
 
 static uint64_t

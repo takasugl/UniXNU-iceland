@@ -26,8 +26,9 @@ def with_pogo_reports(source, require):
     source = replace_once(source, 'combined[sizeof(descriptor)+sizeof(touchDescriptor)]',
                           'combined[sizeof(pogoDescriptor)+sizeof(touchDescriptor)]')
     return replace_once(source, 'size=sizeof(descriptor);memcpy(combined,descriptor,size);', """
-            unsigned mode = 0;
-            bool pogo = PE_parse_boot_argn("pogo-kbd", &mode, sizeof(mode)) && (mode == 3 || mode == 4);
+            unsigned mode = 4;
+            (void)PE_parse_boot_argn("pogo-kbd", &mode, sizeof(mode));
+            bool pogo = (mode == 3 || mode == 4);
             size = pogo ? sizeof(pogoDescriptor) : sizeof(descriptor);
             memcpy(combined, pogo ? pogoDescriptor : descriptor, size);""")
 

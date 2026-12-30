@@ -145,15 +145,19 @@ def main():
     unixnu = (device.parent / 'UniXNU').resolve()
     a840_dir = device / 'package/adreno840'
 
-    def locate(rel: str) -> Path:
+    def locate(rel: str, env_key: str | None = None) -> Path:
+        if env_key:
+            override = os.environ.get(env_key)
+            if override:
+                return Path(override)
         p = tree / rel
         return p if p.exists() else (unixnu / rel)
 
-    adreno_dir = locate('drivers/Adreno740')
-    metal_dir = locate('drivers/AdrenoMetal')
-    smmu_dir = locate('kits/ArmSmmu4K')
-    fw_kit_dir = locate('kits/AdrenoFirmware')
-    pm4_dir = locate('kits/AdrenoPM4')
+    adreno_dir = locate('drivers/Adreno740', 'ICELAND_ADRENO740_DIR')
+    metal_dir = locate('drivers/AdrenoMetal', 'ICELAND_ADRENOMETAL_DIR')
+    smmu_dir = locate('kits/ArmSmmu4K', 'ICELAND_ARMSMMU4K_DIR')
+    fw_kit_dir = locate('kits/AdrenoFirmware', 'ICELAND_ADRENOFIRMWARE_DIR')
+    pm4_dir = locate('kits/AdrenoPM4', 'ICELAND_ADRENOPM4_DIR')
     default_fw_dir = device.parents[1] / 'inputs/gpu-fw'
     fw_dir = Path(os.environ.get('ICELAND_GPU_FW_DIR', str(default_fw_dir)))
 
@@ -205,6 +209,7 @@ def main():
                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
                 '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global', '-Wno-overloaded-virtual',
                 *common_includes, *extra]
+        cmd.append('-Wno-unknown-warning-option')
         run(cmd, cwd=rec['directory'])
 
     def compile_c(src: Path, dst: Path, extra=()):
@@ -226,6 +231,8 @@ def main():
                 pass
             elif val == '-Xclang' and (argv[i + 1].startswith('-W') or 'c++' in argv[i + 1]):
                 i += 1
+            elif val == '-fsanitize-minimal-runtime':
+                pass
             elif not val.startswith('-W'):
                 cmd.append(val)
             i += 1

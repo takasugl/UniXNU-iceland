@@ -11,8 +11,14 @@ def build_wifi_objects(*, pkg: Path, out: Path, compile_c, compile_cpp):
     wifi_out.mkdir(parents=True, exist_ok=True)
 
     ws_root = pkg.parents[2]
-    sheng_pkg = ws_root / 'checkouts/UniXNU-sheng/package'
-    ath_inc = ws_root / 'checkouts/UniXNU-sheng/drivers/Ath12kWifi/include'
+    sheng_pkg = Path(os.environ.get(
+        'ICELAND_SHENG_PACKAGE_DIR',
+        str(ws_root / 'checkouts/UniXNU-sheng/package'),
+    ))
+    ath_inc = Path(os.environ.get(
+        'ICELAND_ATH12K_INCLUDE',
+        str(ws_root / 'checkouts/UniXNU-sheng/drivers/Ath12kWifi/include'),
+    ))
     ath_env = os.environ.get('ICELAND_ATH12K_OBJS_DIR')
     if ath_env:
         ath_objs_dir = Path(ath_env)

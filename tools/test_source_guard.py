@@ -59,6 +59,8 @@ class SourceGuardTests(unittest.TestCase):
         for name in ('linux/init', 'Kconfig', 'Makefile', 'NOTICE', 'COPYING', 'configs/opd_defconfig',
                      'package/IcelandAdspFirmware.c', 'patches/series', 'docs/README.md', 'unixnu.lock'):
             self.stage(name, '# 已审核源码\n'.encode())
+        self.stage('tools/Sample/Info.plist',
+                   b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict/></plist>\n')
         self.guard('--staged')
         self.guard('--tree', self.commit())
         self.guard('--range', ZERO, 'HEAD')
@@ -79,6 +81,7 @@ class SourceGuardTests(unittest.TestCase):
                      'secrets.json', 'id_ed25519', 'sign.pem', 'auth.key', '.env.local', 'a.log',
                      'scripts/installer/uboot/loader.env', 'evidence/full-6subsys-v15-boot.log'):
             self.stage(name, b'pretend source\n')
+        self.stage('tools/Sample/binary.plist', b'bplist00\x00\x01\x02')
         (self.repo / 'alias.md').symlink_to('note.md')
         self.git('add', 'alias.md')
         report = self.guard(ok=False)

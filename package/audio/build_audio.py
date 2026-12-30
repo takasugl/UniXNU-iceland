@@ -67,6 +67,7 @@ def build_audio_objects(
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare',
             '-Wno-unused-but-set-global', *inc_flags]
+    cmd.append('-Wno-unknown-warning-option')
     run(cmd, cwd=bsd_rec['directory'])
     objs.append(fw_o)
 

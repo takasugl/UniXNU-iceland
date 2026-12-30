@@ -209,7 +209,7 @@ void touchWorker(void *arg, wait_result_t) {
     if (stage < 2u) { thread_terminate(current_thread()); return; }
 
     // Stage 2: Vote QUP4 clocks, wait for CBCR clear, configure SPI GPIOs 48..51 & IRQ 158
-    wr32(s->gccVote.va, voteOff, voteBefore | TB_VOTE_ALL);
+    wr32(s->gccVote.va, voteOff, rd32(s->gccVote.va, voteOff) | TB_VOTE_ALL);
     const uint32_t halts[4] = {
         TB_HALT_M_AHB & 0xfffu, TB_HALT_S_AHB & 0xfffu,
         TB_HALT_CORE & 0xfffu, TB_HALT_CORE_2X & 0xfffu

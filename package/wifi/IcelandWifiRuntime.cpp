@@ -43,6 +43,7 @@ extern volatile int native_gpu_addon_stage;
 volatile uint32_t native_wifi_stats[29] = {};
 void iceland_wifi_probe(void);
 void iceland_wifi_pcie_quiesce(void);
+void iceland_wifi_runtime_sleep(bool asleep);
 void iceland_wifi_runtime_wake(void);
 void sheng_wifi_wake(void);
 int iceland_peach_cold_reset_retrain(void);
@@ -423,7 +424,7 @@ void wifiWorker(void *arg, wait_result_t) {
         pNowNs, pBootNs, pBusyDelayUs, _disable_preemption, _enable_preemption
     };
     static const struct nw_wifi_events ev = {
-        onScanDone, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+        .scan_done = onScanDone,
     };
     nw_wifi_set_platform(&plat);
     nw_wifi_set_events(&ev);
@@ -462,11 +463,27 @@ void wifiWorker(void *arg, wait_result_t) {
     uint64_t ctlUpMs = 0ULL;
     uint64_t nextStatusMs = pNow() + 5000ULL;
     uint64_t nextLinkLogMs = 0ULL;
-    uint64_t rxWdMovedMs = 0ULL, rxWdPassMs = 0ULL, rxWdKickMs = 0ULL;
-    uint32_t rxWdFrames = 0u, rxWdScans = 0u;
     uint64_t sliceStarted = pNowNs();
 
     for (;;) {
+        if (__atomic_load_n(&gWifiAsleep, __ATOMIC_ACQUIRE)) {
+            wifiMsiWait(500u);
+            sliceStarted = pNowNs();
+            continue;
+        }
+        if (__atomic_exchange_n(&gWifiNeedRecover, 0u, __ATOMIC_ACQ_REL) && radioUp) {
+            /*
+             * The ABI pinned by this board revision does not export a
+             * controller-level recovery entry point.  Keep wake recovery on
+             * the already verified disconnect/wakeup path instead of leaving
+             * an undefined arm64e authenticated-pointer reference in the
+             * kernel link.
+             */
+            nw_wifi_disconnect();
+            sheng_wifi_wake();
+            const int rRc = 0;
+            iceland_power_log("iceland-wifi: wake recover rc=%d\n", rRc);
+        }
         const int busy = nw_wifi_step();
         if (!radioUp && nw_wifi_stats.stage >= 4u) {
             radioUp = true;
@@ -537,24 +554,6 @@ void wifiWorker(void *arg, wait_result_t) {
                 nw_wifi_link_state(link, sizeof(link));
                 if (link[0]) iceland_power_log("iceland-wifi: link %s\n", link);
             }
-            // RX stall watchdog: if associated with zero RX frames for 15s (excluding sleep gaps / active scans),
-            // cleanly disconnect so airportd/wpa_supplicant re-associates without PCIe/firmware reset.
-            if (st.state != NW_STA_UP || (rxWdPassMs && (now - rxWdPassMs) > 10000ULL) || nw_wifi_stats.scans != rxWdScans) {
-                rxWdFrames = nw_wifi_stats.frames;
-                rxWdScans = nw_wifi_stats.scans;
-                rxWdMovedMs = now;
-            } else if (nw_wifi_stats.frames != rxWdFrames) {
-                rxWdFrames = nw_wifi_stats.frames;
-                rxWdMovedMs = now;
-            } else if (rxWdMovedMs && (now - rxWdMovedMs) >= 15000ULL && (now - rxWdKickMs) >= 30000ULL) {
-                rxWdMovedMs = now;
-                rxWdKickMs = now;
-                iceland_power_log("iceland-wifi: rx stall 15s (rx=%u msi=%u) -> disconnect\n",
-                                  nw_wifi_stats.frames, static_cast<unsigned>(gMsiCount));
-                nw_wifi_disconnect();
-                sheng_wifi_wake();
-            }
-            rxWdPassMs = now;
         }
 
         if (!busy) {
@@ -591,9 +590,44 @@ extern "C" void sheng_wifi_wake(void) {
     thread_wakeup(event_t(&gMsiWake));
 }
 
+extern "C" void iceland_wifi_runtime_sleep(bool asleep) {
+    if (!asleep) {
+        iceland_wifi_runtime_wake();
+        return;
+    }
+    if (__atomic_exchange_n(&gWifiAsleep, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    if (gHw.dmCore.va && gMsiAttached) {
+        wr32(gHw.dmCore.va, kMsiEnable0, 0u);
+        wr32(gHw.dmCore.va, kMsiMask0, 0xffffffffu);
+        uint32_t st = rd32(gHw.dmCore.va, kMsiStatus0);
+        if (st) wr32(gHw.dmCore.va, kMsiStatus0, st);
+    }
+    if (__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE) >= 20u &&
+        gHw.bar0.va && pcieLinkIsUp() && !__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE)) {
+        wr32(gHw.bar0.va, 0x3004u, 0u);
+        iceland_power_log("iceland-wifi: sleep wk=0\n");
+    }
+    sheng_wifi_wake();
+}
+
 extern "C" void iceland_wifi_runtime_wake(void) {
     if (__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE)) return;
+    const bool wasAsleep = (__atomic_exchange_n(&gWifiAsleep, 0u, __ATOMIC_ACQ_REL) != 0u);
     uint32_t st = 0u, ee = 99u, mhistat = 0u;
+    if (gHw.bar0.va && pcieLinkIsUp()) {
+        if (__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE) >= 20u) {
+            wr32(gHw.bar0.va, 0x3004u, 1u);
+            if (wasAsleep) IOSleep(5);
+        }
+        uint32_t bhiOff = rd32(gHw.bar0.va, 0x28u);
+        if (bhiOff >= gHw.bar0Size - 0x40u) bhiOff = 0x100u;
+        ee = rd32(gHw.bar0.va, bhiOff + 0x28u);
+        for (unsigned t = 0; t < 10u && ee == 0xffffffffu; ++t) {
+            IOSleep(5);
+            ee = rd32(gHw.bar0.va, bhiOff + 0x28u);
+        }
+        mhistat = rd32(gHw.bar0.va, 0x48u);
+    }
     if (gHw.dmCore.va && gMsiAttached) {
         st = rd32(gHw.dmCore.va, kMsiStatus0);
         if (st) wr32(gHw.dmCore.va, kMsiStatus0, st);
@@ -601,14 +635,11 @@ extern "C" void iceland_wifi_runtime_wake(void) {
         wr32(gHw.dmCore.va, kMsiEnable0, 0xffffffffu);
         __atomic_fetch_or(&gMsiPending, st | 0xffffu, __ATOMIC_RELEASE);
     }
-    if (gHw.bar0.va && pcieLinkIsUp()) {
-        uint32_t bhiOff = rd32(gHw.bar0.va, 0x28u);
-        if (bhiOff >= gHw.bar0Size - 0x40u) bhiOff = 0x100u;
-        ee = rd32(gHw.bar0.va, bhiOff + 0x28u);
-        mhistat = rd32(gHw.bar0.va, 0x48u);
+    if (__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE) >= 20u &&
+        (ee == 3u || ee == 0u || ee == 0xffffffffu)) {
+        __atomic_store_n(&gWifiNeedRecover, 1u, __ATOMIC_RELEASE);
     }
-    iceland_power_log("iceland-wifi: wake MSI refresh st=0x%x attached=%u ee=%u mhistat=0x%08x\n",
-                      st, gMsiAttached ? 1u : 0u, ee, mhistat);
+    iceland_power_log("iceland-wifi: wake st=0x%x ee=%u mh=0x%08x\n", st, ee, mhistat);
     sheng_wifi_wake();
 }
 

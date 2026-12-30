@@ -24,7 +24,7 @@ BASELINE = {
 SOURCE = set("""
     .c .cc .cpp .cxx .h .hh .hpp .hxx .m .mm .swift .s .asm .rs .go .py .sh .bash .zsh
     .command .pl .rb .lua .js .ts .css .html .java .kt .metal .glsl .md .rst .txt
-    .json .toml .xml .yaml .yml .ini .conf .cfg .config .mk .cmake .dts .dtsi .asl
+    .json .toml .xml .plist .yaml .yml .ini .conf .cfg .config .mk .cmake .dts .dtsi .asl
     .def .in .inc .ld .lds .patch .diff .sha256 .license .lock
 """.split())
 NAMES = set("""
