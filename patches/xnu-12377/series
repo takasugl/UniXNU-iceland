@@ -6,7 +6,6 @@ iceland-darwin26-lockdown-sysctl.patch
 iceland-block-descriptor-pac.patch
 iceland-arm64e-ptmf-workloop.patch
 iceland-ufs-part-read.patch
-iceland-wifi-association-event.patch
 iceland-wifi-dma-normal-nc.patch
 iceland-platform-sleep.patch
 iceland-dynamic-unixnu-gpt.patch
@@ -14,7 +13,6 @@ iceland-bootb-switch.patch
 iceland-pm-lowpowermode.patch
 iceland-shutdown-watchdog.patch
 iceland-ufs-mq.patch
-iceland-ccidx-cache-info.patch
 iceland-edge-prefer-p-cluster.patch
 iceland-gpu-scheduler-hook.patch
 iceland-armv8-crypto-ext.patch

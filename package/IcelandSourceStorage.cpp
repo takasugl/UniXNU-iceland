@@ -501,6 +501,25 @@ int native_ufs_store_read(uint64_t block, uint32_t count, void *dst)
     return r == 0 ? 1 : 0;
 }
 
+struct NativeUfsStoreRun {
+    uint64_t rel;
+    uint32_t blocks;
+    void *dst;
+};
+
+int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count)
+{
+    if (!runs || count == 0) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int native_ufs_store_write(uint64_t block, uint32_t count, const void *src)
 {
     if (!g_data_store_open || !src || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {

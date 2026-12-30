@@ -24,6 +24,16 @@ extern char boot_progress_ext[8][48];
 volatile uint32_t native_aks_opens, native_aks_calls;
 static volatile uint32_t aks_count[96];
 static volatile int32_t aks_rc[96];
+// Upstream v0.31 gives boards optional AKS policy hooks. Return -1 so the
+// common macOS defaults stay authoritative, and leave detailed tracing off.
+int native_aks_per_user_not_found(void) {
+    return -1;
+}
+int native_aks_soft_screen_lock(void) {
+    return -1;
+}
+void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {
+}
 bool native_aks_state_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
