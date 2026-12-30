@@ -11,6 +11,12 @@ static_assert(base + size <= 0xac100000ULL, "outside board DMA reservation");
 constexpr uint16_t ids[] = {0x1003, 0x1043};
 constexpr uint16_t masks[] = {0x80, 0x20};
 
+// This range is mapped write-combining. A compiler-generated memset may use
+// DC ZVA, which is not permitted on that mapping and raises an early panic.
+// The out-of-line helper uses ordinary volatile stores so this translation
+// unit keeps the same code layout as the previously audited driver.
+extern "C" void iceland_sensor_dma_zero(uint8_t *dst, uint32_t bytes);
+
 // Only extend an already prepared audio bank. Do not change global or bank
 // controls. Require a match for all four audio streams before adding sensors.
 inline bool route(const smmu_io &io) {

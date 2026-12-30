@@ -159,4 +159,6 @@ def build_sensors(src, sheng, out, registry, include, api):
     flags = ('-I', str(out), '-I', str(src), '-I', str(registry), '-I', str(sheng))
     api['compile_c'](sheng / 'QcomQrtr.c', out / 'QcomQrtr.o', flags)
     api['compile_cpp'](src / 'IcelandSsc.cpp', out / 'IcelandSsc.o', flags)
-    return objs + [out / n for n in ('IcelandRegistry.o', 'QcomQrtr.o', 'IcelandSsc.o')]
+    api['compile_cpp'](src / 'IcelandSensorDma.cpp', out / 'IcelandSensorDma.o', flags)
+    return objs + [out / n for n in (
+        'IcelandRegistry.o', 'QcomQrtr.o', 'IcelandSsc.o', 'IcelandSensorDma.o')]

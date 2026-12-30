@@ -134,7 +134,7 @@ bool prepare(uint32_t epoch) {
     smmu->release();
     if (!ok) return false;
     dma = reinterpret_cast<uint8_t *>(dmaMap->getVirtualAddress());
-    memset(dma, 0, size);
+    iceland_sensor_dma_zero(dma, size);
     memset(session.shadow, 0, size);
     return true;
 }
