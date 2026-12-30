@@ -179,6 +179,8 @@ def main():
     tree = args.tree.resolve()
     device = args.device.resolve()
     pkg = device / 'package'
+    registry_env = os.environ.get('ICELAND_SENSOR_REGISTRY')
+    sensor_registry = Path(registry_env).resolve() if registry_env else None
     out = tree / 'build/native-legacy-display'
     out.mkdir(parents=True, exist_ok=True)
 
@@ -223,7 +225,7 @@ def main():
                 cmd.append(val)
             i += 1
         cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
-                '-Wno-missing-designated-field-initializers',
+                '-Wno-missing-designated-field-initializers', '-Wno-unknown-warning-option',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]
         run(cmd, cwd=c_rec['directory'])
 
@@ -247,7 +249,7 @@ def main():
             i += 1
         cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-                '-Wno-missing-designated-field-initializers',
+                '-Wno-missing-designated-field-initializers', '-Wno-unknown-warning-option',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]
         run(cmd, cwd=rec['directory'])
 
@@ -648,6 +650,7 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
     audio_objs = build_audio_objects(
         tree=tree, pkg=pkg, out=out, objcopy=objcopy,
         compile_c=compile_c, compile_cpp=compile_cpp, make_late=make_late, require=require, run=run,
+        sensors=sensor_registry is not None,
     )
 
     # 6f. OPD2513 SM8850P Wi-Fi (PCIe0 + Peach WCN786x 17cb:110e)
@@ -702,6 +705,27 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
         compile_cpp=compile_cpp, make_late=make_late, require=require, run=run,
     )
 
+    # 6m. Optional OPD2513 ambient-light/SSC stack. The generated registry is
+    # private device material and stays outside Git; without it, leave the
+    # audio weak hook compiled out so ordinary source builds remain unchanged.
+    sensor_objs = []
+    if sensor_registry:
+        sys.path.insert(0, str(pkg / 'sensors'))
+        from build_sensors import build_sensors
+        sheng_pkg = pkg.parents[2] / 'checkouts/UniXNU-sheng/package'
+        sensor_objs = build_sensors(
+            pkg / 'sensors', sheng_pkg, out / 'sensors', sensor_registry,
+            out / 'touch/include',
+            dict(
+                compile_c=compile_c, compile_cpp=compile_cpp, assemble=assemble,
+                make_late=make_late, objcopy=objcopy, object_symbols=object_symbols,
+                object_vtable=object_vtable, discriminator=discriminator,
+                slide=slide, abi=abi, tree=tree, sdk=sdk, pure_target=PURE_TARGET,
+                require=require, run=run,
+            ),
+        )
+        print(f'SUCCESS IcelandSensors: {len(sensor_objs)} private-registry objects')
+
     # 7. Archive into libNativeLegacyDisplay.late.a + emit build-report.json
     archive = out / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
@@ -723,6 +747,7 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
         *dp_objs,
         *video_objs,
         *camera_objs,
+        *sensor_objs,
     ]
     run(['xcrun', 'ar', 'rcs', str(archive), *map(str, archive_objs)])
 
@@ -734,6 +759,14 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
         aes_src, aes_dir / 'OriginalAESABI.h', pkg / 'SoftwareAesProbe.cpp', aes_abi_path,
         eth_src, eth_abi_path, soft_gpu_src,
     ]
+    if sensor_registry:
+        sources += [
+            pkg / 'sensors' / name for name in (
+                'IcelandAlsHid.cpp', 'IcelandAlsHid.h', 'IcelandLight.h',
+                'IcelandRpc.h', 'IcelandSensorDma.h', 'IcelandSsc.cpp',
+                'IcelandSscSleep.h', 'IcelandVfs.h', 'build_sensors.py',
+            )
+        ]
 
     def rel(p: Path) -> str:
         try:

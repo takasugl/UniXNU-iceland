@@ -24,6 +24,10 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "ShengAdsp.h"
+#ifdef ICELAND_SSC
+void iceland_ssc_start(void);
+void iceland_ssc_tick(void);
+#endif
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
@@ -509,6 +513,9 @@ void serviceGlink() {
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
     }
     qcom_glink_poll(&gGlink);
+#ifdef ICELAND_SSC
+    iceland_ssc_tick();
+#endif
     pumpSends();
     uint32_t up = 0;
     for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
@@ -966,6 +973,9 @@ extern "C" int iceland_rpmh_arc(const char *name, uint32_t vlvl) {
 
 extern "C" void iceland_adsp_start(unsigned mode) {
     IOLog("iceland-adsp: spawning worker mode=%u\n", mode);
+#ifdef ICELAND_SSC
+    if (mode >= 3u) iceland_ssc_start();
+#endif
     if (!gClientLock) gClientLock = IOLockAlloc();
     if (!gRpmhLock) gRpmhLock = IOLockAlloc();
     thread_t th = nullptr;

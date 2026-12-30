@@ -25,6 +25,11 @@
 #include "IcelandPciePhyTable.h"
 #include "../common/IcelandSmmuBypass.h"
 #include "nw_abi.h"
+#include "IcelandRxWatch.h"
+extern "C" void nwk_nw_wifi_tx_queue_stats_get(struct nw_tx_queue_stats *);
+static uint32_t gResumeGeneration;
+extern "C" { unsigned iceland_wifi_boot_id, iceland_wifi_boot_step; int iceland_wifi_boot_result=-9999; }
+
 #include "nw_control_endpoint.h"
 
 extern "C" {
@@ -265,7 +270,8 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size) {
 }
 
 volatile uint32_t gScanDoneEvents = 0u;
-void onScanDone() {
+void onScanDone(int success) {
+    if (!success) return;
     __atomic_fetch_add(&gScanDoneEvents, 1u, __ATOMIC_RELEASE);
 }
 
@@ -423,7 +429,7 @@ void wifiWorker(void *arg, wait_result_t) {
         pNowNs, pBootNs, pBusyDelayUs, _disable_preemption, _enable_preemption
     };
     static const struct nw_wifi_events ev = {
-        onScanDone, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+        onScanDone, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
     };
     nw_wifi_set_platform(&plat);
     nw_wifi_set_events(&ev);
@@ -444,7 +450,10 @@ void wifiWorker(void *arg, wait_result_t) {
 
     const int msiRc = wifiMsiAttach();
     nw_wifi_irq_mode(0);
+    __atomic_store_n(&iceland_wifi_boot_id,unsigned(board.device_id),__ATOMIC_RELEASE);
     const int startRc = nw_wifi_start(&plat, &board);
+    __atomic_store_n(&iceland_wifi_boot_step,unsigned(nw_wifi_stats.stage),__ATOMIC_RELEASE);
+    __atomic_store_n(&iceland_wifi_boot_result,startRc,__ATOMIC_RELEASE);
     nw_wifi_irq_mode(gMsiAttached ? 1 : 0);
     if (gMsiAttached) nw_wifi_irq_pending(0xffffu);
     iceland_power_log("iceland-wifi: Phase 2 nw_wifi_start rc=%d msiRc=%d(spi=%u) stage=%u lastErr=%d msi=%u\n",
@@ -462,11 +471,29 @@ void wifiWorker(void *arg, wait_result_t) {
     uint64_t ctlUpMs = 0ULL;
     uint64_t nextStatusMs = pNow() + 5000ULL;
     uint64_t nextLinkLogMs = 0ULL;
-    uint64_t rxWdMovedMs = 0ULL, rxWdPassMs = 0ULL, rxWdKickMs = 0ULL;
-    uint32_t rxWdFrames = 0u, rxWdScans = 0u;
+    IcelandRxWatch watch{};
+    uint32_t generation = 0;
+    uint64_t repollAt = 0, endPoll = 0;
     uint64_t sliceStarted = pNowNs();
 
     for (;;) {
+        const uint32_t resumed = __atomic_load_n(&gResumeGeneration, __ATOMIC_ACQUIRE);
+        if (generation != resumed) {
+            generation = resumed;
+            watch = {};
+            repollAt = pNow();
+            endPoll = repollAt + 6000u;
+            nextLinkLogMs = 0;
+        }
+        // During the first scan following wake, service latched vectors even if
+        // the interrupt that would have woken the worker has already passed.
+        if (repollAt && pNow() >= repollAt) {
+            const uint64_t ms = pNow();
+            if (ms < endPoll && gMsiAttached && !__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE)) {
+                nw_wifi_irq_pending(0xffffu);
+                repollAt = ms + 100u;
+            } else repollAt = 0;
+        }
         const int busy = nw_wifi_step();
         if (!radioUp && nw_wifi_stats.stage >= 4u) {
             radioUp = true;
@@ -537,24 +564,27 @@ void wifiWorker(void *arg, wait_result_t) {
                 nw_wifi_link_state(link, sizeof(link));
                 if (link[0]) iceland_power_log("iceland-wifi: link %s\n", link);
             }
-            // RX stall watchdog: if associated with zero RX frames for 15s (excluding sleep gaps / active scans),
-            // cleanly disconnect so airportd/wpa_supplicant re-associates without PCIe/firmware reset.
-            if (st.state != NW_STA_UP || (rxWdPassMs && (now - rxWdPassMs) > 10000ULL) || nw_wifi_stats.scans != rxWdScans) {
-                rxWdFrames = nw_wifi_stats.frames;
-                rxWdScans = nw_wifi_stats.scans;
-                rxWdMovedMs = now;
-            } else if (nw_wifi_stats.frames != rxWdFrames) {
-                rxWdFrames = nw_wifi_stats.frames;
-                rxWdMovedMs = now;
-            } else if (rxWdMovedMs && (now - rxWdMovedMs) >= 15000ULL && (now - rxWdKickMs) >= 30000ULL) {
-                rxWdMovedMs = now;
-                rxWdKickMs = now;
-                iceland_power_log("iceland-wifi: rx stall 15s (rx=%u msi=%u) -> disconnect\n",
-                                  nw_wifi_stats.frames, static_cast<unsigned>(gMsiCount));
-                nw_wifi_disconnect();
+            // Quiet links can be healthy. Demand repeated outgoing traffic and
+            // a failed repoll before asking the existing connection manager to rejoin.
+            struct nw_tx_queue_stats tx{};
+            nwk_nw_wifi_tx_queue_stats_get(&tx);
+            const auto action = watch.check(pBootNs()/1000000ULL, st.state == NW_STA_UP,
+                cs.active_session, nw_wifi_stats.scans, nw_wifi_stats.frames, uint32_t(tx.enqueued));
+            if (action != IcelandRxWatch::None &&
+                generation == __atomic_load_n(&gResumeGeneration, __ATOMIC_ACQUIRE)) {
+                if (action == IcelandRxWatch::Repoll) {
+                    if (gMsiAttached) nw_wifi_irq_pending(0xffffu);
+                } else {
+                    nw_wifi_status check{};
+                    nw_wifi_status_get(&check);
+                    if (check.state == NW_STA_UP && !memcmp(check.bssid, st.bssid, sizeof(st.bssid)) &&
+                        nw_wifi_stats.frames == watch.rx && nw_wifi_stats.scans == watch.scans)
+                        nw_wifi_disconnect();
+                }
+                iceland_power_log("iceland-wifi: tx/rx watch action=%u msi=%u\n",
+                                  unsigned(action), unsigned(gMsiCount));
                 sheng_wifi_wake();
             }
-            rxWdPassMs = now;
         }
 
         if (!busy) {
@@ -593,10 +623,16 @@ extern "C" void sheng_wifi_wake(void) {
 
 extern "C" void iceland_wifi_runtime_wake(void) {
     if (__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE)) return;
+    __atomic_add_fetch(&gResumeGeneration, 1u, __ATOMIC_RELEASE);
     uint32_t st = 0u, ee = 99u, mhistat = 0u;
     if (gHw.dmCore.va && gMsiAttached) {
         st = rd32(gHw.dmCore.va, kMsiStatus0);
         if (st) wr32(gHw.dmCore.va, kMsiStatus0, st);
+        const uint32_t lo = uint32_t(gArena.iova), hi = uint32_t(gArena.iova >> 32);
+        if (rd32(gHw.dmCore.va, kMsiAddrLo) != lo || rd32(gHw.dmCore.va, kMsiAddrHi) != hi) {
+            wr32(gHw.dmCore.va, kMsiAddrLo, lo);
+            wr32(gHw.dmCore.va, kMsiAddrHi, hi);
+        }
         wr32(gHw.dmCore.va, kMsiMask0, 0u);
         wr32(gHw.dmCore.va, kMsiEnable0, 0xffffffffu);
         __atomic_fetch_or(&gMsiPending, st | 0xffffu, __ATOMIC_RELEASE);

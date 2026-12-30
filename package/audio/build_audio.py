@@ -15,6 +15,7 @@ def build_audio_objects(
     make_late,
     require,
     run,
+    sensors=False,
 ):
     audio_dir = pkg / 'audio'
     audio_out = out / 'audio'
@@ -66,7 +67,7 @@ def build_audio_objects(
             cmd.append(val)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare',
-            '-Wno-unused-but-set-global', *inc_flags]
+            '-Wno-unknown-warning-option', *inc_flags]
     run(cmd, cwd=bsd_rec['directory'])
     objs.append(fw_o)
 
@@ -75,7 +76,8 @@ def build_audio_objects(
     audio_o = audio_out / 'IcelandAudioProbe.o'
     svc_o = audio_out / 'ShengAudioService.o'
     svc_late = audio_out / 'ShengAudioService.late.o'
-    compile_cpp(audio_dir / 'IcelandAdspProbe.cpp', adsp_o, inc_flags)
+    adsp_flags = (*inc_flags, '-DICELAND_SSC=1') if sensors else inc_flags
+    compile_cpp(audio_dir / 'IcelandAdspProbe.cpp', adsp_o, adsp_flags)
     compile_cpp(audio_dir / 'IcelandMicHw.cpp', mic_o, inc_flags)
     compile_cpp(audio_dir / 'IcelandAudioProbe.cpp', audio_o, inc_flags)
     compile_cpp(sheng_pkg / 'ShengAudioService.cpp', svc_o, inc_flags)

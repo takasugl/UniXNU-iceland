@@ -117,10 +117,16 @@ def build_touch_objects(
     old = ('0x09,0xea,0x15,0x00,0x25,0x01,\n'
            '    0x75,0x01,0x95,0x04,0x81,0x02,\n'
            '    0x75,0x04,0x95,0x01,0x81,0x03,0xc0')
-    if src.count(old) != 1:
+    start = src.index("static const unsigned char descriptor[]={")
+    end = src.index("\n};", start) + len("\n};")
+    primary = src[start:end]
+    # Newer Sheng sources repeat this report for the physical power keys.
+    # Extend only the primary keyboard descriptor used by the combined device.
+    if primary.count(old) != 1:
         raise ValueError("unexpected keyboard consumer descriptor")
-    src = src.replace(old, '0x09,0xea,0x09,0xe2,0x09,0xcd,0x09,0xb5,0x09,0xb6,'
-                      '0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,0xc0')
+    primary = primary.replace(old, '0x09,0xea,0x09,0xe2,0x09,0xcd,0x09,0xb5,0x09,0xb6,'
+                              '0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,0xc0')
+    src = src[:start] + primary + src[end:]
     index = src.index("\n};", src.index("static const unsigned char descriptor[]={"))
     generated = touch_out / "NativeHidInput.cpp"
     generated.write_text(src[:index] + ',\n#include "PogoMouse.inc"' + src[index:])

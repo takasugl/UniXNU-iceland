@@ -72,6 +72,7 @@ void iceland_backlight_clamshell_dark(bool dark) __attribute__((weak_import));
 void iceland_audio_sleep(void) __attribute__((weak_import));
 void iceland_touch_sleep(bool asleep) __attribute__((weak_import));
 void iceland_wifi_net_sleep(bool asleep) __attribute__((weak_import));
+void iceland_ssc_sleep(bool asleep) __attribute__((weak_import));
 void iceland_supervooc_sleep(bool entering) __attribute__((weak_import));
 void iceland_cpufreq_sleep(bool entering) __attribute__((weak_import));
 bool iceland_supervooc_want_standby_charge(void) __attribute__((weak_import));
@@ -266,6 +267,8 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (iceland_supervooc_sleep) iceland_supervooc_sleep(true);
         if (iceland_battmgr_prepare_sleep_fastcharge) iceland_battmgr_prepare_sleep_fastcharge();
         if (iceland_touch_sleep) iceland_touch_sleep(true);
+        if (iceland_ssc_sleep) iceland_ssc_sleep(true);
+        if (iceland_wifi_net_sleep) iceland_wifi_net_sleep(true);
         if (iceland_audio_sleep) iceland_audio_sleep();
         if (iceland_cpufreq_sleep) iceland_cpufreq_sleep(true);
         break;
@@ -303,6 +306,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
             root->requestUserActive(root,"iceland power key");
         }
         if (iceland_wifi_net_sleep) iceland_wifi_net_sleep(false);
+        if (iceland_ssc_sleep) iceland_ssc_sleep(false);
         if (iceland_backlight_sleep) iceland_backlight_sleep(false);
         if (iceland_touch_sleep) iceland_touch_sleep(false);
         if (iceland_supervooc_sleep) iceland_supervooc_sleep(false);
