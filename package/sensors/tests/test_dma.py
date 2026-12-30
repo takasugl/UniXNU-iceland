@@ -75,6 +75,15 @@ int main() {
         self.assertNotRegex(source, re.compile(r"\bmemset\s*\(\s*dma\s*,"))
         self.assertNotRegex(source, re.compile(r"\bmemcpy\s*\(\s*dma\s*,"))
 
+        rpc = (PACKAGE / "IcelandRpc.h").read_text()
+        self.assertRegex(rpc, re.compile(
+            r"\biceland_sensor_dma_copy\s*\(\s*args\s*,\s*dma\s*\+"))
+        self.assertRegex(rpc, re.compile(
+            r"\biceland_sensor_dma_copy\s*\(\s*shadow\s*\+\s*FLIS_IN_OFF"
+            r"\s*,\s*dma\s*\+\s*FLIS_IN_OFF"))
+        self.assertNotRegex(rpc, re.compile(
+            r"\b(?:memcpy|memmove)\s*\([^;]{0,120}\bdma\b", re.S))
+
 
 if __name__ == "__main__":
     unittest.main()

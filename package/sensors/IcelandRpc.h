@@ -76,13 +76,15 @@ struct IcelandRpc {
         if (stage == Register) return build(Init);
         if (stage == Init) return build(Next);
         uint8_t args[16];
-        memcpy(args, dma + listener.out0_off, sizeof args);
+        IcelandSensorDma::iceland_sensor_dma_copy(
+            args, dma + listener.out0_off, sizeof args);
         const uint32_t context = qcom_flis_r32(args);
         const uint32_t n = qcom_flis_r32(args + 12);
         int32_t response = FLIS_AEE_EBADPARM;
         uint32_t used = 0;
         if (n <= FLIS_IN_CAP) {
-            memcpy(shadow + FLIS_IN_OFF, dma + FLIS_IN_OFF, n);
+            IcelandSensorDma::iceland_sensor_dma_copy(
+                shadow + FLIS_IN_OFF, dma + FLIS_IN_OFF, n);
             response = qcom_flis_dispatch(&listener, shadow, qcom_flis_r32(args + 4),
                                           qcom_flis_r32(args + 8), n, &used);
         }

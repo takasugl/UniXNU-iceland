@@ -30,7 +30,8 @@ class SensorSession(unittest.TestCase):
                 with self.subTest(variant=variant):
                     subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17",
                                     "-Wall", "-Wextra", "-Werror", *extra, "-I", work,
-                                    "-I", HERE.parent, HERE / "test_session.cpp", "-o", exe],
+                                    "-I", HERE.parent, HERE / "test_session.cpp",
+                                    HERE.parent / "IcelandSensorDma.cpp", "-o", exe],
                                    check=True)
                     subprocess.run([exe], check=True, timeout=30)
 
