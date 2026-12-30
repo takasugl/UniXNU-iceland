@@ -16,6 +16,8 @@ constexpr uint16_t masks[] = {0x80, 0x20};
 // The out-of-line helper uses ordinary volatile stores so this translation
 // unit keeps the same code layout as the previously audited driver.
 extern "C" void iceland_sensor_dma_zero(uint8_t *dst, uint32_t bytes);
+extern "C" void iceland_sensor_dma_copy(uint8_t *dst, const uint8_t *src,
+                                       uint32_t bytes);
 
 // Only extend an already prepared audio bank. Do not change global or bank
 // controls. Require a match for all four audio streams before adding sensors.

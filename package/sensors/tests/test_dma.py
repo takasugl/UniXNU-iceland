@@ -33,6 +33,26 @@ int main() {
         for (unsigned i = 16 + off + 1024; i < sizeof(storage); ++i)
             if (storage[i] != 0xa5) return 3;
     }
+    alignas(64) uint8_t source[1152];
+    for (unsigned i = 0; i < sizeof(source); ++i)
+        source[i] = uint8_t(i * 37u + 11u);
+    const unsigned dst_offsets[] = {0, 1, 3, 7, 8, 63};
+    const unsigned lengths[] = {1, 2, 7, 8, 9, 31, 32, 33, 63, 64, 65,
+                                87, 96, 97, 1024};
+    for (unsigned off : dst_offsets) {
+        for (unsigned len : lengths) {
+            std::memset(storage, 0xa5, sizeof(storage));
+            uint8_t *p = storage + 16 + off;
+            const uint8_t *s = source + 11 + (off & 7);
+            IcelandSensorDma::iceland_sensor_dma_copy(p, s, len);
+            for (unsigned i = 0; i < 16 + off; ++i)
+                if (storage[i] != 0xa5) return 4;
+            for (unsigned i = 0; i < len; ++i)
+                if (p[i] != s[i]) return 5;
+            for (unsigned i = 16 + off + len; i < sizeof(storage); ++i)
+                if (storage[i] != 0xa5) return 6;
+        }
+    }
     return 0;
 }
 '''
@@ -50,7 +70,10 @@ int main() {
         source = (PACKAGE / "IcelandSsc.cpp").read_text()
         self.assertRegex(source, re.compile(
             r"\biceland_sensor_dma_zero\s*\(\s*dma\s*,\s*size\s*\)"))
+        self.assertRegex(source, re.compile(
+            r"\biceland_sensor_dma_copy\s*\(\s*dma\s*\+"))
         self.assertNotRegex(source, re.compile(r"\bmemset\s*\(\s*dma\s*,"))
+        self.assertNotRegex(source, re.compile(r"\bmemcpy\s*\(\s*dma\s*,"))
 
 
 if __name__ == "__main__":

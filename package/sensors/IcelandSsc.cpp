@@ -149,9 +149,12 @@ void run(uint32_t epoch) {
     while (more && epoch == __atomic_load_n(&generation, __ATOMIC_ACQUIRE)) {
         const bool listen = session.stage == IcelandRpc::Next;
         const uint32_t off = session.stage == IcelandRpc::Release ? IcelandRpc::releaseOff : 0u;
-        memcpy(dma + off, session.shadow + off, QCOM_FASTRPC_PAGE_SIZE);
+        IcelandSensorDma::iceland_sensor_dma_copy(
+            dma + off, session.shadow + off, QCOM_FASTRPC_PAGE_SIZE);
         if (session.payload)
-            memcpy(dma + FLIS_PREV_OFF, session.shadow + FLIS_PREV_OFF, session.payload);
+            IcelandSensorDma::iceland_sensor_dma_copy(
+                dma + FLIS_PREV_OFF, session.shadow + FLIS_PREV_OFF,
+                session.payload);
         __asm__ volatile("dsb sy" ::: "memory");
         const uint64_t id = session.msg.ctx;
         __atomic_store_n(&received, 0ULL, __ATOMIC_RELEASE);
