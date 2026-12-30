@@ -159,6 +159,7 @@ data_seed_tool = "scripts/make-macos-data-seed.py"
 data_gib = 128
 skip_setup = true
 boot_shims = true
+firmware_tools = ["scripts/stage-video-firmware.py"]
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 
 [package]

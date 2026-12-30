@@ -20,6 +20,9 @@
 # Touch controller (Novatek NT36536 cascade SPI):
 # vendor/firmware/FW_NT36536_HUAXING.img
 
+# Video (SM8850P Iris VPU 4.0, staged locally into the boot addon):
+# vendor/firmware/vpu40_2v.mbn
+
 # Wi-Fi (Qualcomm WCN7860 / Peach PCIe0, 17cb:110e):
 # vendor/firmware_mnt/image/amss20.bin
 # vendor/firmware_mnt/image/m3.bin

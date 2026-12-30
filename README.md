@@ -100,6 +100,7 @@
 2. **本地闭源固件**（请按 [proprietary-files.txt](proprietary-files.txt) 从你自己的设备提取，严禁放入 Git 仓库）：
    - `ICELAND_GPU_FW_DIR`（默认 `<workspace>/inputs/gpu-fw`）：`gen80200_{gmu.bin,sqe.fw,aqe.fw,zap.mbn}`
    - `<workspace>/inputs/touch-fw/FW_NT36536_HUAXING.img`
+   - `ICELAND_VIDEO_FW_DIR`（默认 `<workspace>/inputs/video-fw`）：`vpu40_2v.mbn`；构建时只从本机原厂分区提取的固件会打入启动 addon
    - 可选环境变量覆盖：`ICELAND_MACOS_SDK`、`ICELAND_ATH12K_OBJS_DIR`、`UNIXNU_OUT`
 3. **配置与校验**：
    ```sh
@@ -211,6 +212,7 @@ See [porting.toml](porting.toml) for structured hardware inputs, findings, and C
 2. **Local proprietary firmware** (extracted from your own device per [proprietary-files.txt](proprietary-files.txt), kept strictly outside Git):
    - `ICELAND_GPU_FW_DIR` (defaults to `<workspace>/inputs/gpu-fw`): `gen80200_{gmu.bin,sqe.fw,aqe.fw,zap.mbn}`
    - `<workspace>/inputs/touch-fw/FW_NT36536_HUAXING.img`
+   - `ICELAND_VIDEO_FW_DIR` (defaults to `<workspace>/inputs/video-fw`): `vpu40_2v.mbn`; the locally extracted stock firmware is packed into the boot addon
    - Optional environment overrides: `ICELAND_MACOS_SDK`, `ICELAND_ATH12K_OBJS_DIR`, `UNIXNU_OUT`
 3. **Configure & validate**:
    ```sh
