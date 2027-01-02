@@ -22,6 +22,12 @@ OPD2513 开启 `ICELAND_VM16K` 后，XNU 使用 16 KiB 逻辑页，CPU 翻译粒
 
 已有旧版适配的工作区可在根目录执行 `git apply --check /path/to/gpu.patch` 和 `git apply /path/to/gpu.patch`。完整运行新版 `prepare.py` 后无需重复应用。持久日志中的 `[gpu-init]` 记录页大小、初始化阶段和 Metal 注册结果。
 
+## 可选的 Metal 库读取检查
+
+在已完成适配的工作区根目录执行 `git apply --check /path/to/metallib-probe.patch`，再执行 `git apply /path/to/metallib-probe.patch` 并重建内核。该补丁独立于 `prepare.py`，仅用于定位 WindowServer 启动失败。
+
+GPU 监测线程在第 4 和第 7 次采样时分别只读打开 QuartzCore 的 `default.metallib`，请求文件属性和前 4 字节。持久日志中的 `[gpu-lib]` 给出大小、标志、错误码、未读字节数和文件头类别。探测使用内核上下文，读取成功也需要另行确认 WindowServer 的实际加载结果。测试结束可用 `git apply -R /path/to/metallib-probe.patch` 撤销。
+
 ## 验证
 
 在工作区根目录执行以下检查。实机另行验证触屏、环境光变化、休眠唤醒和 Wi-Fi。

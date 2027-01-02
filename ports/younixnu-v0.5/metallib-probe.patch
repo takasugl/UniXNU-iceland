@@ -1,0 +1,112 @@
+diff --git a/external/drivers/Adreno840/IcelandGpuPower.cpp b/external/drivers/Adreno840/IcelandGpuPower.cpp
+--- a/external/drivers/Adreno840/IcelandGpuPower.cpp
++++ b/external/drivers/Adreno840/IcelandGpuPower.cpp
+@@ -30,6 +30,7 @@
+
+ extern "C" {
+ void opd2513_log_putc(char c);
++void iceland_probe_metal_library(unsigned seconds);
+ void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+ #include "IcelandGpuBoard.h"
+ #include "IcelandGmu.h"
+@@ -1675,6 +1676,7 @@
+             uint32_t prevSub = 0;
+             for (unsigned tick = 1; tick <= 60; ++tick) {
+                 IOSleep(3000);
++                if (tick == 4 || tick == 7) iceland_probe_metal_library(tick * 3u);
+                 const auto &d = native_adreno_metal_diag;
+                 uint32_t sub = 0, ret = 0;
+                 (void)native_adreno_fences(&sub, &ret);
+diff --git a/external/drivers/Adreno840/IcelandMetalProbe.c b/external/drivers/Adreno840/IcelandMetalProbe.c
+new file mode 100644
+--- /dev/null
++++ b/external/drivers/Adreno840/IcelandMetalProbe.c
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// A bounded read from the system framework, without logging its contents.
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/vnode.h>
++#include <sys/uio.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
++#include <sys/errno.h>
++
++extern void iceland_power_log(const char *, ...) __attribute__((format(printf, 1, 2)));
++void iceland_probe_metal_library(unsigned seconds);
++
++void iceland_probe_metal_library(unsigned seconds)
++{
++    static const char path[] = "/System/Library/Frameworks/QuartzCore.framework/default.metallib";
++    vfs_context_t ctx = vfs_context_kernel();
++    vnode_t vp = NULLVP;
++    unsigned long long size = 0;
++    unsigned flags = 0;
++    char magic[4] = {0};
++    int resid = sizeof(magic);
++    int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++    if (!error) {
++        struct vnode_attr va;
++        VATTR_INIT(&va);
++        VATTR_WANTED(&va, va_data_size);
++        VATTR_WANTED(&va, va_flags);
++        error = vnode_getattr(vp, &va, ctx);
++        if (!error && !VATTR_IS_SUPPORTED(&va, va_data_size)) error = ENOTSUP;
++        if (!error) {
++            size = va.va_data_size;
++            if (VATTR_IS_SUPPORTED(&va, va_flags)) flags = va.va_flags;
++            error = vn_rdwr(UIO_READ, vp, magic, sizeof(magic), 0, UIO_SYSSPACE, 0,
++                            vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++        }
++        vnode_close(vp, FREAD, ctx);
++    }
++    const char *format = error || resid ? "unread" :
++        !memcmp(magic, "MTLB", 4) ? "mtlb" :
++        !memcmp(magic, "\xca\xfe\xba\xbe", 4) || !memcmp(magic, "\xca\xfe\xba\xbf", 4) ? "fat" : "other";
++    iceland_power_log("[gpu-lib] t=%us size=%llu flags=0x%x err=%d resid=%d format=%s\n",
++                      seconds, size, flags, error, resid, format);
++}
+diff --git a/external/drivers/Adreno840/build.py b/external/drivers/Adreno840/build.py
+--- a/external/drivers/Adreno840/build.py
++++ b/external/drivers/Adreno840/build.py
+@@ -71,7 +71,7 @@
+         '-I', str(tree / '.cache/xnu-work/osfmk'),
+     )
+
+-    def compile_cpp(src: Path, dst: Path, extra=()):
++    def compile_recipe(src: Path, dst: Path, extra=(), *, rec=rec):
+         cmd, argv, i = [], rec['arguments'], 0
+         while i < len(argv):
+             val = argv[i]
+@@ -126,6 +126,12 @@
+         compile_c(src, dst)
+         objects.append(dst)
+
++    # Vnode APIs require the BSD header set, unlike the GPU register helpers.
++    recipe = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json'
++    probe = objs_dir / 'IcelandMetalProbe.o'
++    compile_recipe(comp / 'IcelandMetalProbe.c', probe, rec=json.loads(recipe.read_text().strip().rstrip(',')))
++    objects.append(probe)
++
+     for src in (
+         stage_cpu(adreno_dir / 'NativeAdrenoCpu.cpp', objs_dir / 'cpu'), adreno_dir / 'NativeAdrenoGmuContext.cpp',
+         adreno_dir / 'NativeAdrenoGmuMemory.cpp', adreno_dir / 'NativeAdrenoMemory.cpp',
+@@ -139,7 +145,7 @@
+     ):
+         dst = objs_dir / (src.stem + '.o')
+         extra = ('-include', str(comp / 'NativeAdrenoGpuContext.h')) if src.name == 'NativeAdrenoPublish.cpp' else ()
+-        compile_cpp(src, dst, extra)
++        compile_recipe(src, dst, extra)
+         objects.append(dst)
+
+     plan_path = tree / 'scripts/data/ioaccelerator-base-abi-26C5035r.json'
+@@ -150,7 +156,7 @@
+     acc_src = adreno_dir / 'NativeAdrenoAccelerator.cpp'
+     acc_obj = objs_dir / 'NativeAdrenoAccelerator.o'
+     acc_late = objs_dir / 'NativeAdrenoAccelerator.late.o'
+-    compile_cpp(acc_src, acc_obj)
++    compile_recipe(acc_src, acc_obj)
+     syms = idb.object_symbols(acc_obj.read_bytes())
+     mangled = '13IOAccelerator'
+     bindings = {
