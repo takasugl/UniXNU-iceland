@@ -1,0 +1,101 @@
+diff --git a/external/drivers/Adreno840/IcelandGpuPower.cpp b/external/drivers/Adreno840/IcelandGpuPower.cpp
+index 61a933c..290b77f 100644
+--- a/external/drivers/Adreno840/IcelandGpuPower.cpp
++++ b/external/drivers/Adreno840/IcelandGpuPower.cpp
+@@ -30,6 +30,7 @@
+
+ extern "C" {
+ void opd2513_log_putc(char c);
++void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+ #include "IcelandGpuBoard.h"
+ #include "IcelandGmu.h"
+ #include "IcelandCmdDb.h"
+@@ -1632,6 +1633,11 @@ void logSummary(const ig_result &r, unsigned have) {
+
+ void gpuThread(void *argument, wait_result_t) {
+     unsigned mode = static_cast<unsigned>(reinterpret_cast<uintptr_t>(argument)), delay = 0;
++    NativeAdrenoCpuState pages = {};
++    const IOReturn pageStatus = NativeAdrenoQueryCpuPages(&pages);
++    iceland_power_log("[gpu-init] mode=%u page=%llu map=%llu tg0=%u tg1=%u status=0x%x\n",
++                      mode, (unsigned long long)pages.kernel_page_bytes, (unsigned long long)pages.kernel_map_page_bytes,
++                      unsigned((pages.tcr >> 14) & 3), unsigned((pages.tcr >> 30) & 3), unsigned(pageStatus));
+     if (PE_parse_boot_argn("iceland-gpu-delay", &delay, sizeof delay) && delay && delay <= 600) IOSleep(delay * 1000);
+     unsigned have = mapWindows(gWindows, IG_WINDOWS);
+     ig_io io = {nullptr, rd, wr, delayUs};
+@@ -1644,12 +1650,18 @@ void gpuThread(void *argument, wait_result_t) {
+         if (mode >= 7) mode7();
+     }
+     if (mode >= 10) run10(mode);
++    iceland_power_log("[gpu-init] clocks=%u gmu_ctx=0x%x maps=%u gmu=%u hfi=%u gx=%d gpu_ctx=0x%x step=%u zap=%d cp=%u irq=0x%x publish=0x%x\n",
++                      unsigned(gM4.clocks.step), unsigned(gM5.ctx_status), gM5.payload_maps,
++                      unsigned(gM5.gmu.status), gM6.step, gM7.ran, unsigned(gM8.ctx_status),
++                      gM8.step, gM9.stage, gM10.step, unsigned(gM10.irq_attach), unsigned(gM10.publish));
+     logSummary(result, have);
+     if (mode == 11) {
+         unsigned metal = 0;
+         if (PE_parse_boot_argn("gpu-metal", &metal, sizeof metal) && metal == 1 && gM10.step >= 8) {
+             auto opdPuts = [](const char *s) { while (*s) opd2513_log_putc(*s++); };
+             publishMetal();
++            iceland_power_log("[gpu-init] metal=%u registered=%u status=0x%x\n",
++                              gMetal.stage, gMetal.registered, unsigned(gMetal.status));
+             // Enable GMU AO GPU busy counter so we can report real GPU utilization % even when DCVS is off.
+             gwr(nullptr, IGM_WIN_GMU, IGM_GMU(IGM_AO_GPU_CX_BUSY_MASK), 0xff000000u);
+             {
+diff --git a/external/drivers/Adreno840/build.py b/external/drivers/Adreno840/build.py
+index 81bf85a..218dced 100644
+--- a/external/drivers/Adreno840/build.py
++++ b/external/drivers/Adreno840/build.py
+@@ -23,6 +23,19 @@ def helper(name, path):
+     return mod
+
+
++def stage_cpu(source, directory):
++    text = source.read_text()
++    original = 'NativeAdrenoCpuGeometryMatches(*out,PAGE_SIZE)'
++    marker = '#include <mach/vm_param.h>'
++    if text.count(original) != 1 or text.count(marker) != 1:
++        raise ValueError('Review the Adreno CPU geometry probe before adapting this revision')
++    text = text.replace(marker, marker + '\n#include "IcelandGpuGeometry.h"')
++    directory.mkdir(parents=True, exist_ok=True)
++    target = directory / source.name
++    target.write_text(text.replace(original, 'IcelandGpuGeometryMatches(*out,PAGE_SIZE)'))
++    return target
++
++
+ def main():
+     ap = argparse.ArgumentParser(description=__doc__)
+     ap.add_argument('--tree', required=True, type=Path)
+@@ -114,7 +127,7 @@ def main():
+         objects.append(dst)
+
+     for src in (
+-        adreno_dir / 'NativeAdrenoCpu.cpp', adreno_dir / 'NativeAdrenoGmuContext.cpp',
++        stage_cpu(adreno_dir / 'NativeAdrenoCpu.cpp', objs_dir / 'cpu'), adreno_dir / 'NativeAdrenoGmuContext.cpp',
+         adreno_dir / 'NativeAdrenoGmuMemory.cpp', adreno_dir / 'NativeAdrenoMemory.cpp',
+         adreno_dir / 'NativeAdrenoPool.cpp', adreno_dir / 'NativeAdrenoSmmuContext.cpp',
+         adreno_dir / 'NativeAdrenoSmmuMemory.cpp', adreno_dir / 'NativeAdrenoVm.cpp',
+diff --git a/external/drivers/Adreno840/IcelandGpuGeometry.h b/external/drivers/Adreno840/IcelandGpuGeometry.h
+new file mode 100644
+index 0000000..424a3aa
+--- /dev/null
++++ b/external/drivers/Adreno840/IcelandGpuGeometry.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "NativeAdrenoMemory.h"
++
++inline bool IcelandGpuGeometryMatches(const NativeAdrenoCpuState &state, size_t logicalBytes)
++{
++#if ICELAND_VM16K
++    static_assert(ARM_PGSHIFT == 12, "Iceland VM16K requires 4 KiB hardware translation");
++    constexpr uint64_t granule = UINT64_C(1) << ARM_PGSHIFT;
++    const unsigned tg0 = (state.tcr >> 14) & 3u;
++    const unsigned tg1 = (state.tcr >> 30) & 3u;
++    return logicalBytes == 16384 && state.kernel_page_bytes == logicalBytes &&
++           state.kernel_map_page_bytes == logicalBytes && tg0 == 0 && tg1 == 2 &&
++           (state.sctlr & 1) && (state.ttbr1 & UINT64_C(0x0000fffffffff000)) &&
++           !(state.ttbr1 & (granule - 1) & ~UINT64_C(1));
++#else
++    return NativeAdrenoCpuGeometryMatches(state, logicalBytes);
++#endif
++}

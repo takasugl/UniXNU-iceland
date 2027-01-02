@@ -16,6 +16,12 @@
 
 设置 `ICELAND_SHENG_PACKAGE_DIR` 指向 UniXNU-sheng 提交 `d08f67e108e3a123ad42b42c308fbc417da20951` 的 package 目录。设置 `ICELAND_SENSOR_REGISTRY` 指向仓库之外已准备好的本机光感数据。设置 `ICELAND_ATH12K_MODULE_DIR` 指向已准备的 Ath12kWifi 源码目录。在 macOS 上使用 Xcode 时可设置 `CCC_OVERRIDE_OPTIONS="# +-Wno-unknown-warning-option"`。在 v0.5 工作区使用 `lunch uni_iceland-macos27-reference` 和 `m -j12 kernel`。
 
+## GPU 页大小
+
+OPD2513 开启 `ICELAND_VM16K` 后，XNU 使用 16 KiB 逻辑页，CPU 翻译粒度为 4 KiB。Adreno840 构建时在输出目录内适配 Adreno740 的 CPU 探测代码，保留原始依赖。检查覆盖内核页大小、硬件粒度、MMU 状态与页表对齐。未启用 VM16K 的构建沿用通用检查。
+
+已有旧版适配的工作区可在根目录执行 `git apply --check /path/to/gpu.patch` 和 `git apply /path/to/gpu.patch`。完整运行新版 `prepare.py` 后无需重复应用。持久日志中的 `[gpu-init]` 记录页大小、初始化阶段和 Metal 注册结果。
+
 ## 验证
 
 在工作区根目录执行以下检查。实机另行验证触屏、环境光变化、休眠唤醒和 Wi-Fi。
@@ -25,6 +31,7 @@ export ICELAND_SHENG_PACKAGE="$ICELAND_SHENG_PACKAGE_DIR"
 python3 -m unittest discover -s external/drivers/IcelandAudio/sensors/tests
 python3 -m unittest discover -s external/drivers/IcelandPower/tests
 python3 /path/to/ports/younixnu-v0.5/test_touch.py
+python3 /path/to/ports/younixnu-v0.5/test_gpu.py
 ```
 
 本机启动配置使用 `offline-hid-input=1 touch-hid=1 touch=4 pogo-kbd=4 adsp=3 audio=3 backlight=1 iceland-ufs-mq=0`。光感和 Wi-Fi 的 DMA 区域必须保留。沿用原 Data 之前应核对本机分区范围和卷标识。

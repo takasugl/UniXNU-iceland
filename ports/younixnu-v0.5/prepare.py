@@ -91,8 +91,9 @@ def prepare(workspace):
     test.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(PACKAGE / 'power/tests' / test.name, test)
     shutil.copyfile(PACKAGE / 'power' / curve.name, curve)
-    git('apply', '--check', PORT / 'board.patch')
-    git('apply', PORT / 'board.patch')
+    patches = [PORT / 'board.patch', PORT / 'gpu.patch']
+    git('apply', '--check', *patches)
+    git('apply', *patches)
     series = tomllib.loads((kernel / 'series.toml').read_text())
     pins = {entry['file']: entry['sha256'] for entry in series['patch']}
     for name, text in HOOKS.items():
