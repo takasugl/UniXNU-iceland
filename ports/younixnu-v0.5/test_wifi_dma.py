@@ -14,26 +14,31 @@ PREAMBLE = r"""
 #include <vector>
 using IOLock = int;
 struct Region { uintptr_t va = 0; };
+using vm_offset_t = uint64_t;
+using vm_size_t = size_t;
 static int lock;
 static IOLock *IOLockAlloc() { return &lock; }
 static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
 static void iceland_power_log(const char *, ...) {}
-constexpr int kIOMapWriteCombineCache = 1;
 constexpr size_t chunk = 4u << 20;
-static unsigned maps;
+static unsigned maps, fail_at = 32;
 static std::vector<unsigned char> storage(32 * (chunk + 4096), 0xa5);
-static bool mapRegion(uint64_t pa, size_t n, Region &r, int cache) {
-    assert(n == chunk && cache == kIOMapWriteCombineCache);
+static vm_offset_t ml_io_map_wcomb(vm_offset_t pa, vm_size_t n) {
+    assert(n == chunk);
     assert(maps < 32 && pa == 0xb0000000ULL + chunk * maps);
-    r.va = reinterpret_cast<uintptr_t>(storage.data() + (chunk + 4096) * maps++);
-    return true;
+    if (maps == fail_at) return 0;
+    return reinterpret_cast<vm_offset_t>(storage.data() + (chunk + 4096) * maps++);
 }
 """
 
 CHECK = r"""
 } // namespace
 int main() {
+    fail_at = 18;
+    assert(!wifiArenaInit() && maps == 18);
+    fail_at = 32;
+    maps = 0;
     assert(wifiArenaInit() && maps == 32);
     assert(!wifiArenaAlloc(0, nullptr) && !wifiArenaAlloc(chunk+1, nullptr));
     assert(!wifiArenaAlloc(SIZE_MAX, nullptr));

@@ -22,6 +22,10 @@ OPD2513 开启 `ICELAND_VM16K` 后，XNU 使用 16 KiB 逻辑页，CPU 翻译粒
 
 已有旧版适配的工作区可在根目录执行 `git apply --check /path/to/gpu.patch` 和 `git apply /path/to/gpu.patch`。完整运行新版 `prepare.py` 后无需重复应用。持久日志中的 `[gpu-init]` 记录页大小、初始化阶段和 Metal 注册结果。
 
+## Wi-Fi DMA 映射
+
+在已完成适配的工作区根目录执行 `git apply --check /path/to/wifi-dma.patch` 和 `git apply /path/to/wifi-dma.patch`，再重建内核。补丁保留 128 MiB 物理范围和总线地址，把 CPU 访问窗口限制为 4 MiB，并通过内核的 `kmem_io` 写合并映射避免耗尽 IOKit 的数据共享虚拟地址区。物理页仍使用原有的 `iceland-wifi-dma-normal-nc.patch`。可从工作区执行 `python3 /path/to/test_wifi_dma.py` 检查窗口边界、不连续地址和到达映射上限时的失败处理。
+
 ## 可选的 Metal 库读取检查
 
 在已完成适配的工作区根目录执行 `git apply --check /path/to/metallib-probe.patch`，再执行 `git apply /path/to/metallib-probe.patch` 并重建内核。该补丁独立于 `prepare.py`，仅用于定位 WindowServer 启动失败。

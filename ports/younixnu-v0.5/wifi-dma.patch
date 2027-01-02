@@ -4,7 +4,7 @@
  constexpr uint64_t kAppsSmmuSz   = 0x00100000ULL;
  constexpr uint64_t kWifiDmaPa    = 0xb0000000ULL; // board.toml owned_memory_outside_reserved (128 MiB <4 GB)
  constexpr uint32_t kWifiDmaSz    = 128u * 1024u * 1024u;
-+constexpr uint32_t kArenaChunkShift = 22u; // 4 MiB mappings keep IOMemoryDescriptor metadata bounded
++constexpr uint32_t kArenaChunkShift = 22u; // bounded windows limit per-allocation mappings
 +constexpr uint32_t kArenaChunkSz    = 1u << kArenaChunkShift;
 +constexpr unsigned kArenaChunks     = kWifiDmaSz / kArenaChunkSz;
  constexpr uint16_t kPcie0SidBase = 0x1400u;
@@ -19,7 +19,7 @@
      uint64_t iova = 0;
      size_t bytes = 0;
      struct Block { uint32_t off, size; bool used; } *blocks = nullptr;
-@@ -24,31 +26,65 @@
+@@ -24,31 +26,68 @@
      size_t used = 0, peak = 0;
      unsigned failures = 0;
  } gArena;
@@ -48,16 +48,19 @@
 -    // (supported by patches/xnu-12377/iceland-wifi-dma-normal-nc.patch): allows dc zva / unaligned 64/128-bit MHI
 -    // stores while eliminating CPU write-back cache incoherence against WCN7860 DMA over Apps SMMU bypass bank.
 -    if (!mapRegion(kWifiDmaPa, kWifiDmaSz, gArena.win, kIOMapWriteCombineCache)) return false;
-+    // Map the 128 MiB arena in 4 MiB windows. A single 128 MiB IODeviceMemory map
-+    // failed on OPD2513 with VM16K. Keep allocations inside their mappings.
-+    // Each window remains ARM64 Normal-NC via iceland-wifi-dma-normal-nc.patch.
++    // IOKit puts kernel IOMemoryDescriptor mappings in the bounded data-shared
++    // range. OPD2513 exhausts that range partway through this arena. The kernel
++    // I/O mapping allocator uses the dedicated kmem_io range and applies the
++    // same WIMG write-combining attribute (Normal-NC on this kernel).
 +    for (unsigned i = 0; i < kArenaChunks; ++i) {
 +        const uint64_t pa = kWifiDmaPa + static_cast<uint64_t>(i) * kArenaChunkSz;
-+        if (!mapRegion(pa, kArenaChunkSz, gArena.win[i], kIOMapWriteCombineCache)) {
-+            iceland_power_log("iceland-wifi: DMA arena map chunk %u/%u failed pa=0x%llx size=0x%x\n",
++        const vm_offset_t va = ml_io_map_wcomb((vm_offset_t)pa, (vm_size_t)kArenaChunkSz);
++        if (!va) {
++            iceland_power_log("iceland-wifi: DMA arena kmem_io map chunk %u/%u failed pa=0x%llx size=0x%x\n",
 +                              i, kArenaChunks, (unsigned long long)pa, kArenaChunkSz);
 +            return false;
 +        }
++        gArena.win[i].va = static_cast<uintptr_t>(va);
 +    }
      gArena.lock = IOLockAlloc();
 -    gArena.blocks = static_cast<WifiDmaArena::Block *>(IOMalloc(kArenaBlocks * sizeof(WifiDmaArena::Block)));
@@ -96,7 +99,7 @@
      // Match Linux dma_alloc_coherent:
      // always page-align (4096 B minimum) so DP SPT pages and rings never share a 4 KiB page.
      n = (n + 4095u) & ~static_cast<size_t>(4095u);
-@@ -64,6 +100,12 @@
+@@ -64,6 +103,12 @@
          const bool tail = b.size > pad + n;
          const unsigned extra = (pad ? 1u : 0u) + (tail ? 1u : 0u);
          if (gArena.count + extra > kArenaBlocks) continue;
@@ -109,7 +112,7 @@
          const WifiDmaArena::Block whole = b;
          memmove(&gArena.blocks[i + extra], &gArena.blocks[i], (gArena.count - i) * sizeof(WifiDmaArena::Block));
          gArena.count += extra;
-@@ -71,7 +113,6 @@
+@@ -71,7 +116,6 @@
          if (pad) { gArena.blocks[at] = { whole.off, pad, false }; ++at; }
          gArena.blocks[at] = { start, static_cast<uint32_t>(n), true };
          if (tail) gArena.blocks[at + 1u] = { start + static_cast<uint32_t>(n), whole.size - pad - static_cast<uint32_t>(n), false };
@@ -117,7 +120,7 @@
          gArena.used += n;
          if (gArena.used > gArena.peak) gArena.peak = gArena.used;
          if (gArena.lock) IOLockUnlock(gArena.lock);
-@@ -88,20 +129,26 @@
+@@ -88,20 +132,26 @@
      return nullptr;
  }
 
@@ -148,7 +151,7 @@
              gArena.blocks[i - 1u].size += gArena.blocks[i].size;
              memmove(&gArena.blocks[i], &gArena.blocks[i + 1u], (gArena.count - i - 1u) * sizeof(WifiDmaArena::Block));
              --gArena.count;
-@@ -111,9 +158,11 @@
+@@ -111,9 +161,11 @@
      if (gArena.lock) IOLockUnlock(gArena.lock);
  }
 
@@ -163,3 +166,11 @@
  }
 
  void wifiArenaSync(uint64_t bus, size_t n, int) {
+--- a/external/drivers/IcelandWifi/IcelandWifiRuntime.cpp
++++ b/external/drivers/IcelandWifi/IcelandWifiRuntime.cpp
+@@ -30,4 +30,5 @@
+ extern "C" {
++vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ int iceland_wcn_power_get(unsigned radio) __attribute__((weak_import));
+ int iceland_pcie0_phy_power_get(void) __attribute__((weak_import));
+ int iceland_wcn_bt_reset(bool high) __attribute__((weak_import));
