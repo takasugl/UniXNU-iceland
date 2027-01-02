@@ -1,0 +1,435 @@
+diff --git a/device/oneplus/iceland/patches/xnu-12377/series.toml b/device/oneplus/iceland/patches/xnu-12377/series.toml
+index 4cc2729..ce4ace1 100644
+--- a/device/oneplus/iceland/patches/xnu-12377/series.toml
++++ b/device/oneplus/iceland/patches/xnu-12377/series.toml
+@@ -156,3 +156,19 @@ reason = "SM8850P UFS 4.1 Multi-Queue, IRQ, coherence probe, and gear probe help
+ owner = "zhangxucheng018"
+ review_when = "Re-evaluate on UCK upgrade or when equivalent upstream/SoC support lands"
+ origin = "legacy-xnu-work:pexpert/arm/pe_kprintf.c"
++
++[[patch]]
++file = "iceland-gpu-scheduler-hook.patch"
++sha256 = "cd40585bb07291ab520461ecd046b21d0d499d1b38ec0784c5086ad2ec83c8ae"
++reason = "Route GPU submit notifications to the P cluster when affinity permits."
++owner = "OPD2513"
++review_when = "Recheck on kernel upgrade"
++origin = "OPD2513:patches/xnu-12377/iceland-gpu-scheduler-hook.patch"
++
++[[patch]]
++file = "iceland-freezer-early-bootarg.patch"
++sha256 = "089364181059168e8897602373eecc41c00e125d41e7f6f7815d03352b9db736"
++reason = "Read the freezer accounting option before sizing compressor metadata."
++owner = "OPD2513"
++review_when = "Recheck on kernel upgrade"
++origin = "OPD2513:patches/xnu-12377/iceland-freezer-early-bootarg.patch"
+diff --git a/device/oneplus/iceland/products.toml b/device/oneplus/iceland/products.toml
+index 55a371c..54d48ea 100644
+--- a/device/oneplus/iceland/products.toml
++++ b/device/oneplus/iceland/products.toml
+@@ -78,7 +78,7 @@ adt_config = "adt/macos27.toml"
+ normalizations = ["/device-tree/chosen/random-seed"]
+
+ [product.releases.macos27.prelink]
+-tool = "kits/XnuPrelink/emit_prelink.py"
++tool = "kits/XnuPrelinkOPD/emit_prelink.py"
+ kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+ slide = "0"
+ early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe0009840dd4"
+diff --git a/external/drivers/IcelandAudio/IcelandAdspProbe.cpp b/external/drivers/IcelandAudio/IcelandAdspProbe.cpp
+index 8220060..c739c87 100755
+--- a/external/drivers/IcelandAudio/IcelandAdspProbe.cpp
++++ b/external/drivers/IcelandAudio/IcelandAdspProbe.cpp
+@@ -15,8 +15,6 @@
+ #include <pexpert/pexpert.h>
+ #include <string.h>
+
+-#include "IcelandSscDiscovery.h"
+-
+ extern "C" {
+ #include "QcomGlink.h"
+ #include "QcomMdt.h"
+@@ -26,6 +24,10 @@ extern "C" {
+ #include "QcomSmem.h"
+ #include "QcomSmp2p.h"
+ #include "ShengAdsp.h"
++#ifdef ICELAND_SSC
++void iceland_ssc_start(void);
++void iceland_ssc_tick(void);
++#endif
+ int sheng_fw_open(const char *path, void **handle, uint64_t *size);
+ int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
+ void sheng_fw_close(void *handle);
+@@ -85,7 +87,6 @@ QcomSmp2p gP2p;
+ int gStopEntry = -1;
+ QcomQmp gQmp;
+ QcomGlink gGlink;
+-IcelandSscDiscovery gSsc = {};
+ bool gGlinkStarted = false;
+ QcomRscLayout gLayout;
+ uint32_t gRscIrqBits = 0;
+@@ -512,6 +513,9 @@ void serviceGlink() {
+         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
+     }
+     qcom_glink_poll(&gGlink);
++#ifdef ICELAND_SSC
++    iceland_ssc_tick();
++#endif
+     pumpSends();
+     uint32_t up = 0;
+     for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
+@@ -969,12 +973,11 @@ extern "C" int iceland_rpmh_arc(const char *name, uint32_t vlvl) {
+
+ extern "C" void iceland_adsp_start(unsigned mode) {
+     IOLog("iceland-adsp: spawning worker mode=%u\n", mode);
++#ifdef ICELAND_SSC
++    if (mode >= 3u) iceland_ssc_start();
++#endif
+     if (!gClientLock) gClientLock = IOLockAlloc();
+     if (!gRpmhLock) gRpmhLock = IOLockAlloc();
+-    if (mode == 3u && gClientLock) {
+-        gSsc.light = true;
+-        gSsc.start();
+-    }
+     thread_t th = nullptr;
+     kern_return_t kr = kernel_thread_start(adspWorker, reinterpret_cast<void *>(static_cast<uintptr_t>(mode)), &th);
+     if (kr == KERN_SUCCESS) thread_deallocate(th);
+diff --git a/external/drivers/IcelandAudio/build.py b/external/drivers/IcelandAudio/build.py
+index 23fb76b..b172ee3 100755
+--- a/external/drivers/IcelandAudio/build.py
++++ b/external/drivers/IcelandAudio/build.py
+@@ -52,6 +52,22 @@ def main():
+         tree=tree, pkg=comp, out=objs_dir, objcopy=objcopy,
+         compile_c=compile_c, compile_cpp=compile_cpp, make_late=make_late, require=require, run=run,
+     )
++    registry = os.environ.get('ICELAND_SENSOR_REGISTRY')
++    sheng = os.environ.get('ICELAND_SHENG_PACKAGE_DIR')
++    require(registry and sheng, 'OPD2513 requires the sensor registry and pinned Sheng package')
++    sensors = helper('build_sensors', comp / 'sensors/build_sensors.py')
++    abi = json.loads((tree / 'drivers/IcelandDisplay/legacy-display-26C5035r.json').read_text())
++    sensor_objs = sensors.build_sensors(
++        comp / 'sensors', Path(sheng), objs_dir / 'sensors', registry,
++        tree / 'build/iceland-touch/objs/touch/include',
++        dict(compile_c=compile_c, compile_cpp=compile_cpp, assemble=assemble,
++             make_late=make_late, objcopy=objcopy, object_symbols=object_symbols,
++             object_vtable=object_vtable, discriminator=discriminator,
++             slide=int(abi['collection_slide'], 16), abi=abi, tree=tree, sdk=sdk,
++             pure_target=int(abi['pure_target'], 16), require=require, run=run),
++    )
++    objs.extend(sensor_objs)
++    print(f'SUCCESS IcelandSensors: {len(sensor_objs)} objects')
+     for _o in objs:
+         move_const(_o)
+
+diff --git a/external/drivers/IcelandAudio/build_audio.py b/external/drivers/IcelandAudio/build_audio.py
+index b5e4174..3100352 100644
+--- a/external/drivers/IcelandAudio/build_audio.py
++++ b/external/drivers/IcelandAudio/build_audio.py
+@@ -27,7 +27,6 @@ def build_audio_objects(
+         (sheng_pkg / 'GeniI2c.c', 'GeniI2c.o'),
+         (sheng_pkg / 'QcomSmem.c', 'QcomSmem.o'),
+         (sheng_pkg / 'QcomGlink.c', 'QcomGlink.o'),
+-        (sheng_pkg / 'QcomQrtr.c', 'QcomQrtr.o'),
+         (sheng_pkg / 'QcomSmp2p.c', 'QcomSmp2p.o'),
+         (sheng_pkg / 'QcomQmp.c', 'QcomQmp.o'),
+         (sheng_pkg / 'QcomRpmh.c', 'QcomRpmh.o'),
+@@ -66,7 +65,7 @@ def build_audio_objects(
+             cmd.append(val)
+         i += 1
+     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare',
+-            '-Wno-unused-but-set-global', *inc_flags]
++            '-Wno-unused-but-set-global', '-Wno-unknown-warning-option', *inc_flags]
+     run(cmd, cwd=bsd_rec['directory'])
+     objs.append(fw_o)
+
+@@ -75,7 +74,7 @@ def build_audio_objects(
+     audio_o = audio_out / 'IcelandAudioProbe.o'
+     svc_o = audio_out / 'ShengAudioService.o'
+     svc_late = audio_out / 'ShengAudioService.late.o'
+-    compile_cpp(audio_dir / 'IcelandAdspProbe.cpp', adsp_o, inc_flags)
++    compile_cpp(audio_dir / 'IcelandAdspProbe.cpp', adsp_o, (*inc_flags, '-DICELAND_SSC=1'))
+     compile_cpp(audio_dir / 'IcelandMicHw.cpp', mic_o, inc_flags)
+     compile_cpp(audio_dir / 'IcelandAudioProbe.cpp', audio_o, inc_flags)
+     compile_cpp(sheng_pkg / 'ShengAudioService.cpp', svc_o, inc_flags)
+diff --git a/external/drivers/IcelandPower/IcelandBacklight.cpp b/external/drivers/IcelandPower/IcelandBacklight.cpp
+index ebdbc95..500ac33 100644
+--- a/external/drivers/IcelandPower/IcelandBacklight.cpp
++++ b/external/drivers/IcelandPower/IcelandBacklight.cpp
+@@ -39,6 +39,8 @@
+ #include <stdint.h>
+ #include <string.h>
+
++#include "IcelandBacklightCurve.h"
++
+ extern "C" {
+ #include "LidClamshell.h"
+ extern kmod_info_t g_kernel_kmod_info;
+@@ -82,11 +84,11 @@ constexpr uint8_t  kRegBlEnable     = 0x01u;
+ constexpr uint8_t  kRegBrtLsb       = 0x04u;
+ constexpr uint8_t  kRegBrtMsb       = 0x05u;
+
+-constexpr uint32_t kMaxLevel        = 3542u; // Stock manual ceiling (12-bit KTZ8869)
++constexpr uint32_t kMaxLevel        = IcelandBacklightCurve::kMaxLevel;
+ constexpr uint32_t kDefaultLevel    = 1417u;
+-constexpr uint32_t kMinNits         = 2u;
+-constexpr uint32_t kMidNits         = 180u;
+-constexpr uint32_t kMaxNits         = 600u;
++constexpr uint32_t kMinNits         = IcelandBacklightCurve::kMinNits;
++constexpr uint32_t kMidNits         = IcelandBacklightCurve::kMidNits;
++constexpr uint32_t kMaxNits         = IcelandBacklightCurve::kMaxNits;
+ constexpr uint32_t kStepMs          = 16u;
+
+ struct I2cBus {
+@@ -417,7 +419,7 @@ class IcelandBacklight : public IOService {
+         OSNumber *nCur = OSNumber::withNumber(val, 32);
+         OSNumber *mMin = OSNumber::withNumber(kMinNits * 1000ULL, 32);
+         OSNumber *mMax = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
+-        OSNumber *mCur = OSNumber::withNumber((uint64_t)val * kMaxNits * 1000ULL / kMaxLevel, 32);
++        OSNumber *mCur = OSNumber::withNumber(IcelandBacklightCurve::levelToMilliNits(val), 32);
+         if (brt && mn && params && nMin && nMax && nCur && mMin && mMax && mCur) {
+             brt->setObject("min", nMin); brt->setObject("max", nMax); brt->setObject("value", nCur);
+             mn->setObject("min", mMin); mn->setObject("max", mMax); mn->setObject("value", mCur);
+@@ -431,9 +433,14 @@ class IcelandBacklight : public IOService {
+     }
+
+     void publishCalibration() {
+-        const int32_t table[3] = { (int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16) };
++        int32_t table[IcelandBacklightCurve::kMarketingSampleCount] = {};
++        for (uint32_t i = 0; i < IcelandBacklightCurve::kMarketingSampleCount; ++i) {
++            const uint64_t milli = IcelandBacklightCurve::marketingSampleMilliNits(i);
++            table[i] = (int32_t)((milli << 16) / 1000u);
++        }
+         if (OSData *d = OSData::withBytes(table, sizeof(table))) { setProperty("backlight-marketing-table", d); d->release(); }
+-        if (OSData *d = OSData::withBytes(&table[2], sizeof(table[2]))) { setProperty("LmaxProduct", d); d->release(); }
++        if (OSData *d = OSData::withBytes(&table[IcelandBacklightCurve::kMarketingSampleCount - 1u],
++                                         sizeof(table[0]))) { setProperty("LmaxProduct", d); d->release(); }
+         if (OSNumber *n = OSNumber::withNumber(kMinNits, 32)) { setProperty("LminProduct", n); n->release(); }
+         if (OSNumber *n = OSNumber::withNumber(kMidNits, 32)) { setProperty("LmidProduct", n); n->release(); }
+         OSDictionary *cal = OSDictionary::withCapacity(6);
+@@ -703,9 +710,9 @@ public:
+             if (fixed <= 0) {
+                 goal = 0;
+             } else {
+-                uint64_t scale = (uint64_t)kMaxNits << 16;
+-                uint64_t sc = ((uint64_t)fixed * kMaxLevel + scale / 2ULL) / scale;
+-                goal = sc < 1 ? 1u : (sc > kMaxLevel ? kMaxLevel : (uint32_t)sc);
++                const uint32_t targetMilli =
++                    (uint32_t)(((uint64_t)(uint32_t)fixed * 1000u + (1u << 15)) >> 16);
++                goal = IcelandBacklightCurve::milliNitsToLevel(targetMilli);
+             }
+         } else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
+             int32_t v = (int32_t)brt->unsigned32BitValue();
+@@ -815,7 +822,7 @@ extern "C" void iceland_backlight_display_power(bool on) {
+ }
+
+ // Single writer in the ADSP worker. No allocation or display writes in the GLINK callback.
+-extern "C" void iceland_als_sample(uint32_t milliLux) {
++extern "C" void iceland_als_cache_sample(uint32_t milliLux) {
+     const uint64_t old = __atomic_load_n(&gAmbient, __ATOMIC_RELAXED);
+     __atomic_store_n(&gAmbient, (((old >> 32) + 1ULL) << 32) | milliLux, __ATOMIC_RELEASE);
+ }
+diff --git a/external/drivers/IcelandPower/IcelandSleep.cpp b/external/drivers/IcelandPower/IcelandSleep.cpp
+index 51612c6..6888986 100644
+--- a/external/drivers/IcelandPower/IcelandSleep.cpp
++++ b/external/drivers/IcelandPower/IcelandSleep.cpp
+@@ -74,6 +74,7 @@ void iceland_audio_sleep(void) __attribute__((weak_import));
+ void iceland_touch_sleep(bool asleep) __attribute__((weak_import));
+ void iceland_wifi_net_sleep(bool asleep) __attribute__((weak_import));
+ void iceland_bt_sleep(bool asleep) __attribute__((weak_import));
++void iceland_ssc_sleep(bool asleep) __attribute__((weak_import));
+ void iceland_supervooc_sleep(bool entering) __attribute__((weak_import));
+ void iceland_gpu_sleep(bool entering) __attribute__((weak_import));
+ void iceland_cpufreq_sleep(bool entering) __attribute__((weak_import));
+@@ -273,6 +274,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void
+         if (iceland_supervooc_sleep) iceland_supervooc_sleep(true);
+         if (iceland_battmgr_prepare_sleep_fastcharge) iceland_battmgr_prepare_sleep_fastcharge();
+         if (iceland_touch_sleep) iceland_touch_sleep(true);
++        if (iceland_ssc_sleep) iceland_ssc_sleep(true);
+         if (iceland_audio_sleep) iceland_audio_sleep();
+         if (iceland_cpufreq_sleep) iceland_cpufreq_sleep(true);
+         break;
+@@ -313,6 +315,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void
+         }
+         if (iceland_wifi_net_sleep) iceland_wifi_net_sleep(false);
+         if (iceland_bt_sleep) iceland_bt_sleep(false);
++        if (iceland_ssc_sleep) iceland_ssc_sleep(false);
+         if (iceland_backlight_sleep) iceland_backlight_sleep(false);
+         if (iceland_touch_sleep) iceland_touch_sleep(false);
+         if (iceland_supervooc_sleep) iceland_supervooc_sleep(false);
+diff --git a/external/drivers/IcelandStorage/IcelandSourceStorage.cpp b/external/drivers/IcelandStorage/IcelandSourceStorage.cpp
+index bb233fd..66c9a41 100644
+--- a/external/drivers/IcelandStorage/IcelandSourceStorage.cpp
++++ b/external/drivers/IcelandStorage/IcelandSourceStorage.cpp
+@@ -636,7 +636,9 @@ bool NativeUfs::start(IOService *provider)
+     /* Step 1+2: Read-only UniPro Gear probe + 16-slot Normal-WB Multi-Queue in dedicated
+      * Low_Kernel_RAM DMA arena (0x82A00000..0x83B00000, strictly excluded from arm_vm_init.c extra_runs!)
+      * + SPI 0x109 IRQ completion + strict 16-slot read-only self-test against verified hdr[4096]. */
+-    {
++    uint32_t mq_enabled = 1;
++    (void)PE_parse_boot_argn("iceland-ufs-mq", &mq_enabled, sizeof(mq_enabled));
++    if (mq_enabled != 0) {
+         char linkInfo[160] = {};
+         iceland_ufs_io_lock();
+         (void)opd_ufs_probe_gear(linkInfo, sizeof(linkInfo));
+@@ -747,6 +749,9 @@ bool NativeUfs::start(IOService *provider)
+               __atomic_load_n(&g_ufs_irq_attached, __ATOMIC_ACQUIRE),
+               static_cast<unsigned long long>(__atomic_load_n(&g_ufs_irq_count, __ATOMIC_RELAXED)),
+               g_mq_coherent);
++    } else {
++        IOLog("IcelandUfs: MQ disabled by iceland-ufs-mq=0, using serialized single-queue path\n");
++        setProperty("IcelandFastDma", "disabled-by-arg");
+     }
+
+     uint32_t version = rd_le32(hdr + 8);
+diff --git a/external/drivers/IcelandTouch/IcelandHidProbe.cpp b/external/drivers/IcelandTouch/IcelandHidProbe.cpp
+index 505667a..f30587d 100644
+--- a/external/drivers/IcelandTouch/IcelandHidProbe.cpp
++++ b/external/drivers/IcelandTouch/IcelandHidProbe.cpp
+@@ -1,9 +1,8 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // OnePlus Pad 3 Pro (OPD2513) IOHIDDevice registration probe (macOS 27.3 26C5035r).
+-// Mirrors upstream UniXNU-sheng/package/HidInputProbe.cpp: attaches to IOHIDResource,
+-// loads IOHIDEventDriver, registers one combined keyboard+digitizer NativeHidInput by default,
+-// and runs digitizerPairGuard so WindowServer/AppleUserHIDEventDriver immediately see
+-// Built-In, DisplayIntegrated, PrimaryUsagePage=0x0d, PrimaryUsage=4, displayUUID, kUSBContainerID.
++// Publishes the Pogo keyboard/pointer and the NT36536 touch digitizer as separate
++// IOHIDDevice services. Keep the touch digitizer separate so WindowServer binds it
++// to the built-in display without the Pogo multi-application descriptor competing.
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -30,10 +29,25 @@ extern "C" IOService *iceland_mtp_allocate(void);
+ extern "C" bool iceland_mtp_active(void);
+ extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
+ extern "C" void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++
+ extern "C" void iceland_input_boost(uint32_t ms) __attribute__((weak_import));
+
+ namespace {
+ IOHIDDevice *keyboardDevice = nullptr;
++IOHIDDevice *screenDevice = nullptr;
++
++static bool startInput(IOService *device, IOService *parent, IOHIDDevice **slot) {
++    if (!device) return false;
++    const bool attached = device->init() && device->attach(parent);
++    if (!attached || !device->start(parent)) {
++        if (attached) device->detach(parent);
++        device->release();
++        return false;
++    }
++    device->registerService();
++    __atomic_store_n(slot, static_cast<IOHIDDevice *>(device), __ATOMIC_RELEASE);
++    return true;
++}
+
+ IOReturn submitPogo(OSObject *owner, void *data, void *, void *, void *) {
+     auto *device = static_cast<IOHIDDevice *>(owner);
+@@ -99,6 +113,7 @@ static void copyProp(IORegistryEntry *src, IORegistryEntry *dst, const char *key
+ }
+
+ static void publishDigitizer(IORegistryEntry *device, IORegistryEntry *driver) {
++    if (device != __atomic_load_n(&screenDevice, __ATOMIC_ACQUIRE)) return;
+     driver->setProperty("Built-In", kOSBooleanTrue);
+     driver->setProperty("DisplayIntegrated", kOSBooleanTrue);
+     driver->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+@@ -238,27 +253,22 @@ void hidWorker(void *, wait_result_t) {
+         return;
+     }
+
+-    // Default (matching upstream UniXNU-sheng): ONE combined NativeHidInput (kbd + 10-finger digitizer)
+-    // so DriverKit AppleUserHIDEventDriver attaches cleanly without two competing digitizer instances.
+-    // Separate touch-only device is opt-in via touch-split=1.
+-    IOService *device = native_hid_input_allocate();
+-    bool started = false;
+-    if (device) {
+-        started = device->init() && device->attach(parent) && device->start(parent);
+-        if (started) {
+-            device->registerService();
+-            __atomic_store_n(&keyboardDevice, static_cast<IOHIDDevice *>(device), __ATOMIC_RELEASE);
++    unsigned split = 1, touchHid = 0;
++    PE_parse_boot_argn("touch-split", &split, sizeof split);
++    PE_parse_boot_argn("touch-hid", &touchHid, sizeof touchHid);
++
++    const bool started = startInput(native_hid_input_allocate(), parent, &keyboardDevice);
++    if (started && split == 0u && touchHid == 1u) {
++        IOService *device = static_cast<IOService *>(keyboardDevice);
++        if (device) {
+             thread_t guard = nullptr;
+             if (kernel_thread_start(digitizerPairGuard, device, &guard) == KERN_SUCCESS) {
+                 thread_deallocate(guard);
+             }
+-        } else {
+-            device->detach(parent);
+-            OSSafeReleaseNULL(device);
+         }
+     }
+-    iceland_power_log("iceland-hid: NativeHidInput(combined) started=%u parent=%s\n",
+-                      started ? 1u : 0u, resource ? "IOHIDResource" : "IOResources");
++    iceland_power_log("iceland-hid: NativeHidInput(pogo) started=%u split=%u parent=%s\n",
++                      started ? 1u : 0u, split, resource ? "IOHIDResource" : "IOResources");
+
+     // The Apple HID bridge on 26C5035r can register successfully but
+     // leave both surface bounds at zero. Do not suppress the wheel path
+@@ -281,14 +291,10 @@ void hidWorker(void *, wait_result_t) {
+     iceland_power_log("iceland-hid: IcelandMtpDevice(MTCompactV7 trackpad) started=%u active=%u\n",
+                       mtpStarted ? 1u : 0u, iceland_mtp_active() ? 1u : 0u);
+
+-    unsigned split = 0, touchHid = 0;
+-    PE_parse_boot_argn("touch-split", &split, sizeof split);
+-    PE_parse_boot_argn("touch-hid", &touchHid, sizeof touchHid);
+     if (started && split == 1u && touchHid == 1u) {
+         IOService *touch = native_hid_touch_allocate();
+-        bool tok = touch && touch->init() && touch->attach(parent) && touch->start(parent);
++        bool tok = startInput(touch, parent, &screenDevice);
+         if (tok) {
+-            touch->registerService();
+             thread_t tguard = nullptr;
+             if (kernel_thread_start(digitizerPairGuard, touch, &tguard) == KERN_SUCCESS) {
+                 thread_deallocate(tguard);
+diff --git a/external/drivers/IcelandTouch/build_touch.py b/external/drivers/IcelandTouch/build_touch.py
+index f03ac32..3809426 100644
+--- a/external/drivers/IcelandTouch/build_touch.py
++++ b/external/drivers/IcelandTouch/build_touch.py
+@@ -14,6 +14,10 @@ def with_pogo_reports(source, require):
+
+     # Keep reports 1 and 3 intact. Use report 2's four padding bits for
+     # mute, play/pause, next and previous. Report 4 is a relative mouse.
++    source = replace_once(source, 'touchEnabled=PE_parse_boot_argn("touch-hid",', """
++        unsigned split = 1;
++        PE_parse_boot_argn("touch-split", &split, sizeof(split));
++        touchEnabled=!touchOnly && split != 1 && PE_parse_boot_argn("touch-hid",""")
+     start = 'static const unsigned char descriptor[]={'
+     require(source.count(start) == 1, 'Expected one Sheng keyboard descriptor')
+     original = source[source.index(start):].split('\n};', 1)[0]
+diff --git a/external/drivers/IcelandAudio/sensors/IcelandAlsHid.cpp b/external/drivers/IcelandAudio/sensors/IcelandAlsHid.cpp
+--- a/external/drivers/IcelandAudio/sensors/IcelandAlsHid.cpp
++++ b/external/drivers/IcelandAudio/sensors/IcelandAlsHid.cpp
+@@ -272,11 +272,16 @@
+     }
+ }
+
++extern "C" void iceland_als_cache_sample(uint32_t milliLux);
++extern "C" void iceland_als_invalidate(void);
++
+ extern "C" void iceland_als_online(bool up) {
++    if (!up) iceland_als_invalidate();
+     mailbox.reset(up);
+     scheduleReport();
+ }
+
+ extern "C" void iceland_als_sample(uint32_t milliLux) {
++    iceland_als_cache_sample(milliLux);
+     if (mailbox.sample(milliLux)) scheduleReport();
+ }
+diff --git a/external/drivers/IcelandPower/tests/test_backlight_curve.py b/external/drivers/IcelandPower/tests/test_backlight_curve.py
+--- a/external/drivers/IcelandPower/tests/test_backlight_curve.py
++++ b/external/drivers/IcelandPower/tests/test_backlight_curve.py
+@@ -7,8 +7,7 @@
+ from pathlib import Path
+
+
+-ROOT = Path(__file__).resolve().parents[3]
+-HEADER = ROOT / "package" / "power" / "IcelandBacklightCurve.h"
++HEADER = Path(__file__).resolve().parents[1] / "IcelandBacklightCurve.h"
+
+
+ PROGRAM = r"""
