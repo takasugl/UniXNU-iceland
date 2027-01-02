@@ -1,19 +1,31 @@
 diff --git a/external/drivers/Adreno840/IcelandGpuPower.cpp b/external/drivers/Adreno840/IcelandGpuPower.cpp
 --- a/external/drivers/Adreno840/IcelandGpuPower.cpp
 +++ b/external/drivers/Adreno840/IcelandGpuPower.cpp
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,8 @@
 
  extern "C" {
  void opd2513_log_putc(char c);
 +void iceland_probe_metal_library(unsigned seconds);
++boolean_t IOServiceWaitForMatchingResource(const char *property, uint64_t timeout);
  void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
  #include "IcelandGpuBoard.h"
  #include "IcelandGmu.h"
-@@ -1675,6 +1676,7 @@
+@@ -1675,6 +1677,18 @@
              uint32_t prevSub = 0;
              for (unsigned tick = 1; tick <= 60; ++tick) {
                  IOSleep(3000);
-+                if (tick == 4 || tick == 7) iceland_probe_metal_library(tick * 3u);
++                if (tick == 3 || tick == 7) {
++                    // The 26C5035r QuartzCore library is stored as decmpfs type 8.
++                    const char *resource = "com.apple.AppleFSCompression.Type8";
++                    const bool ready = IOServiceWaitForMatchingResource(resource, 1000000ULL);
++                    const bool request = !ready && tick == 3;
++                    const kern_return_t rc = request ? OSKextLoadKextWithIdentifier(
++                        "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib") : KERN_SUCCESS;
++                    const bool active = ready || (request && IOServiceWaitForMatchingResource(resource, 100000000ULL));
++                    iceland_power_log("[gpu-lib] type8=%u request=%u status=0x%x active=%u\n",
++                                      unsigned(ready), unsigned(request), unsigned(rc), unsigned(active));
++                    iceland_probe_metal_library(tick * 3u);
++                }
                  const auto &d = native_adreno_metal_diag;
                  uint32_t sub = 0, ret = 0;
                  (void)native_adreno_fences(&sub, &ret);
@@ -21,7 +33,7 @@ diff --git a/external/drivers/Adreno840/IcelandMetalProbe.c b/external/drivers/A
 new file mode 100644
 --- /dev/null
 +++ b/external/drivers/Adreno840/IcelandMetalProbe.c
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,46 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// A bounded read from the system framework, without logging its contents.
 +#include <sys/param.h>
@@ -38,7 +50,8 @@ new file mode 100644
 +
 +void iceland_probe_metal_library(unsigned seconds)
 +{
-+    static const char path[] = "/System/Library/Frameworks/QuartzCore.framework/default.metallib";
++    static const char path[] =
++        "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib";
 +    vfs_context_t ctx = vfs_context_kernel();
 +    vnode_t vp = NULLVP;
 +    unsigned long long size = 0;

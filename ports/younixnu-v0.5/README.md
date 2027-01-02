@@ -26,7 +26,7 @@ OPD2513 开启 `ICELAND_VM16K` 后，XNU 使用 16 KiB 逻辑页，CPU 翻译粒
 
 在已完成适配的工作区根目录执行 `git apply --check /path/to/metallib-probe.patch`，再执行 `git apply /path/to/metallib-probe.patch` 并重建内核。该补丁独立于 `prepare.py`，仅用于定位 WindowServer 启动失败。
 
-GPU 监测线程在第 4 和第 7 次采样时分别只读打开 QuartzCore 的 `default.metallib`，请求文件属性和前 4 字节。持久日志中的 `[gpu-lib]` 给出大小、标志、错误码、未读字节数和文件头类别。探测使用内核上下文，读取成功也需要另行确认 WindowServer 的实际加载结果。测试结束可用 `git apply -R /path/to/metallib-probe.patch` 撤销。
+GPU 监测线程在第 3 和第 7 次采样时检查 decmpfs 类型 8 的解压服务。仅在首次检查未就绪时请求加载已预链接的 AppleFSCompressionTypeZlib，并限时等待服务发布。两次采样均只读打开 `QuartzCore.framework/Versions/A/Resources/default.metallib`，请求文件属性和前 4 字节。持久日志中的 `[gpu-lib]` 给出服务状态、大小、标志、错误码、未读字节数和文件头类别。探测使用内核上下文，读取成功也需要另行确认 WindowServer 的实际加载结果。测试结束可用 `git apply -R /path/to/metallib-probe.patch` 撤销。
 
 ## 验证
 
